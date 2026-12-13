@@ -1,0 +1,15 @@
+CardPick (导片) — Third-Party Integration Notice
+
+This project integrates an optional SD-card toolbox and one-tap release updater
+for the Sony α7C (ILCE-7C FW 2.00) open plugin project:
+
+  https://github.com/waisiwei17/sony-a7c-open-plugin
+  License: PolyForm Noncommercial License 1.0.0
+
+CardPick does NOT bundle or redistribute precompiled plugin binaries (.mod) or
+firmware payloads. All plugin releases are fetched directly from the official
+upstream repository (with optional user-configurable GitHub mirror prefixes)
+and verified against upstream SHA256SUMS.txt before writing to the SD card.
+
+Strictly non-commercial use. Sony / α7C / ILCE-7C are registered trademarks of
+Sony Corporation. This project is not affiliated with Sony Corporation.
