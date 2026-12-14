@@ -429,7 +429,7 @@ object UsbRawProbe {
 
         val usbManager = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager
 
-        emit("=== 导片 实验5v3: USB 原生直驱探针 ===")
+        emit("=== CardPick 实验5v3: USB 原生直驱探针 ===")
         emit("模式: ${mode.title}")
         emit("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
         emit("机型: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")

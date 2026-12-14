@@ -2,16 +2,28 @@ package com.cardpick.app.data
 
 import android.content.Context
 
+enum class AppThemeMode(val id: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色");
+
+    companion object {
+        fun fromId(id: String?): AppThemeMode {
+            return entries.firstOrNull { it.id == id } ?: SYSTEM
+        }
+    }
+}
+
 enum class BurstDetectionMode(val id: String, val label: String, val description: String) {
     STRICT_BURST_ONLY(
         id = "strict_burst",
-        label = "仅真连拍组",
-        description = "通过相机快门驱动模式精准识别连拍，快速单拍不归入连拍组"
+        label = "仅真连拍",
+        description = "按相机连拍驱动模式归组，不合并快手单拍"
     ),
     INCLUDE_RAPID_SINGLE(
         id = "include_rapid_single",
-        label = "含极短时间快拍",
-        description = "除真连拍外，极短时间内连续按下的单张抓拍也归为同组便于对比"
+        label = "含短间隔快拍",
+        description = "短时间内连续单拍也归入同组便于对比"
     );
 
     companion object {
@@ -58,12 +70,20 @@ data class PortraitScoringWeights(
 
     val normalizedExpression: Float
         get() = if (sum <= 0) 1f / 3f else safeExpression.toFloat() / sum.toFloat()
+
+    fun summaryText(): String {
+        val s = (normalizedSharpness * 100f).toInt()
+        val e = (normalizedEyesOpen * 100f).toInt()
+        val x = (100 - s - e).coerceAtLeast(0)
+        val preset = PortraitWeightPreset.entries.firstOrNull { it.matches(safeSharpness, safeEyesOpen, safeExpression) }
+        return if (preset != null) "${preset.label} ($s/$e/$x)" else "自定义 ($s/$e/$x)"
+    }
 }
 
 enum class FocusPointDisplayMode(val id: String, val label: String, val description: String) {
-    OFF("off", "关闭", "全屏看图时不显示对焦框"),
-    ALWAYS("always", "常驻", "未缩放时常驻极细对焦框，缩放时自动淡出"),
-    BREATHING("breathing", "呼吸显示", "切图或呼出工具栏时柔和呼吸提示后自动淡出");
+    OFF("off", "关闭", "全屏不显示对焦框"),
+    ALWAYS("always", "常驻", "未缩放时常驻，放大自动淡出"),
+    BREATHING("breathing", "呼吸显示", "切图或呼出工具栏时轻呼吸提示");
 
     companion object {
         fun fromId(id: String?): FocusPointDisplayMode {
@@ -73,8 +93,8 @@ enum class FocusPointDisplayMode(val id: String, val label: String, val descript
 }
 
 enum class VolumeKeyAction(val id: String, val label: String) {
-    NONE("none", "关闭（调节系统音量）"),
-    NAVIGATE("navigate", "全屏切换上一张 / 下一张");
+    NONE("none", "关闭"),
+    NAVIGATE("navigate", "切换上下张");
 
     companion object {
         fun fromId(id: String?): VolumeKeyAction {
@@ -107,11 +127,30 @@ fun formatSelectedStarsSummary(stars: Set<Int>): String {
     }
 }
 
+fun computeQuickRatingTarget(currentRating: Int, defaultStar: Int): Int {
+    return if (currentRating > 0) 0 else defaultStar.coerceIn(1, 5)
+}
+
+fun shouldAutoAdvanceAfterRating(
+    previousRating: Int,
+    nextRating: Int,
+    autoAdvanceEnabled: Boolean
+): Boolean {
+    return autoAdvanceEnabled && nextRating > 0 && nextRating != previousRating
+}
+
+fun sanitizeGridColumns(columns: Int): Int = columns.coerceIn(3, 4)
+
 data class AppSettings(
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val gridColumns: Int = 3,
     val linkedDeleteRelated: Boolean = true,
     val rotateLandscapeInPortrait: Boolean = false,
     val autoLoadOriginal: Boolean = true,
     val enableRatingTools: Boolean = true,
+    val enableQuickOneTapRating: Boolean = false,
+    val quickRatingStar: Int = 5,
+    val autoAdvanceAfterRating: Boolean = false,
     val showCompareFlagActions: Boolean = true,
     val burstDetectionMode: BurstDetectionMode = BurstDetectionMode.STRICT_BURST_ONLY,
     val enableBurstStacking: Boolean = true,
@@ -126,6 +165,8 @@ data class AppSettings(
     val focusPointDisplayMode: FocusPointDisplayMode = FocusPointDisplayMode.BREATHING,
     val githubMirrorPrefix: String = ""
 ) {
+    val safeGridColumns: Int get() = sanitizeGridColumns(gridColumns)
+
     val portraitScoringWeights: PortraitScoringWeights
         get() = PortraitScoringWeights(
             sharpness = burstWeightSharpness,
@@ -138,10 +179,15 @@ class AppSettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("cardpick_prefs", Context.MODE_PRIVATE)
 
     companion object {
+        private const val KEY_THEME_MODE = "setting_theme_mode"
+        private const val KEY_GRID_COLUMNS = "setting_grid_columns"
         private const val KEY_LINKED_DELETE = "setting_linked_delete_related"
         private const val KEY_ROTATE_LANDSCAPE = "setting_rotate_landscape_in_portrait"
         private const val KEY_AUTO_LOAD_ORIGINAL = "setting_auto_load_original"
         private const val KEY_ENABLE_RATING_TOOLS = "setting_enable_rating_tools"
+        private const val KEY_ENABLE_QUICK_ONE_TAP_RATING = "setting_enable_quick_one_tap_rating"
+        private const val KEY_QUICK_RATING_STAR = "setting_quick_rating_star"
+        private const val KEY_AUTO_ADVANCE_AFTER_RATING = "setting_auto_advance_after_rating"
         private const val KEY_SHOW_COMPARE_FLAG_ACTIONS = "setting_show_compare_flag_actions"
         private const val KEY_BURST_DETECTION_MODE = "setting_burst_detection_mode"
         private const val KEY_ENABLE_BURST_STACKING = "setting_enable_burst_stacking"
@@ -159,10 +205,15 @@ class AppSettingsStore(context: Context) {
 
     fun load(): AppSettings {
         return AppSettings(
+            themeMode = AppThemeMode.fromId(prefs.getString(KEY_THEME_MODE, null)),
+            gridColumns = sanitizeGridColumns(prefs.getInt(KEY_GRID_COLUMNS, 3)),
             linkedDeleteRelated = prefs.getBoolean(KEY_LINKED_DELETE, true),
             rotateLandscapeInPortrait = prefs.getBoolean(KEY_ROTATE_LANDSCAPE, false),
             autoLoadOriginal = prefs.getBoolean(KEY_AUTO_LOAD_ORIGINAL, true),
             enableRatingTools = prefs.getBoolean(KEY_ENABLE_RATING_TOOLS, true),
+            enableQuickOneTapRating = prefs.getBoolean(KEY_ENABLE_QUICK_ONE_TAP_RATING, false),
+            quickRatingStar = prefs.getInt(KEY_QUICK_RATING_STAR, 5).coerceIn(1, 5),
+            autoAdvanceAfterRating = prefs.getBoolean(KEY_AUTO_ADVANCE_AFTER_RATING, false),
             showCompareFlagActions = prefs.getBoolean(KEY_SHOW_COMPARE_FLAG_ACTIONS, true),
             burstDetectionMode = BurstDetectionMode.fromId(prefs.getString(KEY_BURST_DETECTION_MODE, null)),
             enableBurstStacking = prefs.getBoolean(KEY_ENABLE_BURST_STACKING, true),
@@ -190,10 +241,15 @@ class AppSettingsStore(context: Context) {
 
     fun save(settings: AppSettings) {
         prefs.edit()
+            .putString(KEY_THEME_MODE, settings.themeMode.id)
+            .putInt(KEY_GRID_COLUMNS, settings.safeGridColumns)
             .putBoolean(KEY_LINKED_DELETE, settings.linkedDeleteRelated)
             .putBoolean(KEY_ROTATE_LANDSCAPE, settings.rotateLandscapeInPortrait)
             .putBoolean(KEY_AUTO_LOAD_ORIGINAL, settings.autoLoadOriginal)
             .putBoolean(KEY_ENABLE_RATING_TOOLS, settings.enableRatingTools)
+            .putBoolean(KEY_ENABLE_QUICK_ONE_TAP_RATING, settings.enableQuickOneTapRating)
+            .putInt(KEY_QUICK_RATING_STAR, settings.quickRatingStar.coerceIn(1, 5))
+            .putBoolean(KEY_AUTO_ADVANCE_AFTER_RATING, settings.autoAdvanceAfterRating)
             .putBoolean(KEY_SHOW_COMPARE_FLAG_ACTIONS, settings.showCompareFlagActions)
             .putString(KEY_BURST_DETECTION_MODE, settings.burstDetectionMode.id)
             .putBoolean(KEY_ENABLE_BURST_STACKING, settings.enableBurstStacking)

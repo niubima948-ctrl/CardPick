@@ -29,6 +29,22 @@ data class RelatedFile(
     val isRaw: Boolean
 )
 
+data class SdCropVariant(
+    val uri: Uri,
+    val name: String,
+    val sizeBytes: Long,
+    val lastModified: Long
+) {
+    /**
+     * Distinct gallery filename (e.g. `DSC01234_CROP.JPG`) so both original and cropped
+     * versions can coexist cleanly in `Pictures/相机导入`.
+     */
+    fun exportDisplayName(): String = buildCropExportDisplayName(name)
+
+    /** Matches the `DISPLAY_NAME|SIZE` format used by [PhotoRepository.syncImportedKeysWithGallery]. */
+    val importedKey: String get() = "${exportDisplayName()}|${sizeBytes}"
+}
+
 data class SdPhoto(
     val uri: Uri,
     val name: String,
@@ -38,11 +54,38 @@ data class SdPhoto(
     val relatedFiles: List<RelatedFile> = emptyList(),
     val parentDirUri: Uri? = null,
     val rating: Int = 0,
-    val flag: PhotoFlag = PhotoFlag.NONE
+    val flag: PhotoFlag = PhotoFlag.NONE,
+    val croppedVariant: SdCropVariant? = null,
+    val cropImported: Boolean = false,
+    val isStandaloneCrop: Boolean = false
 ) {
-    val key: String get() = "${name}|${sizeBytes}"
+    val key: String get() = if (isStandaloneCrop) "crop|${name}|${sizeBytes}" else "${name}|${sizeBytes}"
 
     val hasRaw: Boolean get() = relatedFiles.any { it.isRaw }
+
+    val hasCrop: Boolean get() = croppedVariant != null
+
+    /**
+     * Synthesizes a display [SdPhoto] pointing at the `SD:/CROP/` JPEG so [ZoomablePhotoView]
+     * and [PhotoExifSheet] can decode, zoom, and inspect EXIF of the lossless cropped image directly.
+     */
+    fun toCroppedDisplayPhoto(): SdPhoto {
+        val crop = croppedVariant ?: return this
+        return SdPhoto(
+            uri = crop.uri,
+            name = crop.name,
+            sizeBytes = crop.sizeBytes,
+            lastModified = crop.lastModified,
+            imported = cropImported,
+            relatedFiles = emptyList(),
+            parentDirUri = null,
+            rating = rating,
+            flag = flag,
+            croppedVariant = null,
+            cropImported = cropImported,
+            isStandaloneCrop = true
+        )
+    }
 
     val primaryRawExt: String?
         get() = relatedFiles.firstOrNull { it.isRaw }
@@ -52,7 +95,7 @@ data class SdPhoto(
             ?.takeIf { it.isNotEmpty() }
 
     val totalBytesWithRelated: Long
-        get() = sizeBytes + relatedFiles.sumOf { it.sizeBytes }
+        get() = sizeBytes + relatedFiles.sumOf { it.sizeBytes } + (croppedVariant?.sizeBytes ?: 0L)
 
     val localDate: LocalDate
         get() = if (lastModified > 0L) {
@@ -76,13 +119,15 @@ data class DetectedCard(
 
 data class ImportResult(
     val successCount: Int,
-    val failedCount: Int
+    val failedCount: Int,
+    val cropSuccessCount: Int = 0
 )
 
 data class DeleteResult(
     val deletedPhotos: Int,
     val deletedRawFiles: Int,
     val deletedSidecarFiles: Int,
+    val deletedCropFiles: Int = 0,
     val failedPhotos: Int,
     val freedBytes: Long,
     val deletedKeys: Set<String>
@@ -274,7 +319,13 @@ class PhotoRepository(private val context: Context) {
                     if (dir != null && dir.exists() && dir.canRead()) {
                         val dcim = File(dir, "DCIM")
                         val target = if (dcim.exists() && dcim.isDirectory && dcim.canRead()) dcim else dir
-                        val label = vol.getDescription(context).takeIf { !it.isNullOrBlank() } ?: dir.name
+                        val rawLabel = vol.getDescription(context)?.trim().orEmpty()
+                        val label = rawLabel.takeIf {
+                            it.isNotEmpty() &&
+                                !it.equals("disk", ignoreCase = true) &&
+                                !it.equals("NO NAME", ignoreCase = true) &&
+                                !it.matches(Regex("^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$"))
+                        } ?: "SD 卡"
                         return DetectedCard(rootDir = dir, scanDir = target, label = label)
                     }
                 }
@@ -314,6 +365,29 @@ class PhotoRepository(private val context: Context) {
 
             val rootChildren = runCatching { fs.listRoot() }.getOrDefault(emptyList())
             val dcimDir = rootChildren.firstOrNull { it.isDirectory && it.name.equals("DCIM", ignoreCase = true) }
+            val cropDir = rootChildren.firstOrNull {
+                it.isDirectory && it.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)
+            }
+
+            val cropCandidates = mutableListOf<SdCropVariant>()
+            if (cropDir != null) {
+                session.registerNode(cropDir)
+                val cropChildren = runCatching { fs.listNodeChildren(cropDir) }.getOrDefault(emptyList())
+                for (child in cropChildren) {
+                    if (child.isDirectory || child.name.startsWith(".") || !isJpgFile(child.name) || child.sizeBytes <= 0L) {
+                        continue
+                    }
+                    session.registerNode(child)
+                    cropCandidates.add(
+                        SdCropVariant(
+                            uri = session.buildUri(child.relativePath),
+                            name = child.name,
+                            sizeBytes = child.sizeBytes,
+                            lastModified = child.lastModifiedMillis
+                        )
+                    )
+                }
+            }
 
             fun collectDirectory(children: List<UsbFsNode>, parentRelPath: String, depth: Int, maxDepth: Int) {
                 val subDirs = mutableListOf<UsbFsNode>()
@@ -325,6 +399,9 @@ class PhotoRepository(private val context: Context) {
                     if (name.startsWith(".")) continue
                     session.registerNode(child)
                     if (child.isDirectory) {
+                        if (depth == 0 && parentRelPath.isEmpty() && name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
+                            continue
+                        }
                         if (depth < maxDepth) subDirs.add(child)
                     } else {
                         if (isJpgFile(name)) {
@@ -390,11 +467,12 @@ class PhotoRepository(private val context: Context) {
                 collectDirectory(rootChildren, "", depth = 0, maxDepth = 3)
             }
 
-            found.sortWith(
+            val merged = attachCropVariants(found, cropCandidates, importedKeys).toMutableList()
+            merged.sortWith(
                 compareByDescending<SdPhoto> { it.lastModified }
                     .thenByDescending { it.name }
             )
-            found
+            merged
         }
     }
 
@@ -405,9 +483,10 @@ class PhotoRepository(private val context: Context) {
      */
     suspend fun syncRatingsToCardViaHandoff(
         photos: List<SdPhoto>,
+        extraSyncKeys: Set<String> = emptySet(),
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        val rated = photos.filter { it.rating > 0 || it.flag != PhotoFlag.NONE }
+        val rated = photos.filter { it.rating > 0 || it.flag != PhotoFlag.NONE || it.key in extraSyncKeys }
         if (rated.isEmpty()) return@withContext (0 to 0)
 
         var okCount = 0
@@ -484,6 +563,20 @@ class PhotoRepository(private val context: Context) {
 
             val importedKeys = syncImportedKeysWithGallery()
             val found = mutableListOf<SdPhoto>()
+            val volumeRoot = A7cPluginProtocol.resolveFileVolumeRoot(scanDir)
+            val cropDir = volumeRoot.listFiles()?.firstOrNull {
+                it.isDirectory && it.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)
+            }
+            val cropCandidates = cropDir?.listFiles().orEmpty()
+                .filter { it.isFile && !it.name.startsWith(".") && isJpgFile(it.name) && it.length() > 0L }
+                .map { f ->
+                    SdCropVariant(
+                        uri = Uri.fromFile(f),
+                        name = f.name,
+                        sizeBytes = f.length(),
+                        lastModified = f.lastModified()
+                    )
+                }
 
             fun walk(dir: File, depth: Int) {
                 if (depth > 4) return
@@ -497,6 +590,9 @@ class PhotoRepository(private val context: Context) {
                     val name = child.name
                     if (name.startsWith(".")) continue
                     if (child.isDirectory) {
+                        if (cropDir != null && child.absolutePath.equals(cropDir.absolutePath, ignoreCase = true)) {
+                            continue
+                        }
                         subDirs.add(child)
                     } else if (child.isFile) {
                         if (isJpgFile(name)) {
@@ -547,11 +643,12 @@ class PhotoRepository(private val context: Context) {
             }
 
             walk(scanDir, 0)
-            found.sortWith(
+            val merged = attachCropVariants(found, cropCandidates, importedKeys).toMutableList()
+            merged.sortWith(
                 compareByDescending<SdPhoto> { it.lastModified }
                     .thenByDescending { it.name }
             )
-            found
+            merged
         }
     }
 
@@ -562,6 +659,22 @@ class PhotoRepository(private val context: Context) {
 
             val importedKeys = syncImportedKeysWithGallery()
             val found = mutableListOf<SdPhoto>()
+            val cropDocDir = root.listFiles().firstOrNull {
+                it.isDirectory && it.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)
+            }
+            val cropCandidates = cropDocDir?.listFiles().orEmpty()
+                .mapNotNull { doc ->
+                    val name = doc.name ?: return@mapNotNull null
+                    if (!doc.isFile || name.startsWith(".") || !isJpgFile(name)) return@mapNotNull null
+                    val size = doc.length()
+                    if (size <= 0L) return@mapNotNull null
+                    SdCropVariant(
+                        uri = doc.uri,
+                        name = name,
+                        sizeBytes = size,
+                        lastModified = doc.lastModified()
+                    )
+                }
 
             fun walk(dir: DocumentFile, depth: Int) {
                 if (depth > 3) return
@@ -575,6 +688,9 @@ class PhotoRepository(private val context: Context) {
                     val name = child.name ?: continue
                     if (name.startsWith(".")) continue
                     if (child.isDirectory) {
+                        if (depth == 0 && name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
+                            continue
+                        }
                         subDirs.add(child)
                     } else if (child.isFile) {
                         if (isJpgFile(name)) {
@@ -624,11 +740,12 @@ class PhotoRepository(private val context: Context) {
             }
 
             walk(root, 0)
-            found.sortWith(
+            val merged = attachCropVariants(found, cropCandidates, importedKeys).toMutableList()
+            merged.sortWith(
                 compareByDescending<SdPhoto> { it.lastModified }
                     .thenByDescending { it.name }
             )
-            found
+            merged
         }
     }
 
@@ -687,9 +804,58 @@ class PhotoRepository(private val context: Context) {
 
     suspend fun importPhotosToGallery(
         photos: List<SdPhoto>,
+        includeCroppedVariants: Boolean = true,
         onProgress: (completed: Int, total: Int) -> Unit
     ): ImportResult = withContext(Dispatchers.IO) {
+        data class ImportTask(
+            val sourceUri: Uri,
+            val displayName: String,
+            val expectedBytes: Long,
+            val importedKey: String,
+            val cacheLookupPhoto: SdPhoto,
+            val isCropVariant: Boolean
+        )
+
+        val tasks = buildList {
+            for (photo in photos) {
+                val displayName = if (photo.isStandaloneCrop) {
+                    SdCropVariant(photo.uri, photo.name, photo.sizeBytes, photo.lastModified).exportDisplayName()
+                } else {
+                    photo.name
+                }
+                val importKey = if (photo.isStandaloneCrop) {
+                    "${displayName}|${photo.sizeBytes}"
+                } else {
+                    photo.key
+                }
+                add(
+                    ImportTask(
+                        sourceUri = photo.uri,
+                        displayName = displayName,
+                        expectedBytes = photo.sizeBytes,
+                        importedKey = importKey,
+                        cacheLookupPhoto = photo,
+                        isCropVariant = photo.isStandaloneCrop
+                    )
+                )
+                val crop = photo.croppedVariant
+                if (includeCroppedVariants && crop != null && !photo.isStandaloneCrop) {
+                    add(
+                        ImportTask(
+                            sourceUri = crop.uri,
+                            displayName = crop.exportDisplayName(),
+                            expectedBytes = crop.sizeBytes,
+                            importedKey = crop.importedKey,
+                            cacheLookupPhoto = photo.toCroppedDisplayPhoto(),
+                            isCropVariant = true
+                        )
+                    )
+                }
+            }
+        }
+
         var success = 0
+        var cropSuccess = 0
         var failed = 0
         val newlyImported = mutableListOf<String>()
         val resolver = context.contentResolver
@@ -699,19 +865,19 @@ class PhotoRepository(private val context: Context) {
         // Pause background grid thumbnails so single-stream OTG copy has exclusive bandwidth
         OtgThumbnailLoader.withHighPriorityOtg {
             val ctx = currentCoroutineContext()
-            photos.forEachIndexed { index, photo ->
+            tasks.forEachIndexed { index, task ->
                 ctx.ensureActive()
                 var importedOk = false
 
                 // Fast path: reuse already-verified local original cache with zero OTG I/O
-                val cachedLocal = OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, photo)
+                val cachedLocal = OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, task.cacheLookupPhoto)
 
                 for (attempt in 0..retryDelays.size) {
                     ctx.ensureActive()
                     var destUri: Uri? = null
                     try {
                         val values = ContentValues().apply {
-                            put(MediaStore.Images.Media.DISPLAY_NAME, photo.name)
+                            put(MediaStore.Images.Media.DISPLAY_NAME, task.displayName)
                             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                             put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
                             put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -723,10 +889,10 @@ class PhotoRepository(private val context: Context) {
                         val inputStream = if (cachedLocal != null && attempt == 0) {
                             FileInputStream(cachedLocal)
                         } else {
-                            OtgThumbnailLoader.openStreamStatic(context, photo.uri, strictVerify = true)
+                            OtgThumbnailLoader.openStreamStatic(context, task.sourceUri, strictVerify = true)
                         } ?: throw IllegalStateException("无法打开源文件流")
 
-                        val copyBufSize = if (cachedLocal == null && UsbDirectDriveManager.isDirectUri(photo.uri)) {
+                        val copyBufSize = if (cachedLocal == null && UsbDirectDriveManager.isDirectUri(task.sourceUri)) {
                             UsbBotBlockDevice.OPTIMAL_SCSI_READ_BYTES
                         } else {
                             OtgIoEngine.STREAM_BUFFER_BYTES
@@ -736,7 +902,7 @@ class PhotoRepository(private val context: Context) {
                                 OtgIoEngine.copyStreamVerified(
                                     input = input,
                                     output = output,
-                                    expectedBytes = photo.sizeBytes,
+                                    expectedBytes = task.expectedBytes,
                                     verifyJpeg = true,
                                     bufferSize = copyBufSize,
                                     checkActive = { ctx.ensureActive() }
@@ -766,14 +932,18 @@ class PhotoRepository(private val context: Context) {
                 }
 
                 if (importedOk) {
-                    success++
-                    newlyImported.add(photo.key)
+                    if (task.isCropVariant) {
+                        cropSuccess++
+                    } else {
+                        success++
+                    }
+                    newlyImported.add(task.importedKey)
                 } else {
                     failed++
                 }
 
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, photos.size)
+                    onProgress(index + 1, tasks.size)
                 }
             }
         }
@@ -781,7 +951,19 @@ class PhotoRepository(private val context: Context) {
         if (newlyImported.isNotEmpty()) {
             markImported(newlyImported)
         }
-        ImportResult(successCount = success, failedCount = failed)
+        ImportResult(successCount = success, failedCount = failed, cropSuccessCount = cropSuccess)
+    }
+
+    suspend fun importSingleCropToGallery(
+        photo: SdPhoto,
+        onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> }
+    ): ImportResult {
+        val displayCrop = photo.toCroppedDisplayPhoto()
+        return importPhotosToGallery(
+            photos = listOf(displayCrop),
+            includeCroppedVariants = false,
+            onProgress = onProgress
+        )
     }
 
     /**
@@ -796,9 +978,11 @@ class PhotoRepository(private val context: Context) {
         var deletedPhotos = 0
         var deletedRawFiles = 0
         var deletedSidecarFiles = 0
+        var deletedCropFiles = 0
         var failedPhotos = 0
         var freedBytes = 0L
         val deletedKeys = mutableSetOf<String>()
+        val keysToUnmark = mutableSetOf<String>()
 
         OtgThumbnailLoader.withHighPriorityOtg {
             val isDirectMode = photos.any { UsbDirectDriveManager.isDirectUri(it.uri) }
@@ -816,6 +1000,7 @@ class PhotoRepository(private val context: Context) {
                                 deletedPhotos++
                                 freedBytes += photo.sizeBytes
                                 deletedKeys.add(photo.key)
+                                keysToUnmark.add(photo.key)
                                 if (deleteRelatedFiles) {
                                     for (related in photo.relatedFiles) {
                                         val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
@@ -823,6 +1008,16 @@ class PhotoRepository(private val context: Context) {
                                         if (relFile != null && (!relFile.exists() || relFile.delete())) {
                                             freedBytes += related.sizeBytes
                                             if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
+                                        }
+                                    }
+                                    photo.croppedVariant?.let { crop ->
+                                        val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
+                                        val cropFile = cropRel?.let { File(card.rootDir, it) }
+                                        if (cropFile != null && (!cropFile.exists() || cropFile.delete())) {
+                                            freedBytes += crop.sizeBytes
+                                            deletedCropFiles++
+                                            keysToUnmark.add(crop.importedKey)
+                                            OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
                                         }
                                     }
                                 }
@@ -845,6 +1040,7 @@ class PhotoRepository(private val context: Context) {
                         deletedPhotos++
                         freedBytes += photo.sizeBytes
                         deletedKeys.add(photo.key)
+                        keysToUnmark.add(photo.key)
 
                         if (deleteRelatedFiles) {
                             for (related in photo.relatedFiles) {
@@ -855,6 +1051,14 @@ class PhotoRepository(private val context: Context) {
                                     } else {
                                         deletedSidecarFiles++
                                     }
+                                }
+                            }
+                            photo.croppedVariant?.let { crop ->
+                                if (deleteSingleUri(crop.uri)) {
+                                    freedBytes += crop.sizeBytes
+                                    deletedCropFiles++
+                                    keysToUnmark.add(crop.importedKey)
+                                    OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
                                 }
                             }
                         }
@@ -871,7 +1075,7 @@ class PhotoRepository(private val context: Context) {
         }
 
         if (deletedKeys.isNotEmpty()) {
-            unmarkImported(deletedKeys)
+            unmarkImported(keysToUnmark)
             xmpStore.removeLocalEvaluations(deletedKeys)
         }
 
@@ -879,6 +1083,7 @@ class PhotoRepository(private val context: Context) {
             deletedPhotos = deletedPhotos,
             deletedRawFiles = deletedRawFiles,
             deletedSidecarFiles = deletedSidecarFiles,
+            deletedCropFiles = deletedCropFiles,
             failedPhotos = failedPhotos,
             freedBytes = freedBytes,
             deletedKeys = deletedKeys
@@ -903,6 +1108,100 @@ class PhotoRepository(private val context: Context) {
             false
         }
     }
+}
+
+fun buildCropExportDisplayName(fileName: String): String {
+    val dot = fileName.lastIndexOf('.')
+    return if (dot > 0) {
+        "${fileName.substring(0, dot)}_CROP${fileName.substring(dot)}"
+    } else {
+        "${fileName}_CROP.JPG"
+    }
+}
+
+/**
+ * Pure Kotlin stem-matching helper for `AspectCrop.mod` (`SD:/CROP/DSCxxxxx.JPG` -> `DCIM/.../DSCxxxxx.JPG`).
+ * Returns `(matchedPhotoNameToCropName, orphanCropNames)`.
+ */
+fun matchCropFileNamesByStem(
+    photoNames: List<String>,
+    cropNames: List<String>
+): Pair<Map<String, String>, List<String>> {
+    if (cropNames.isEmpty()) return emptyMap<String, String>() to emptyList()
+    val cropByStem = LinkedHashMap<String, String>()
+    for (cropName in cropNames) {
+        val lower = cropName.lowercase()
+        val dot = lower.lastIndexOf('.')
+        val stem = if (dot > 0) lower.substring(0, dot) else lower
+        cropByStem[stem] = cropName
+    }
+    val matchedStems = HashSet<String>()
+    val matched = LinkedHashMap<String, String>()
+    for (photoName in photoNames) {
+        val lower = photoName.lowercase()
+        val dot = lower.lastIndexOf('.')
+        val stem = if (dot > 0) lower.substring(0, dot) else lower
+        val cropName = cropByStem[stem]
+        if (cropName != null) {
+            matchedStems.add(stem)
+            matched[photoName] = cropName
+        }
+    }
+    val orphans = cropByStem.filterKeys { it !in matchedStems }.values.toList()
+    return matched to orphans
+}
+
+/**
+ * Associates `SD:/CROP/DSCxxxxx.JPG` lossless cropped files produced by `AspectCrop.mod`
+ * with their matching `DCIM/` original [SdPhoto] by case-insensitive filename stem.
+ * Any orphan cropped photo whose original was deleted on camera is preserved as a standalone entry.
+ */
+fun attachCropVariants(
+    photos: List<SdPhoto>,
+    cropCandidates: List<SdCropVariant>,
+    importedKeys: Set<String>
+): List<SdPhoto> {
+    if (cropCandidates.isEmpty()) return photos
+    val cropByStem = LinkedHashMap<String, SdCropVariant>()
+    for (crop in cropCandidates) {
+        val lower = crop.name.lowercase()
+        val dot = lower.lastIndexOf('.')
+        val stem = if (dot > 0) lower.substring(0, dot) else lower
+        cropByStem[stem] = crop
+    }
+    val matchedStems = HashSet<String>()
+    val result = ArrayList<SdPhoto>(photos.size + cropCandidates.size)
+    for (photo in photos) {
+        val lower = photo.name.lowercase()
+        val dot = lower.lastIndexOf('.')
+        val stem = if (dot > 0) lower.substring(0, dot) else lower
+        val crop = cropByStem[stem]
+        if (crop != null) {
+            matchedStems.add(stem)
+            val cropImported = crop.importedKey in importedKeys
+            result.add(photo.copy(croppedVariant = crop, cropImported = cropImported))
+        } else {
+            result.add(photo)
+        }
+    }
+    for ((stem, crop) in cropByStem) {
+        if (stem !in matchedStems) {
+            val isImp = crop.importedKey in importedKeys || "${crop.name}|${crop.sizeBytes}" in importedKeys
+            result.add(
+                SdPhoto(
+                    uri = crop.uri,
+                    name = crop.name,
+                    sizeBytes = crop.sizeBytes,
+                    lastModified = crop.lastModified,
+                    imported = isImp,
+                    croppedVariant = null,
+                    cropImported = isImp,
+                    isStandaloneCrop = true
+                )
+            )
+        }
+    }
+    return result
 }
 
 fun groupPhotosByDate(photos: List<SdPhoto>): List<PhotoDateGroup> {

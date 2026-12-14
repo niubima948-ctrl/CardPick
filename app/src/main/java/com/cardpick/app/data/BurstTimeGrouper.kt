@@ -98,13 +98,14 @@ object BurstTimeGrouper {
         if (entries.isEmpty()) return emptyList<String>() to false
         val topBadge = burstGroups[topPhotoKey]
         val bottomBadge = burstGroups[bottomPhotoKey]
-        val targetGroupIdx = when {
-            topBadge != null && bottomBadge != null && topBadge.groupIndex == bottomBadge.groupIndex ->
-                topBadge.groupIndex
-            bottomBadge != null -> bottomBadge.groupIndex
-            topBadge != null -> topBadge.groupIndex
-            else -> null
-        } ?: return entries.map { it.first } to false
+        // Only scope to a burst group when BOTH Photo A and Photo B belong to the exact same burst group.
+        val targetGroupIdx = if (
+            topBadge != null && bottomBadge != null && topBadge.groupIndex == bottomBadge.groupIndex
+        ) {
+            topBadge.groupIndex
+        } else {
+            return entries.map { it.first } to false
+        }
 
         val scoped = entries.map { it.first }.filter { key ->
             burstGroups[key]?.groupIndex == targetGroupIdx
@@ -133,13 +134,14 @@ object BurstTimeGrouper {
         }
         val topBadge = burstGroups[topPhotoKey]
         val bottomBadge = burstGroups[bottomPhotoKey]
-        val targetGroupIdx = when {
-            topBadge != null && bottomBadge != null && topBadge.groupIndex == bottomBadge.groupIndex ->
-                topBadge.groupIndex
-            bottomBadge != null -> bottomBadge.groupIndex
-            topBadge != null -> topBadge.groupIndex
-            else -> null
-        } ?: return CompareCandidatePool(allVisiblePhotos, isBurstScoped = false)
+        // Only scope to a burst group when BOTH Photo A and Photo B belong to the exact same burst group.
+        val targetGroupIdx = if (
+            topBadge != null && bottomBadge != null && topBadge.groupIndex == bottomBadge.groupIndex
+        ) {
+            topBadge.groupIndex
+        } else {
+            return CompareCandidatePool(allVisiblePhotos, isBurstScoped = false)
+        }
 
         val scoped = allVisiblePhotos.filter { photo ->
             burstGroups[photo.key]?.groupIndex == targetGroupIdx

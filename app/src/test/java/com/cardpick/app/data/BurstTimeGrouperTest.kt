@@ -119,6 +119,24 @@ class BurstTimeGrouperTest {
         )
         assertFalse(isFullScoped)
         assertEquals(5, fullKeys.size)
+
+        // Photo A standalone + Photo B inside a burst must NOT trap stepping inside the burst
+        val (aOutBInKeys, aOutBInScoped) = BurstTimeGrouper.resolveCompareCandidateKeys(
+            entries = entries,
+            topPhotoKey = "DSC06440.JPG|100",
+            bottomPhotoKey = "DSC06438.JPG|100"
+        )
+        assertFalse(aOutBInScoped)
+        assertEquals(5, aOutBInKeys.size)
+
+        // Photo A inside a burst + Photo B outside that burst must stay in full visible pool
+        val (aInBOutKeys, aInBOutScoped) = BurstTimeGrouper.resolveCompareCandidateKeys(
+            entries = entries,
+            topPhotoKey = "DSC06439.JPG|100",
+            bottomPhotoKey = "DSC06430.JPG|100"
+        )
+        assertFalse(aInBOutScoped)
+        assertEquals(5, aInBOutKeys.size)
     }
 
     @Test

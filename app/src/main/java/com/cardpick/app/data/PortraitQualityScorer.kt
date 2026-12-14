@@ -341,6 +341,66 @@ object PortraitQualityScorer {
     }
 
     /**
+     * Cohort-calibrates Stage 2 1:1 sensor patch sharpness values onto the finalist group's Stage 1
+     * scale before committing them atomically.
+     *
+     * Raw 1:1 24MP pixels have lower per-pixel gradient energy than 4× downscaled 1616px MPF
+     * previews; without cohort calibration, refined top-3 finalists drop below unrefined lower-ranked
+     * frames in the same burst. Anchoring the sharpest 1:1 finalist to the finalist cohort's Stage 1
+     * sharpness peak preserves exact Stage 2 relative focus ordering while keeping all cards on one
+     * consistent 0..100 scale.
+     */
+    fun calibrateStage2Finalists(
+        stage1Finalists: Map<String, RawPortraitEvaluation>,
+        rawStage2Sharpness: Map<String, Float>
+    ): Map<String, RawPortraitEvaluation> {
+        if (stage1Finalists.isEmpty() || rawStage2Sharpness.isEmpty()) return emptyMap()
+        val validEntries = rawStage2Sharpness.filterKeys { it in stage1Finalists }
+        if (validEntries.isEmpty()) return emptyMap()
+
+        val anchorHigh = validEntries.keys
+            .mapNotNull { stage1Finalists[it]?.mpfSharpnessNorm }
+            .maxOrNull()
+            ?.coerceIn(0f, 1f) ?: return emptyMap()
+        val maxOrig = validEntries.values.maxOrNull() ?: 0f
+
+        val calibrated = LinkedHashMap<String, RawPortraitEvaluation>(validEntries.size)
+        for ((key, origSharp) in validEntries) {
+            val base = stage1Finalists[key] ?: continue
+            val mappedSharp = if (maxOrig <= 0.001f) {
+                base.mpfSharpnessNorm
+            } else {
+                val relRatio = (origSharp / maxOrig).coerceIn(0f, 1f)
+                (anchorHigh * (0.45f + 0.55f * relRatio)).coerceIn(0f, 1f)
+            }
+            calibrated[key] = base.copy(originalSharpnessNorm = mappedSharp)
+        }
+        return calibrated
+    }
+
+    /**
+     * Computes raw 1:1 original patch sharpness for a single finalist without mutating Stage 1 scale.
+     * Call [calibrateStage2Finalists] once all finalists finish to commit atomically.
+     */
+    suspend fun measureOriginalEyeSharpness(
+        context: Context,
+        photo: SdPhoto,
+        existing: RawPortraitEvaluation
+    ): Float? = withContext(Dispatchers.IO) {
+        coroutineContext.ensureActive()
+        val loadResult = OtgThumbnailLoader.ensureOriginalCached(context, photo)
+        val origFile = (loadResult as? OriginalLoadResult.Success)?.file ?: return@withContext null
+        withContext(inferenceDispatcher) {
+            coroutineContext.ensureActive()
+            computeOriginalPatchSharpness(
+                file = origFile,
+                normDisplayX = existing.targetCropNormX,
+                normDisplayY = existing.targetCropNormY
+            )
+        }
+    }
+
+    /**
      * Stage 1: Score a single photo strictly from its locally cached preview/thumbnail file.
      * Never touches OTG I/O or [OtgThumbnailLoader]'s single-concurrency channel.
      */

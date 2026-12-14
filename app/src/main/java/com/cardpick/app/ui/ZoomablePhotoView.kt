@@ -927,6 +927,16 @@ internal fun ZoomablePhotoPage(
         }
 
         val activeLoader = otgLoader ?: return@Box
+        // Sony MPF previews (1616x1080) encode the full 3:2 sensor FOV squeezed by 0.25% to hit 16px MCU alignment.
+        // Using FillBounds once orientation matches unrotatedFitted eliminates the 1-2px horizontal/vertical shrink on handoff.
+        var thumbIntrinsicAspect by remember(photo.key) { mutableFloatStateOf(0f) }
+        var previewIntrinsicAspect by remember(photo.key) { mutableFloatStateOf(0f) }
+        val thumbScale = if (thumbIntrinsicAspect > 0.1f &&
+            abs(thumbIntrinsicAspect - imageAspectRatio) / imageAspectRatio < 0.03f
+        ) ContentScale.FillBounds else ContentScale.Crop
+        val previewScale = if (previewIntrinsicAspect > 0.1f &&
+            abs(previewIntrinsicAspect - imageAspectRatio) / imageAspectRatio < 0.03f
+        ) ContentScale.FillBounds else ContentScale.Crop
 
         // Layer 0: Instant already-cached GRID_THUMB fallback pinned to exact unrotatedFitted frame
         AsyncImage(
@@ -936,12 +946,22 @@ internal fun ZoomablePhotoPage(
                 .build(),
             imageLoader = activeLoader,
             contentDescription = null,
-            contentScale = ContentScale.Crop,
+            contentScale = thumbScale,
+            onSuccess = { state ->
+                val d = state.result.drawable
+                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                    val rawAspect = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                    thumbIntrinsicAspect = rawAspect
+                    if (regionSession == null && previewIntrinsicAspect <= 0.1f) {
+                        imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
+                    }
+                }
+            },
             modifier = transformMod
         )
 
         // Layer 1: Urgent-priority 1616x1080 MPF HD preview pinned to exact unrotatedFitted frame
-        // (eliminates 1-2px vertical shift when transitioning to 6000x4000 original)
+        // (FillBounds matches Canvas drawDestRect 1:1 -> 0.0px shift on both horizontal & vertical axes)
         AsyncImage(
             model = ImageRequest.Builder(context)
                 .data(OtgThumbRequest(photo, OtgImageQuality.FULL_PREVIEW))
@@ -949,13 +969,15 @@ internal fun ZoomablePhotoPage(
                 .build(),
             imageLoader = activeLoader,
             contentDescription = photo.name,
-            contentScale = ContentScale.Crop,
+            contentScale = previewScale,
             onSuccess = { state ->
                 val d = state.result.drawable
-                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0 && regionSession == null) {
-                    imageAspectRatio = snapNearStandardCameraAspect(
-                        d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
-                    )
+                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                    val rawAspect = d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                    previewIntrinsicAspect = rawAspect
+                    if (regionSession == null) {
+                        imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
+                    }
                 }
             },
             modifier = transformMod

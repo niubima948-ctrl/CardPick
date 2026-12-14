@@ -289,7 +289,7 @@ fun FullScreenPreviewOverlayPreview(
             onSetRating = { _, _ -> },
             onToggleFlag = { _, _ -> },
             onToggleSelect = {},
-            onImportSingle = {},
+            onImportSingle = { _, _ -> },
             onDeleteSingle = {},
             onShowMessage = {},
             onClose = {},

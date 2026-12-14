@@ -25,44 +25,49 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.BurstMode
 import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.HighQuality
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SdCard
-import androidx.compose.material.icons.automirrored.rounded.CompareArrows
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.CenterFocusStrong
-import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.BurstMode
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Slider
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -89,6 +94,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cardpick.app.data.AppSettings
+import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.data.BurstDetectionMode
 import com.cardpick.app.data.FocusPointDisplayMode
 import com.cardpick.app.data.PortraitWeightPreset
@@ -129,10 +135,11 @@ fun SettingsScreen(
         onRefreshCacheSize()
     }
 
-    var showVolumeDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
     var showMirrorDialog by remember { mutableStateOf(false) }
     var showFocusPointDialog by remember { mutableStateOf(false) }
     var showBurstModeDialog by remember { mutableStateOf(false) }
+    var showBurstWeightsDialog by remember { mutableStateOf(false) }
     var showDiagDialog by remember { mutableStateOf(false) }
     var showUsbProbeDialog by remember { mutableStateOf(false) }
     var developerDiagUnlocked by remember { mutableStateOf(false) }
@@ -182,14 +189,14 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxSize()
         ) {
             item(key = "section_storage") {
-                SettingsSection(title = "照片来源与存储") {
+                SettingsSection(title = "存储与连接") {
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Usb,
-                        title = "USB 高速直连",
+                        title = "USB 直连",
                         subtitle = if (isUsbDirectActive) {
-                            "已连接 · 直读读卡器与相机，浏览更稳防掉盘"
+                            "已连接 · 正在直读"
                         } else {
-                            "推荐开启 · 插卡或直连相机时更流畅稳定"
+                            "直读读卡器与相机，防掉盘"
                         },
                         checked = settings.enableUsbDirectDrive,
                         onCheckedChange = {
@@ -199,11 +206,11 @@ fun SettingsScreen(
                     SettingsCardDivider()
                     SettingsActionRow(
                         icon = Icons.Rounded.FolderOpen,
-                        title = "切换照片目录",
+                        title = "照片目录",
                         subtitle = if (hasSource && folderName.isNotBlank()) {
                             "当前：$folderName"
                         } else {
-                            "手动选择 SD 卡或本机文件夹"
+                            "选择 SD 卡或本机文件夹"
                         },
                         onClick = {
                             onClose()
@@ -213,19 +220,19 @@ fun SettingsScreen(
                     SettingsCardDivider()
                     SettingsActionRow(
                         icon = Icons.Rounded.SdCard,
-                        title = "全部文件访问权限",
+                        title = "全部文件权限",
                         subtitle = if (hasAllFilesAccess) {
-                            "已开启 · 插卡自动识别 DCIM 目录"
+                            "已授权 · 插卡自动识别"
                         } else {
-                            "未开启 · 点击前往系统设置授权"
+                            "未授权 · 前往系统设置开启"
                         },
                         onClick = onRequestAllFilesAccess
                     )
                     SettingsCardDivider()
                     SettingsSwitchRow(
                         icon = Icons.Rounded.DeleteSweep,
-                        title = "联动删除 RAW 与伴生文件",
-                        subtitle = "删除 JPG 时一并清理同名的 RAW 与 .xmp 文件",
+                        title = "联动删除 RAW",
+                        subtitle = "删 JPG 时同步清理同名 RAW 与 .xmp",
                         checked = settings.linkedDeleteRelated,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(linkedDeleteRelated = it))
@@ -234,23 +241,48 @@ fun SettingsScreen(
                     SettingsCardDivider()
                     SettingsActionRow(
                         icon = Icons.Rounded.CleaningServices,
-                        title = "清理本地缓存",
+                        title = "本地缓存",
                         subtitle = if (cacheSizeBytes > 0L) {
-                            "已占用 ${formatCacheSize(cacheSizeBytes)} · 点击清空缩略图与原图缓存"
+                            "已占用 ${formatCacheSize(cacheSizeBytes)} · 轻点清空"
                         } else {
-                            "当前无本地缓存"
+                            "当前无缓存"
                         },
                         onClick = onClearCache
+                    )
+                    SettingsCardDivider()
+                    SettingsActionRow(
+                        icon = Icons.Rounded.CloudDownload,
+                        title = "插件更新源",
+                        subtitle = if (settings.githubMirrorPrefix.isBlank()) {
+                            "校验官方直连 · 下载自动加速"
+                        } else {
+                            settings.githubMirrorPrefix
+                        },
+                        onClick = { showMirrorDialog = true }
                     )
                 }
             }
 
             item(key = "section_viewer") {
-                SettingsSection(title = "看图与预览") {
+                SettingsSection(title = "显示与预览") {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.DarkMode,
+                        title = "主题外观",
+                        subtitle = settings.themeMode.label,
+                        onClick = { showThemeDialog = true }
+                    )
+                    SettingsCardDivider()
+                    SettingsGridColumnsRow(
+                        columns = settings.safeGridColumns,
+                        onSelectColumns = { cols ->
+                            onUpdateSettings(settings.copy(gridColumns = cols))
+                        }
+                    )
+                    SettingsCardDivider()
                     SettingsSwitchRow(
                         icon = Icons.Rounded.ScreenRotation,
                         title = "横图竖屏铺满",
-                        subtitle = "竖屏浏览横图时自动旋转 90° 铺满画面",
+                        subtitle = "竖屏看横图自动旋转 90°",
                         checked = settings.rotateLandscapeInPortrait,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(rotateLandscapeInPortrait = it))
@@ -259,8 +291,8 @@ fun SettingsScreen(
                     SettingsCardDivider()
                     SettingsSwitchRow(
                         icon = Icons.Rounded.HighQuality,
-                        title = "停留自动加载原图",
-                        subtitle = "全屏停留时自动载入高清原图，关闭后仅在放大时加载",
+                        title = "停留加载原图",
+                        subtitle = "关闭后仅在放大时加载",
                         checked = settings.autoLoadOriginal,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(autoLoadOriginal = it))
@@ -270,91 +302,90 @@ fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Rounded.CenterFocusWeak,
                         title = "对焦点显示",
-                        subtitle = "${settings.focusPointDisplayMode.label} · 轻点对焦框可 1:1 放大验焦",
+                        subtitle = "${settings.focusPointDisplayMode.label} · 轻点 1:1 验焦",
                         onClick = { showFocusPointDialog = true }
                     )
                     SettingsCardDivider()
-                    SettingsActionRow(
+                    SettingsSwitchRow(
                         icon = Icons.AutoMirrored.Rounded.VolumeUp,
-                        title = "音量键快捷操作",
-                        subtitle = settings.volumeKeyAction.label,
-                        onClick = { showVolumeDialog = true }
+                        title = "音量键切图",
+                        subtitle = "全屏时用音量键切换上下张",
+                        checked = settings.volumeKeyAction == VolumeKeyAction.NAVIGATE,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings(
+                                settings.copy(
+                                    volumeKeyAction = if (enabled) VolumeKeyAction.NAVIGATE else VolumeKeyAction.NONE
+                                )
+                            )
+                        }
                     )
                 }
             }
 
             item(key = "section_rating") {
-                SettingsSection(title = "选片与评价") {
+                SettingsSection(title = "选片与连拍") {
                     SettingsSwitchRow(
                         icon = Icons.Rounded.StarOutline,
-                        title = "星级与选取/弃用栏",
-                        subtitle = "在全屏预览底部显示 1–5 星及选取/弃用快捷操作",
+                        title = "评价与星级栏",
+                        subtitle = "全屏底部显示星级与选取/弃用",
                         checked = settings.enableRatingTools,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(enableRatingTools = it))
                         }
                     )
-                    SettingsCardDivider()
-                    SettingsSwitchRow(
-                        icon = Icons.AutoMirrored.Rounded.CompareArrows,
-                        title = "对比栏显示选取/弃用图标",
-                        subtitle = "在双图对比参数栏星标旁显示快捷选取与弃用按钮",
-                        checked = settings.showCompareFlagActions,
-                        onCheckedChange = {
-                            onUpdateSettings(settings.copy(showCompareFlagActions = it))
-                        }
-                    )
-                    SettingsCardDivider()
-                    SettingsActionRow(
-                        icon = Icons.Rounded.BurstMode,
-                        title = "连拍组识别模式",
-                        subtitle = "${settings.burstDetectionMode.label} · ${
-                            if (settings.burstDetectionMode == BurstDetectionMode.STRICT_BURST_ONLY)
-                                "仅整理相机真连拍，排除快手单拍"
-                            else
-                                "极短时间内的单手快拍也归为连拍组"
-                        }",
-                        onClick = { showBurstModeDialog = true }
-                    )
-                    SettingsCardDivider()
-                    SettingsSwitchRow(
-                        icon = Icons.Rounded.Layers,
-                        title = "网格连拍折叠",
-                        subtitle = "将同组连拍折叠为 ×N 叠片卡片，可随时切回平铺浏览",
-                        checked = settings.enableBurstStacking,
-                        onCheckedChange = {
-                            onUpdateSettings(settings.copy(enableBurstStacking = it))
-                        }
-                    )
-                    SettingsCardDivider()
-                    SettingsSwitchRow(
-                        icon = Icons.Rounded.AutoAwesome,
-                        title = "连拍自动评估",
-                        subtitle = "离线识别睁眼、神态与眼部清晰度并推荐最佳张，关闭时默认展示首张",
-                        checked = settings.enableBurstAutoScoring,
-                        onCheckedChange = {
-                            onUpdateSettings(settings.copy(enableBurstAutoScoring = it))
-                        }
-                    )
                     AnimatedVisibility(
-                        visible = settings.enableBurstAutoScoring,
+                        visible = settings.enableRatingTools,
                         enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
                         exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             SettingsCardDivider()
-                            BurstScoringWeightsSection(
-                                settings = settings,
-                                onUpdateSettings = onUpdateSettings
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Bolt,
+                                title = "一键评星",
+                                subtitle = if (settings.enableQuickOneTapRating) {
+                                    "单击打 ${settings.quickRatingStar}★，长按展开细选"
+                                } else {
+                                    "单击星标直接打固定星级，无需二次点选"
+                                },
+                                checked = settings.enableQuickOneTapRating,
+                                onCheckedChange = {
+                                    onUpdateSettings(settings.copy(enableQuickOneTapRating = it))
+                                }
+                            )
+                            AnimatedVisibility(
+                                visible = settings.enableQuickOneTapRating,
+                                enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
+                                exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    SettingsCardDivider()
+                                    QuickRatingStarSection(
+                                        selectedStar = settings.quickRatingStar,
+                                        onSelectStar = { star ->
+                                            onUpdateSettings(settings.copy(quickRatingStar = star.coerceIn(1, 5)))
+                                        }
+                                    )
+                                }
+                            }
+                            SettingsCardDivider()
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.SkipNext,
+                                title = "评星后切下一张",
+                                subtitle = "打星后自动翻页，清零时停留",
+                                checked = settings.autoAdvanceAfterRating,
+                                onCheckedChange = {
+                                    onUpdateSettings(settings.copy(autoAdvanceAfterRating = it))
+                                }
                             )
                             SettingsCardDivider()
                             SettingsSwitchRow(
-                                icon = Icons.Rounded.CenterFocusStrong,
-                                title = "原图眼部精算",
-                                subtitle = "点开连拍组时对前 2–3 张决赛候选解码眼部 1:1 原像素切片复核微跑焦",
-                                checked = settings.enableBurstOriginalEyeRefine,
+                                icon = Icons.AutoMirrored.Rounded.CompareArrows,
+                                title = "对比栏选取/弃用",
+                                subtitle = "双图对比参数栏显示快捷标记图标",
+                                checked = settings.showCompareFlagActions,
                                 onCheckedChange = {
-                                    onUpdateSettings(settings.copy(enableBurstOriginalEyeRefine = it))
+                                    onUpdateSettings(settings.copy(showCompareFlagActions = it))
                                 }
                             )
                         }
@@ -362,11 +393,11 @@ fun SettingsScreen(
                     SettingsCardDivider()
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Description,
-                        title = "评价写入 SD 卡 (.xmp)",
+                        title = "写入 .xmp",
                         subtitle = if (isUsbDirectActive) {
-                            "USB 直连期间先存本地，可一键安全写回标准 Adobe .xmp"
+                            "USB 直连暂存本地，可随时一键写回"
                         } else {
-                            "生成标准 Adobe .xmp，Lightroom 与 Bridge 可直接识别"
+                            "兼容 Lightroom 与 Bridge"
                         },
                         checked = settings.syncRatingToXmp,
                         enabled = settings.enableRatingTools,
@@ -383,32 +414,60 @@ fun SettingsScreen(
                             SettingsCardDivider()
                             SettingsActionRow(
                                 icon = Icons.Rounded.Sync,
-                                title = if (isSyncingXmp) "正在写回 .xmp 到 SD 卡…" else "将评价写回 SD 卡 (.xmp)",
+                                title = if (isSyncingXmp) "正在写回 .xmp…" else "立即写回 .xmp",
                                 subtitle = when {
-                                    isSyncingXmp -> "正在安全切换存储通道并写入，请勿拔卡"
-                                    unsyncedXmpCount > 0 -> "有 $unsyncedXmpCount 项新评价待同步，写回后自动恢复高速直连"
-                                    else -> "将已标记的星级与旗标写回 SD 卡标准 .xmp 文件"
+                                    isSyncingXmp -> "正在切换存储通道写入，请勿拔卡"
+                                    unsyncedXmpCount > 0 -> "$unsyncedXmpCount 项待同步，写回后恢复直连"
+                                    else -> "将已评价照片写入 SD 卡 .xmp"
                                 },
                                 isLoading = isSyncingXmp,
                                 onClick = { if (!isSyncingXmp) onSyncRatingsToCardXmp() }
                             )
                         }
                     }
-                }
-            }
-
-            item(key = "section_plugin_network") {
-                SettingsSection(title = "A7C 插件在线更新") {
-                    SettingsActionRow(
-                        icon = Icons.Rounded.CloudDownload,
-                        title = "GitHub 加速源前缀",
-                        subtitle = if (settings.githubMirrorPrefix.isBlank()) {
-                            "自动（内置国内加速节点 + 官方直连回退）"
-                        } else {
-                            settings.githubMirrorPrefix
-                        },
-                        onClick = { showMirrorDialog = true }
+                    SettingsCardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.Layers,
+                        title = "连拍折叠",
+                        subtitle = "同组连拍叠放为 ×N 卡片",
+                        checked = settings.enableBurstStacking,
+                        onCheckedChange = {
+                            onUpdateSettings(settings.copy(enableBurstStacking = it))
+                        }
                     )
+                    SettingsCardDivider()
+                    SettingsActionRow(
+                        icon = Icons.Rounded.BurstMode,
+                        title = "连拍识别模式",
+                        subtitle = settings.burstDetectionMode.label,
+                        onClick = { showBurstModeDialog = true }
+                    )
+                    SettingsCardDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        title = "连拍智能推荐",
+                        subtitle = "离线评估睁眼、神态与清晰度",
+                        checked = settings.enableBurstAutoScoring,
+                        onCheckedChange = {
+                            onUpdateSettings(settings.copy(enableBurstAutoScoring = it))
+                        }
+                    )
+                    AnimatedVisibility(
+                        visible = settings.enableBurstAutoScoring,
+                        enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
+                        exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            SettingsCardDivider()
+                            val refineTag = if (settings.enableBurstOriginalEyeRefine) " · 1:1 精算开" else ""
+                            SettingsActionRow(
+                                icon = Icons.Rounded.Tune,
+                                title = "人像评估偏好",
+                                subtitle = "${settings.portraitScoringWeights.summaryText()}$refineTag",
+                                onClick = { showBurstWeightsDialog = true }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -416,8 +475,8 @@ fun SettingsScreen(
                 SettingsSection(title = "关于") {
                     SettingsInfoRow(
                         icon = Icons.Rounded.Info,
-                        title = "导片 v2.5.1",
-                        subtitle = "专为移动选片打造 · 极速看图、无损导入与 .xmp 协同",
+                        title = "CardPick v2.5.4",
+                        subtitle = "极速选片 · 无损导入 · A7C 插件",
                         onClick = {
                             val now = System.currentTimeMillis()
                             if (now - lastVersionTapMs > 1500L) {
@@ -432,10 +491,10 @@ fun SettingsScreen(
                                     remaining <= 0 -> {
                                         developerDiagUnlocked = true
                                         versionTapCount = 0
-                                        onShowMessage("已展开开发者诊断工具")
+                                        onShowMessage("已展开开发者诊断")
                                     }
                                     remaining <= 2 -> {
-                                        onShowMessage("再点 $remaining 次展开诊断工具")
+                                        onShowMessage("再点 $remaining 次展开诊断")
                                     }
                                 }
                             }
@@ -444,19 +503,13 @@ fun SettingsScreen(
                 }
             }
 
-            item(key = "section_dev_diag") {
-                AnimatedVisibility(
-                    visible = developerDiagUnlocked,
-                    enter = expandVertically(tween(260, easing = SettingsEaseOut)) +
-                        fadeIn(tween(220, easing = SettingsEaseOut)),
-                    exit = shrinkVertically(tween(200, easing = SettingsEaseIn)) +
-                        fadeOut(tween(150, easing = SettingsEaseIn))
-                ) {
+            if (developerDiagUnlocked) {
+                item(key = "section_dev_diag") {
                     SettingsSection(title = "开发者诊断") {
                         SettingsActionRow(
                             icon = Icons.Rounded.BugReport,
                             title = "OTG 读写诊断",
-                            subtitle = "执行 4 项读写对照测试并导出底层挂载日志",
+                            subtitle = "执行 4 项对照测试并导出日志",
                             onClick = {
                                 showDiagDialog = true
                                 if (!isRunningDiagnostics && diagReport.isBlank()) {
@@ -467,15 +520,15 @@ fun SettingsScreen(
                         SettingsCardDivider()
                         SettingsActionRow(
                             icon = Icons.Rounded.Usb,
-                            title = "USB 直驱链路压测",
-                            subtitle = "只读校验读卡器高速直连的吞吐与长时稳定性",
+                            title = "USB 直连压测",
+                            subtitle = "只读校验吞吐与长时稳定性",
                             onClick = { showUsbProbeDialog = true }
                         )
                         SettingsCardDivider()
                         SettingsActionRow(
                             icon = Icons.Rounded.Close,
-                            title = "隐藏诊断工具",
-                            subtitle = "收起调试入口，后续可连点版本号 5 次重新展开",
+                            title = "隐藏诊断",
+                            subtitle = "连点版本号 5 次可重新展开",
                             onClick = {
                                 developerDiagUnlocked = false
                                 versionTapCount = 0
@@ -485,6 +538,48 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showThemeDialog) {
+        AlertDialog(
+            onDismissRequest = { showThemeDialog = false },
+            title = { Text("主题外观", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AppThemeMode.entries.forEach { option ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onUpdateSettings(settings.copy(themeMode = option))
+                                    showThemeDialog = false
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            RadioButton(
+                                selected = settings.themeMode == option,
+                                onClick = {
+                                    onUpdateSettings(settings.copy(themeMode = option))
+                                    showThemeDialog = false
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showThemeDialog = false }) {
+                    Text("完成")
+                }
+            }
+        )
     }
 
     if (showFocusPointDialog) {
@@ -539,7 +634,7 @@ fun SettingsScreen(
     if (showBurstModeDialog) {
         AlertDialog(
             onDismissRequest = { showBurstModeDialog = false },
-            title = { Text("连拍组识别模式", fontWeight = FontWeight.SemiBold) },
+            title = { Text("连拍识别模式", fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     BurstDetectionMode.entries.forEach { option ->
@@ -585,17 +680,75 @@ fun SettingsScreen(
         )
     }
 
+    if (showBurstWeightsDialog) {
+        AlertDialog(
+            onDismissRequest = { showBurstWeightsDialog = false },
+            title = { Text("人像评估偏好", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    BurstScoringWeightsSection(
+                        settings = settings,
+                        onUpdateSettings = onUpdateSettings
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onUpdateSettings(
+                                    settings.copy(enableBurstOriginalEyeRefine = !settings.enableBurstOriginalEyeRefine)
+                                )
+                            }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "原图眼部精算",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "展开连拍时解码候选 1:1 眼部切片复核跑焦",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.enableBurstOriginalEyeRefine,
+                            onCheckedChange = {
+                                onUpdateSettings(settings.copy(enableBurstOriginalEyeRefine = it))
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBurstWeightsDialog = false }) {
+                    Text("完成")
+                }
+            }
+        )
+    }
+
     if (showMirrorDialog) {
         var draftMirror by remember(settings.githubMirrorPrefix) {
             mutableStateOf(settings.githubMirrorPrefix)
         }
         AlertDialog(
             onDismissRequest = { showMirrorDialog = false },
-            title = { Text("GitHub 加速源前缀", fontWeight = FontWeight.SemiBold) },
+            title = { Text("插件更新源", fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "留空将自动轮询内置国内加速节点与官方直连；如需指定自建或第三方代理，请填写前缀（如 https://ghfast.top/）。",
+                        text = "SHA256SUMS 校验清单优先直连 GitHub 官方，压缩包下载自动轮询加速节点；可填写自定义代理前缀。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -603,8 +756,8 @@ fun SettingsScreen(
                         value = draftMirror,
                         onValueChange = { draftMirror = it },
                         singleLine = true,
-                        label = { Text("加速前缀（留空为自动）") },
-                        placeholder = { Text("https://ghfast.top/") },
+                        label = { Text("加速前缀（留空自动）") },
+                        placeholder = { Text("https://gh-proxy.org/") },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -627,47 +780,6 @@ fun SettingsScreen(
                     }
                 ) {
                     Text("恢复自动")
-                }
-            }
-        )
-    }
-
-    if (showVolumeDialog) {
-        AlertDialog(
-            onDismissRequest = { showVolumeDialog = false },
-            title = { Text("音量键快捷操作", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    VolumeKeyAction.entries.forEach { option ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onUpdateSettings(settings.copy(volumeKeyAction = option))
-                                    showVolumeDialog = false
-                                }
-                                .padding(vertical = 8.dp)
-                        ) {
-                            RadioButton(
-                                selected = settings.volumeKeyAction == option,
-                                onClick = {
-                                    onUpdateSettings(settings.copy(volumeKeyAction = option))
-                                    showVolumeDialog = false
-                                }
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = option.label,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showVolumeDialog = false }) {
-                    Text("完成")
                 }
             }
         )
@@ -717,7 +829,7 @@ fun SettingsScreen(
                         }
                     } else {
                         Text(
-                            text = "点击「重新测试」将对当前 SD 卡执行 64KB 顺序读、16KB 限速读、同文件 3 次重读与 MPF Seek 对照测试，并附带实时异常日志。",
+                            text = "对当前 SD 卡执行 4 项读写对照测试并导出底层日志。",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -728,7 +840,7 @@ fun SettingsScreen(
                     Button(
                         onClick = {
                             clipboardManager.setText(AnnotatedString(diagReport))
-                            onShowMessage("诊断报告已复制到剪贴板")
+                            onShowMessage("已复制诊断报告")
                         }
                     ) {
                         Icon(
@@ -737,7 +849,7 @@ fun SettingsScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("复制报告")
+                        Text("复制")
                     }
                 }
             },
@@ -745,7 +857,7 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (!isRunningDiagnostics) {
                         TextButton(onClick = onRunDiagnostics) {
-                            Text("重新测试")
+                            Text("重测")
                         }
                         TextButton(onClick = { showDiagDialog = false }) {
                             Text("关闭")
@@ -759,7 +871,7 @@ fun SettingsScreen(
     if (showUsbProbeDialog) {
         AlertDialog(
             onDismissRequest = { if (!isRunningDiagnostics) showUsbProbeDialog = false },
-            title = { Text("USB 直驱链路压测", fontWeight = FontWeight.SemiBold) },
+            title = { Text("USB 直连压测", fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -776,13 +888,13 @@ fun SettingsScreen(
                                 strokeCap = StrokeCap.Round
                             )
                             Text(
-                                text = diagProgress.ifBlank { "正在运行 USB 直驱压测…" },
+                                text = diagProgress.ifBlank { "压测运行中…" },
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
                     } else {
                         Text(
-                            text = "只读接管 USB 读卡器或相机，执行 512MB 逐字节零错校验或 4 分钟长时保活耐力测。",
+                            text = "只读接管 USB 读卡器，执行 512MB 逐字节校验或 4 分钟保活测。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -794,13 +906,13 @@ fun SettingsScreen(
                                 onClick = { onRunUsbRawProbe(UsbProbeMode.QUICK) },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("512MB 校验测速", fontSize = 12.sp)
+                                Text("512MB 校验", fontSize = 12.sp)
                             }
                             Button(
                                 onClick = { onRunUsbRawProbe(UsbProbeMode.ENDURANCE_4M) },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("4 分钟保活测", fontSize = 12.sp)
+                                Text("4 分钟保活", fontSize = 12.sp)
                             }
                         }
                         if (diagReport.isNotBlank()) {
@@ -828,13 +940,13 @@ fun SettingsScreen(
             confirmButton = {
                 if (isRunningDiagnostics) {
                     TextButton(onClick = onCancelDiagnostics) {
-                        Text("停止测试")
+                        Text("停止")
                     }
                 } else if (diagReport.isNotBlank()) {
                     Button(
                         onClick = {
                             clipboardManager.setText(AnnotatedString(diagReport))
-                            onShowMessage("USB 压测报告已复制到剪贴板")
+                            onShowMessage("已复制压测报告")
                         }
                     ) {
                         Icon(
@@ -843,7 +955,7 @@ fun SettingsScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("复制报告")
+                        Text("复制")
                     }
                 }
             },
@@ -855,6 +967,57 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun SettingsGridColumnsRow(
+    columns: Int,
+    onSelectColumns: (Int) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.GridView,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+        Spacer(Modifier.width(16.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "网格列数",
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "调整选片预览密度",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(3, 4).forEach { col ->
+                val selected = columns == col
+                FilterChip(
+                    selected = selected,
+                    onClick = { onSelectColumns(col) },
+                    label = {
+                        Text(
+                            text = "${col} 列",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -1042,6 +1205,54 @@ private fun formatCacheSize(bytes: Long): String {
     }
 }
 
+@Composable
+private fun QuickRatingStarSection(
+    selectedStar: Int,
+    onSelectStar: (Int) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "默认一键星级",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            for (star in 1..5) {
+                val isSelected = selectedStar == star
+                FilterChip(
+                    selected = isSelected,
+                    onClick = { onSelectStar(star) },
+                    label = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Star,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "$star",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                )
+            }
+        }
+    }
+}
 
 @Composable
 private fun BurstScoringWeightsSection(
@@ -1054,24 +1265,11 @@ private fun BurstScoringWeightsSection(
     val exprPct = (100 - sharpPct - eyesPct).coerceAtLeast(0)
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(
-            text = "自定义打分权重",
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Text(
-            text = "按拍摄题材自由分配三项权重，调整后即时重算推荐排序",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             PortraitWeightPreset.entries.forEach { preset ->
@@ -1094,14 +1292,15 @@ private fun BurstScoringWeightsSection(
                     label = {
                         Text(
                             text = preset.label,
-                            style = MaterialTheme.typography.labelMedium
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1
                         )
                     }
                 )
             }
         }
         WeightSliderRow(
-            label = "清晰度（眼部 / 主体锐度）",
+            label = "清晰度",
             percentText = "$sharpPct%",
             value = settings.burstWeightSharpness,
             onValueChange = { v ->
@@ -1109,7 +1308,7 @@ private fun BurstScoringWeightsSection(
             }
         )
         WeightSliderRow(
-            label = "睁眼防闭眼",
+            label = "睁眼",
             percentText = "$eyesPct%",
             value = settings.burstWeightEyesOpen,
             onValueChange = { v ->
@@ -1117,7 +1316,7 @@ private fun BurstScoringWeightsSection(
             }
         )
         WeightSliderRow(
-            label = "表情神态",
+            label = "神态",
             percentText = "$exprPct%",
             value = settings.burstWeightExpression,
             onValueChange = { v ->
@@ -1154,7 +1353,7 @@ private fun WeightSliderRow(
         }
         Slider(
             value = value.toFloat(),
-            onValueChange = { onValueChange((it / 5f).toInt() * 5) },
+            onValueChange = { onValueChange(it.toInt().coerceIn(0, 100)) },
             valueRange = 0f..100f,
             steps = 19,
             modifier = Modifier.fillMaxWidth()

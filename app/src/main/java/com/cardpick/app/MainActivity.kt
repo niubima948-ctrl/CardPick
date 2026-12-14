@@ -23,10 +23,13 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.core.content.ContextCompat
+import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.ui.CardPickScreen
 import com.cardpick.app.ui.CardPickViewModel
 
@@ -52,7 +55,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            CardPickTheme {
+            val uiState by vm.uiState.collectAsState()
+            CardPickTheme(themeMode = uiState.settings.themeMode) {
                 val dirLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocumentTree()
                 ) { uri ->
@@ -151,8 +155,15 @@ private val FallbackDarkColors = darkColorScheme(
 )
 
 @Composable
-internal fun CardPickTheme(content: @Composable () -> Unit) {
-    val darkTheme = isSystemInDarkTheme()
+internal fun CardPickTheme(
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    content: @Composable () -> Unit
+) {
+    val darkTheme = when (themeMode) {
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+        AppThemeMode.LIGHT -> false
+        AppThemeMode.DARK -> true
+    }
     val context = LocalContext.current
     val useDynamic = !LocalInspectionMode.current && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val colorScheme = if (useDynamic) {

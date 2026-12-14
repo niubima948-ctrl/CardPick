@@ -148,4 +148,31 @@ class PortraitQualityScorerTest {
         assertEquals(0.7f, nx270, 0.001f)
         assertEquals(0.2f, ny270, 0.001f)
     }
+
+    @Test
+    fun stage2CohortCalibrationPreservesScaleAndPreventsUnrefinedUpset() {
+        val rawStage1 = mapOf(
+            "p1" to RawPortraitEvaluation("p1", mpfSharpnessNorm = 0.70f, faceSignals = PortraitFaceSignals.NoFace),
+            "p2" to RawPortraitEvaluation("p2", mpfSharpnessNorm = 0.67f, faceSignals = PortraitFaceSignals.NoFace),
+            "p3" to RawPortraitEvaluation("p3", mpfSharpnessNorm = 0.69f, faceSignals = PortraitFaceSignals.NoFace)
+        )
+        val unrefined4 = RawPortraitEvaluation("p4", mpfSharpnessNorm = 0.49f, faceSignals = PortraitFaceSignals.NoFace)
+
+        // Raw 1:1 sensor patch sharpness is lower in absolute terms than MPF, with p3 sharpest at 1:1
+        val calibrated = PortraitQualityScorer.calibrateStage2Finalists(
+            stage1Finalists = rawStage1,
+            rawStage2Sharpness = mapOf("p1" to 0.27f, "p2" to 0.30f, "p3" to 0.31f)
+        )
+
+        val weights = PortraitScoringWeights()
+        val s1 = PortraitQualityScorer.evaluateWithWeights(calibrated.getValue("p1"), weights)
+        val s2 = PortraitQualityScorer.evaluateWithWeights(calibrated.getValue("p2"), weights)
+        val s3 = PortraitQualityScorer.evaluateWithWeights(calibrated.getValue("p3"), weights)
+        val s4 = PortraitQualityScorer.evaluateWithWeights(unrefined4, weights)
+
+        assertTrue("1:1 sharpest finalist p3 must rank #1 over p2 and p1", s3.totalScore > s2.totalScore && s2.totalScore > s1.totalScore)
+        assertTrue("Refined finalists must stay above unrefined 4th-place photo", s1.totalScore > s4.totalScore)
+        assertTrue(s3.isOriginalRefined && s2.isOriginalRefined && s1.isOriginalRefined)
+        assertEquals(70, s3.displayScore100)
+    }
 }

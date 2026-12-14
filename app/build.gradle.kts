@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +15,8 @@ android {
         applicationId = "com.cardpick.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 31
-        versionName = "2.5.1"
+        versionCode = 34
+        versionName = "2.5.4"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -26,7 +28,7 @@ android {
     }
 
     val keystorePropsFile = rootProject.file("keystore.properties")
-    val keystoreProps = java.util.Properties().apply {
+    val keystoreProps = Properties().apply {
         if (keystorePropsFile.exists()) {
             keystorePropsFile.inputStream().use { load(it) }
         }

@@ -9,7 +9,11 @@ import android.location.Geocoder
 import android.net.Uri
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -179,14 +183,35 @@ internal fun PhotoExifSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = photo.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = photo.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (photo.isStandaloneCrop) {
+                                val aspectLabel = formatCropAspectLabel(metadata?.displayWidth ?: 0, metadata?.displayHeight ?: 0)
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ) {
+                                    Text(
+                                        text = if (aspectLabel != null) "CROP · $aspectLabel" else "CROP",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                         val headerSub = metadata?.formattedDateTime ?: formatExifFileSize(photo.sizeBytes)
                         Text(
                             text = headerSub,
@@ -232,11 +257,13 @@ internal fun PhotoExifSheet(
                     SonyColorAndFocusCard(metadata = metadata)
                 }
 
-                // Card 3: Mini Luminance / RGB Histogram (from cached MPF preview)
-                if (histogram != null) {
-                    AnimatedVisibility(visible = true, enter = fadeIn()) {
-                        MiniHistogramCard(histogram = histogram!!)
-                    }
+                // Card 3: Mini Luminance / RGB Histogram (true state-driven reveal, zero pop-in hard cut)
+                AnimatedVisibility(
+                    visible = histogram != null,
+                    enter = expandVertically(tween(220)) + fadeIn(tween(220)),
+                    exit = shrinkVertically(tween(160)) + fadeOut(tween(140))
+                ) {
+                    histogram?.let { MiniHistogramCard(histogram = it) }
                 }
 
                 // Card 4: SD Path, Companion .ARW/.XMP & Gallery Import Status
@@ -316,45 +343,47 @@ private fun ExposureAndCameraCard(
         metadata?.formattedAperture?.let { add("光圈" to it) }
         metadata?.exposureTimeFormatted?.let { add("快门" to it) }
         metadata?.iso?.let { add("ISO" to it.toString()) }
-        metadata?.formattedEv?.let { add("曝光补偿" to it) }
     }
 
     val detailRows = buildList {
-        metadata?.formattedDateTime?.let { add("拍摄时间" to it) }
+        metadata?.formattedEv?.let { add("曝光补偿" to it) }
         metadata?.formattedCameraName?.let { add("机身" to it) }
         metadata?.lensModel?.let { add("镜头" to it) }
-        metadata?.formattedResolution?.let { add("像素尺寸" to it) }
-        add("文件体积" to formatExifFileSize(photo.sizeBytes))
+        metadata?.formattedResolution?.let { add("分辨率" to it) }
+        add("大小" to formatExifFileSize(photo.sizeBytes))
     }
 
     ExifSectionCard(
         icon = Icons.Rounded.CameraAlt,
-        title = "核心曝光与机身镜头"
+        title = "曝光与器材"
     ) {
         if (telemetryItems.isNotEmpty()) {
-            FlowRow(
+            Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 telemetryItems.forEach { (label, value) ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.weight(1f)
                     ) {
                         Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                         ) {
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
                             )
                             Text(
                                 text = value,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -378,11 +407,11 @@ private fun ExposureAndCameraCard(
 @Composable
 private fun SonyColorAndFocusCard(metadata: PhotoMetadata) {
     val rows = buildList {
+        metadata.creativeStyle?.let { add("创意风格" to it) }
+        metadata.pictureProfile?.let { add("图片配置文件" to it) }
         metadata.whiteBalanceMode?.let { add("白平衡" to it) }
         metadata.colorTemperatureK?.let { add("色温" to "${it}K") }
         metadata.formattedWbShift?.let { add("白平衡偏移" to it) }
-        metadata.creativeStyle?.let { add("创意风格" to it) }
-        metadata.pictureProfile?.let { add("图片配置文件" to it) }
         metadata.meteringMode?.let { add("测光模式" to it) }
         metadata.focusMode?.let { add("对焦模式" to it) }
         val afArea = metadata.afAreaMode ?: metadata.focusPoint?.label
@@ -392,7 +421,7 @@ private fun SonyColorAndFocusCard(metadata: PhotoMetadata) {
 
     ExifSectionCard(
         icon = Icons.Rounded.Palette,
-        title = "色彩与对焦细节"
+        title = "色彩与对焦"
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             rows.forEach { (k, v) ->
@@ -406,7 +435,7 @@ private fun SonyColorAndFocusCard(metadata: PhotoMetadata) {
 private fun MiniHistogramCard(histogram: RgbHistogramData) {
     ExifSectionCard(
         icon = Icons.Rounded.Equalizer,
-        title = "亮度与 RGB 直方图"
+        title = "直方图"
     ) {
         Box(
             modifier = Modifier
@@ -474,9 +503,9 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
     ExifSectionCard(
         icon = Icons.Rounded.FolderOpen,
-        title = "文件与伴生状态"
+        title = "文件与伴生"
     ) {
-        ExifKeyValueRow(label = "存储路径", value = relPath, mono = true)
+        ExifKeyValueRow(label = "路径", value = relPath, mono = true)
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
@@ -489,9 +518,9 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
             val rawLabel = if (rawFiles.isNotEmpty()) {
                 val first = rawFiles.first()
                 val ext = first.name.substringAfterLast('.', "RAW").uppercase(Locale.US)
-                "同名 .$ext · ${formatExifFileSize(first.sizeBytes)}"
+                "$ext · ${formatExifFileSize(first.sizeBytes)}"
             } else {
-                "无同名 RAW"
+                "无 RAW"
             }
             StatusPillChip(
                 text = rawLabel,
@@ -500,9 +529,9 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
             // XMP companion badge
             val xmpLabel = when {
-                xmpFiles.isNotEmpty() -> "已关联 .XMP"
-                photo.rating > 0 || photo.flag != PhotoFlag.NONE -> "已本地评价（待写 .XMP）"
-                else -> "无 .XMP 伴生"
+                xmpFiles.isNotEmpty() -> "有 XMP"
+                photo.rating > 0 || photo.flag != PhotoFlag.NONE -> "待写 XMP"
+                else -> "无 XMP"
             }
             StatusPillChip(
                 text = xmpLabel,
@@ -511,7 +540,7 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
             // Gallery import status badge
             StatusPillChip(
-                text = if (photo.imported) "已导入手机相册" else "尚未导入相册",
+                text = if (photo.imported) "已导入" else "未导入",
                 highlighted = photo.imported,
                 icon = if (photo.imported) Icons.Rounded.DownloadDone else null
             )
@@ -818,5 +847,34 @@ private fun openInMapsApp(
     }.getOrDefault(false)
     if (!ok) {
         onError()
+    }
+}
+
+internal fun formatCropAspectLabel(width: Int, height: Int): String? {
+    if (width <= 0 || height <= 0) return null
+    val ratio = width.toDouble() / height.toDouble()
+    val known = listOf(
+        (17.0 / 6.0) to "17:6",
+        (65.0 / 24.0) to "65:24 XPan",
+        2.39 to "2.39:1",
+        2.35 to "2.35:1",
+        (21.0 / 9.0) to "21:9",
+        (16.0 / 9.0) to "16:9",
+        (3.0 / 2.0) to "3:2",
+        (4.0 / 3.0) to "4:3",
+        (5.0 / 4.0) to "5:4",
+        (7.0 / 6.0) to "7:6",
+        1.0 to "1:1",
+        (4.0 / 5.0) to "4:5",
+        (9.0 / 16.0) to "9:16"
+    )
+    val best = known.minByOrNull { kotlin.math.abs(it.first - ratio) }
+    if (best != null && kotlin.math.abs(best.first - ratio) <= 0.035) {
+        return best.second
+    }
+    return if (ratio >= 1.0) {
+        String.format(Locale.US, "%.2f:1", ratio)
+    } else {
+        String.format(Locale.US, "1:%.2f", 1.0 / ratio)
     }
 }

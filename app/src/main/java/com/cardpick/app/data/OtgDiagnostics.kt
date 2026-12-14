@@ -96,7 +96,7 @@ object OtgDiagnostics {
         val appCtx = context.applicationContext
         val sb = StringBuilder()
 
-        sb.appendLine("=== 导片 OTG 读写诊断报告 (v2.3.0) ===")
+        sb.appendLine("=== CardPick OTG 读写诊断报告 (v2.5.4) ===")
         sb.appendLine("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
         sb.appendLine("机型: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("系统: ${Build.DISPLAY}")

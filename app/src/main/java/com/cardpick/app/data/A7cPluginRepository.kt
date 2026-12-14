@@ -7,16 +7,19 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
 
 enum class PluginAccessChannel(val label: String) {
     NONE("未连接"),
-    USB_DIRECT("USB 直驱"),
+    USB_DIRECT("USB 直连"),
     FILE_SYSTEM("系统挂载"),
-    SAF("系统目录授权")
+    SAF("目录授权")
 }
 
 enum class PluginCardConnectionStatus {
@@ -26,11 +29,27 @@ enum class PluginCardConnectionStatus {
     PLUGIN_CARD
 }
 
+data class SmodHeaderInfo(
+    val version: Int,
+    val codeSize: Int,
+    val hookCount: Int,
+    val fnv1a32: Long
+)
+
+data class ModsQuotaSummary(
+    val fileCount: Int,
+    val totalBytes: Long
+)
+
 data class PluginFileEntry(
     val name: String,
     val sizeBytes: Long,
     val lastModifiedMillis: Long,
-    val hasZvLookHeader: Boolean = false
+    val hasZvLookHeader: Boolean = false,
+    val sha256: String = "",
+    val isProtectedCore: Boolean = false,
+    val isSoftSkin: Boolean = false,
+    val isFormatValid: Boolean = true
 )
 
 data class A7cPluginCardSnapshot(
@@ -44,6 +63,8 @@ data class A7cPluginCardSnapshot(
     val soundFiles: List<PluginFileEntry> = emptyList(),
     val safGrantedName: String? = null
 ) {
+    val totalModsBytes: Long get() = modFiles.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+
     companion object {
         val NoCard = A7cPluginCardSnapshot(
             connectionStatus = PluginCardConnectionStatus.NO_CARD,
@@ -71,7 +92,33 @@ object A7cPluginProtocol {
     const val ZVC_DIR = "ZVC"
     const val SAFE_MODE_FLAG_FILE = "A7C_OFF"
 
+    const val SOFT_SKIN_MOD_NAME = "SoftSkinMenu.mod"
+    val PROTECTED_CORE_MODS: Set<String> = setOf("MenuTouchFull.mod", "LookPicker.mod")
+
+    // Camera hard limits confirmed by upstream waisiwei17/sony-a7c-open-plugin
+    const val MIN_MOD_BYTES = 68
+    const val MAX_MOD_BYTES = 614_400 // 600 KiB
+    const val MAX_MOD_COUNT = 16
+    const val MAX_MODS_TOTAL_BYTES = 614_400L // 600 KiB
+    const val MAX_SMOD_HOOK_COUNT = 8
+    const val SMOD_HOOK_ENTRY_BYTES = 40
+
+    const val MIN_ZVC_BYTES = 64
+    const val MAX_ZVC_BYTES = 524_288 // 512 KiB
+
+    const val SOUND_FRAME_BYTES = 32
+    const val MAX_SOUND_BYTES = 29_440 // 0x7300
+
+    const val COLD_BOOT_HINT = "请插回相机并拔电池冷启动以生效"
+
     val REQUIRED_UPPERCASE_DIRS: List<String> = listOf(CROP_DIR, SOUNDS_DIR, ZVC_DIR)
+
+    private val SMOD_MAGIC = byteArrayOf(
+        'S'.code.toByte(),
+        'M'.code.toByte(),
+        'O'.code.toByte(),
+        'D'.code.toByte()
+    )
 
     private val ZVLOOK01_MAGIC = byteArrayOf(
         'Z'.code.toByte(),
@@ -86,6 +133,14 @@ object A7cPluginProtocol {
 
     private val ILLEGAL_FAT_CHARS = setOf('\\', '/', ':', '*', '?', '"', '<', '>', '|')
     private val CAMERA_SUBDIR_REGEX = Regex("^\\d{3}[A-Za-z0-9_]{5}$")
+
+    fun isProtectedCoreMod(fileName: String): Boolean {
+        return PROTECTED_CORE_MODS.any { it.equals(fileName.trim(), ignoreCase = true) }
+    }
+
+    fun isSoftSkinMod(fileName: String): Boolean {
+        return fileName.trim().equals(SOFT_SKIN_MOD_NAME, ignoreCase = true)
+    }
 
     /**
      * Resolves the SD card volume root directory from a photo scan directory such as
@@ -142,6 +197,162 @@ object A7cPluginProtocol {
             if (headerBytes[i] != ZVLOOK01_MAGIC[i]) return false
         }
         return true
+    }
+
+    fun computeFnv1a32(bytes: ByteArray, offset: Int, length: Int): Long {
+        var hash = 0x811c9dc5L
+        val end = offset + length
+        for (i in offset until end) {
+            hash = hash xor (bytes[i].toInt() and 0xFF).toLong()
+            hash = (hash * 0x01000193L) and 0xFFFFFFFFL
+        }
+        return hash
+    }
+
+    private fun readU32Le(bytes: ByteArray, offset: Int): Long {
+        return ((bytes[offset].toInt() and 0xFF).toLong()) or
+            ((bytes[offset + 1].toInt() and 0xFF).toLong() shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF).toLong() shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF).toLong() shl 24)
+    }
+
+    /**
+     * Validates a Sony α7C SMOD v1/v2 `.mod` binary:
+     * - Size in [68 B .. 600 KiB]
+     * - Magic `SMOD` at 0..3
+     * - Version 1 or 2 at 4..7 (uint32 LE)
+     * - `code_size > 0` and 4-byte aligned, `hook_count <= 8`
+     * - File length >= `68 + hook_count * 40 + code_size`
+     * - FNV-1a 32-bit digest of code section matches header `fnv1a_32`
+     */
+    fun validateSmodContent(bytes: ByteArray, fileName: String = ""): Result<SmodHeaderInfo> {
+        val label = if (fileName.isNotBlank()) "「$fileName」" else "该 .mod 文件"
+        if (bytes.size < MIN_MOD_BYTES) {
+            return Result.failure(IllegalArgumentException("$label 长度不足 68 字节，不是有效的 SMOD 插件"))
+        }
+        if (bytes.size > MAX_MOD_BYTES) {
+            return Result.failure(IllegalArgumentException("$label 体积超过 600 KiB 相机硬上限"))
+        }
+        for (i in SMOD_MAGIC.indices) {
+            if (bytes[i] != SMOD_MAGIC[i]) {
+                return Result.failure(IllegalArgumentException("$label 缺少 SMOD 文件头标识"))
+            }
+        }
+        val version = readU32Le(bytes, 4)
+        if (version != 1L && version != 2L) {
+            return Result.failure(IllegalArgumentException("$label SMOD 版本不受支持（仅支持 v1/v2）"))
+        }
+
+        val codeSize: Long
+        val hookCount: Long
+        val headerFnv: Long
+        if (version == 2L) {
+            codeSize = readU32Le(bytes, 44)
+            headerFnv = readU32Le(bytes, 48)
+            hookCount = readU32Le(bytes, 64)
+        } else {
+            codeSize = readU32Le(bytes, 48)
+            hookCount = readU32Le(bytes, 60)
+            headerFnv = readU32Le(bytes, 64)
+        }
+
+        if (codeSize <= 0L || codeSize % 4L != 0L) {
+            return Result.failure(IllegalArgumentException("$label 代码段长度异常（需 > 0 且为 4 字节整数倍）"))
+        }
+        if (hookCount > MAX_SMOD_HOOK_COUNT.toLong()) {
+            return Result.failure(IllegalArgumentException("$label 钩子数量超限（$hookCount > $MAX_SMOD_HOOK_COUNT）"))
+        }
+        val codeOffset = MIN_MOD_BYTES.toLong() + hookCount * SMOD_HOOK_ENTRY_BYTES.toLong()
+        val requiredSize = codeOffset + codeSize
+        if (bytes.size.toLong() < requiredSize) {
+            return Result.failure(IllegalArgumentException("$label 文件被截断或损坏（实际 ${bytes.size} B < 头部声明 $requiredSize B）"))
+        }
+        val computedFnv = computeFnv1a32(bytes, codeOffset.toInt(), codeSize.toInt())
+        if (computedFnv != headerFnv) {
+            return Result.failure(IllegalArgumentException("$label 代码区 FNV-1a 校验失败，文件可能已损坏"))
+        }
+        return Result.success(
+            SmodHeaderInfo(
+                version = version.toInt(),
+                codeSize = codeSize.toInt(),
+                hookCount = hookCount.toInt(),
+                fnv1a32 = headerFnv
+            )
+        )
+    }
+
+    /**
+     * Simulates resulting `SD:/mods/` state after writing [incomingMods] and optionally removing
+     * [deleteNames], enforcing the camera's hard limits: <= 16 files and <= 600 KiB total.
+     */
+    fun validateModsQuotaAfterChange(
+        existingMods: List<Pair<String, Long>>,
+        incomingMods: List<Pair<String, Long>>,
+        deleteNames: Set<String> = emptySet()
+    ): Result<ModsQuotaSummary> {
+        val deleteLower = deleteNames.map { it.lowercase() }.toSet()
+        val resulting = LinkedHashMap<String, Long>()
+        for ((name, size) in existingMods) {
+            val lower = name.lowercase()
+            if (lower !in deleteLower) {
+                resulting[lower] = size.coerceAtLeast(0L)
+            }
+        }
+        for ((name, size) in incomingMods) {
+            resulting[name.lowercase()] = size.coerceAtLeast(0L)
+        }
+        val count = resulting.size
+        val total = resulting.values.sum()
+        if (count > MAX_MOD_COUNT) {
+            return Result.failure(
+                IllegalArgumentException("写入后 mods/ 将达 $count 个文件，超过相机 $MAX_MOD_COUNT 个硬上限")
+            )
+        }
+        if (total > MAX_MODS_TOTAL_BYTES) {
+            val kb = total / 1024.0
+            return Result.failure(
+                IllegalArgumentException(
+                    String.format("写入后 mods/ 总计 %.1f KiB，超过相机 600 KiB 硬上限", kb)
+                )
+            )
+        }
+        return Result.success(ModsQuotaSummary(fileCount = count, totalBytes = total))
+    }
+
+    fun validateZvcBinContent(bytes: ByteArray, fileName: String = ""): Result<Unit> {
+        val label = if (fileName.isNotBlank()) "「$fileName」" else "该滤镜包"
+        if (bytes.size < MIN_ZVC_BYTES) {
+            return Result.failure(IllegalArgumentException("$label 过小（需 >= $MIN_ZVC_BYTES B）"))
+        }
+        if (bytes.size > MAX_ZVC_BYTES) {
+            return Result.failure(IllegalArgumentException("$label 超过 512 KiB 滤镜包上限"))
+        }
+        if (!hasZvLook01Magic(bytes)) {
+            return Result.failure(IllegalArgumentException("$label 缺少 ZVLOOK01 滤镜文件头"))
+        }
+        return Result.success(Unit)
+    }
+
+    fun validateSoundBinContent(bytes: ByteArray, fileName: String = ""): Result<Unit> {
+        val label = if (fileName.isNotBlank()) "「$fileName」" else "该快门音文件"
+        if (bytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("$label 为空文件"))
+        }
+        if (bytes.size > MAX_SOUND_BYTES) {
+            return Result.failure(IllegalArgumentException("$label 超过 ${MAX_SOUND_BYTES} B（0x7300）快门音上限"))
+        }
+        if (bytes.size % SOUND_FRAME_BYTES != 0) {
+            return Result.failure(IllegalArgumentException("$label 大小不是 32 字节帧的整数倍，不是有效的 24kHz ADPCM 音频"))
+        }
+        return Result.success(Unit)
+    }
+
+    fun validateBinContentForDir(targetDirName: String, bytes: ByteArray, fileName: String = ""): Result<Unit> {
+        return if (targetDirName.equals(ZVC_DIR, ignoreCase = true)) {
+            validateZvcBinContent(bytes, fileName)
+        } else {
+            validateSoundBinContent(bytes, fileName)
+        }
     }
 
     fun isValidFatFileNameSegment(name: String): Boolean {
@@ -291,7 +502,7 @@ class A7cPluginRepository(
                         if (!target.exists() || target.length() != 0L) {
                             throw IOException("写入 A7C_OFF 后校验失败")
                         }
-                        "已切换至原厂安全模式（已写入 A7C_OFF）"
+                        "已开启原厂安全模式（A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
                     } else {
                         val existing = findChildFileCaseInsensitive(rootDir, A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
                         if (existing != null && existing.exists() && !existing.delete()) {
@@ -301,7 +512,7 @@ class A7cPluginRepository(
                         if (verify != null && verify.exists()) {
                             throw IOException("删除 A7C_OFF 后校验失败")
                         }
-                        "已恢复插件启用模式（已移除 A7C_OFF）"
+                        "已恢复插件模式（已移除 A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
                     }
                 },
                 safAction = { rootDoc ->
@@ -310,11 +521,8 @@ class A7cPluginRepository(
                         val target = existing ?: rootDoc.createFile("application/octet-stream", A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
                             ?: throw IOException("无法在 SD 卡根目录创建 A7C_OFF")
                         writeEmptySyncedSaf(target.uri)
-                        val verified = findDocFileCaseInsensitive(rootDoc, A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
-                        if (verified == null || !verified.exists()) {
-                            throw IOException("写入 A7C_OFF 后校验失败")
-                        }
-                        "已切换至原厂安全模式（已写入 A7C_OFF）"
+                        verifySafWrittenFile(target, A7cPluginProtocol.SAFE_MODE_FLAG_FILE, 0L)
+                        "已开启原厂安全模式（A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
                     } else {
                         val existing = findDocFileCaseInsensitive(rootDoc, A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
                         if (existing != null && existing.exists() && !existing.delete()) {
@@ -324,7 +532,7 @@ class A7cPluginRepository(
                         if (verify != null && verify.exists()) {
                             throw IOException("删除 A7C_OFF 后校验失败")
                         }
-                        "已恢复插件启用模式（已移除 A7C_OFF）"
+                        "已恢复插件模式（已移除 A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
                     }
                 }
             )
@@ -385,42 +593,13 @@ class A7cPluginRepository(
         val validName = A7cPluginProtocol.validateModFileName(rawFileName).getOrElse { err ->
             return@withContext PluginOperationResult(false, err.message ?: "无效的 .mod 文件")
         }
-        OtgThumbnailLoader.withHighPriorityOtg {
-            importIntoSubdirLocked(
-                subDirName = A7cPluginProtocol.MODS_DIR,
-                sourceUri = sourceUri,
-                targetFileName = validName,
-                overwrite = overwrite,
-                isUsbDirectActive = isUsbDirectActive,
-                autoDir = autoDir,
-                treeUri = treeUri,
-                folderName = folderName
-            )
+        val modBytes = readUriBytesBounded(sourceUri, A7cPluginProtocol.MAX_MOD_BYTES).getOrElse { err ->
+            return@withContext PluginOperationResult(false, err.message ?: "读取 $validName 失败")
         }
-    }
+        A7cPluginProtocol.validateSmodContent(modBytes, validName).onFailure { err ->
+            return@withContext PluginOperationResult(false, err.message ?: "无效的 SMOD 插件文件")
+        }
 
-    /**
-     * Atomically writes a batch of `.mod` byte arrays into `SD:/mods/` in a single OTG/OS write
-     * handoff, flushing and syncing every file before reclaiming USB Direct-Drive.
-     */
-    suspend fun importModBytesBatch(
-        modFiles: List<Pair<String, ByteArray>>,
-        tagLabel: String,
-        isUsbDirectActive: Boolean,
-        autoDir: File?,
-        treeUri: Uri?,
-        folderName: String
-    ): PluginOperationResult = withContext(Dispatchers.IO) {
-        if (modFiles.isEmpty()) {
-            return@withContext PluginOperationResult(false, "没有可写入的 .mod 文件")
-        }
-        val validated = mutableListOf<Pair<String, ByteArray>>()
-        for ((rawName, bytes) in modFiles) {
-            val validName = A7cPluginProtocol.validateModFileName(rawName).getOrElse { err ->
-                return@withContext PluginOperationResult(false, err.message ?: "无效插件名：$rawName")
-            }
-            validated.add(validName to bytes)
-        }
         OtgThumbnailLoader.withHighPriorityOtg {
             executeWriteLocked(
                 isUsbDirectActive = isUsbDirectActive,
@@ -434,41 +613,243 @@ class A7cPluginRepository(
                                 throw IOException("无法创建 mods/ 目录")
                             }
                         }
-                    for ((fileName, bytes) in validated) {
-                        val existing = findChildFileCaseInsensitive(modsDir, fileName)
-                        val target = if (existing != null && existing.name == fileName) {
-                            existing
-                        } else {
-                            if (existing != null && !existing.delete()) {
-                                throw IOException("无法覆盖旧文件：$fileName")
-                            }
-                            File(modsDir, fileName)
-                        }
-                        FileOutputStream(target, false).use { out ->
-                            out.write(bytes)
-                            out.flush()
-                            out.fd.sync()
-                        }
-                        if (!target.exists() || target.length() != bytes.size.toLong()) {
-                            throw IOException("写入 $fileName 后长度校验失败")
-                        }
+                    val existingMods = listModFilesPairs(modsDir)
+                    val existing = findChildFileCaseInsensitive(modsDir, validName)
+                    if (existing != null && !overwrite) {
+                        throw IOException("已存在同名文件：$validName")
                     }
-                    "已更新至 $tagLabel（写入 ${validated.size} 个 .mod）"
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = listOf(validName to modBytes.size.toLong())
+                    ).getOrThrow()
+
+                    writeBytesToFileStrict(modsDir, validName, modBytes)
+                    val prefix = if (existing != null) "已覆盖更新 $validName" else "已导入 $validName"
+                    "$prefix，${A7cPluginProtocol.COLD_BOOT_HINT}"
                 },
                 safAction = { rootDoc ->
                     val modsDoc = findDocDirCaseInsensitive(rootDoc, A7cPluginProtocol.MODS_DIR)
                         ?: rootDoc.createDirectory(A7cPluginProtocol.MODS_DIR)
                         ?: throw IOException("无法创建 mods/ 目录")
-                    for ((fileName, bytes) in validated) {
-                        val existing = findDocFileCaseInsensitive(modsDoc, fileName)
-                        if (existing != null && !existing.delete()) {
-                            throw IOException("无法覆盖旧文件：$fileName")
-                        }
-                        val created = modsDoc.createFile("application/octet-stream", fileName)
-                            ?: throw IOException("无法创建目标文件：$fileName")
-                        writeBytesToSafSynced(bytes, created.uri)
+                    val existingMods = listDocModFilesPairs(modsDoc)
+                    val existing = findDocFileCaseInsensitive(modsDoc, validName)
+                    if (existing != null && !overwrite) {
+                        throw IOException("已存在同名文件：$validName")
                     }
-                    "已更新至 $tagLabel（写入 ${validated.size} 个 .mod）"
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = listOf(validName to modBytes.size.toLong())
+                    ).getOrThrow()
+
+                    writeBytesToSafStrict(modsDoc, validName, modBytes)
+                    val prefix = if (existing != null) "已覆盖更新 $validName" else "已导入 $validName"
+                    "$prefix，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                }
+            )
+        }
+    }
+
+    /**
+     * Atomically backs up current `SD:/mods/` to phone-local storage (if [backupStore] is provided),
+     * validates SMOD content & camera 16-file / 600 KiB hard quota, writes all [modFiles], and
+     * removes user-confirmed [deleteObsoleteNames] in a single OTG/OS write handoff.
+     */
+    suspend fun importModBytesBatch(
+        modFiles: List<Pair<String, ByteArray>>,
+        tagLabel: String,
+        isUsbDirectActive: Boolean,
+        autoDir: File?,
+        treeUri: Uri?,
+        folderName: String,
+        deleteObsoleteNames: Set<String> = emptySet(),
+        backupStore: A7cModsBackupStore? = null,
+        backupVolumeLabel: String = "",
+        previousInstalledTag: String? = null
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (modFiles.isEmpty()) {
+            return@withContext PluginOperationResult(false, "没有可写入的 .mod 文件")
+        }
+        val validated = mutableListOf<Pair<String, ByteArray>>()
+        for ((rawName, bytes) in modFiles) {
+            val validName = A7cPluginProtocol.validateModFileName(rawName).getOrElse { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "无效插件名：$rawName")
+            }
+            A7cPluginProtocol.validateSmodContent(bytes, validName).onFailure { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "无效插件文件：$validName")
+            }
+            validated.add(validName to bytes)
+        }
+        // Hard guard: never delete protected core mods even if passed in
+        val safeDeletes = deleteObsoleteNames.filterNot { A7cPluginProtocol.isProtectedCoreMod(it) }.toSet()
+
+        OtgThumbnailLoader.withHighPriorityOtg {
+            executeWriteLocked(
+                isUsbDirectActive = isUsbDirectActive,
+                autoDir = autoDir,
+                treeUri = treeUri,
+                folderName = folderName,
+                fileAction = { rootDir ->
+                    val modsDir = findChildDirCaseInsensitive(rootDir, A7cPluginProtocol.MODS_DIR)
+                        ?: File(rootDir, A7cPluginProtocol.MODS_DIR).also {
+                            if (!it.mkdirs() && !it.isDirectory) {
+                                throw IOException("无法创建 mods/ 目录")
+                            }
+                        }
+                    val existingMods = listModFilesPairs(modsDir)
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = validated.map { it.first to it.second.size.toLong() },
+                        deleteNames = safeDeletes
+                    ).getOrThrow()
+
+                    // Backup current mods/ to phone local store before touching SD card
+                    if (backupStore != null) {
+                        val currentModBytes = readAllModsFromFileDir(modsDir)
+                        if (currentModBytes.isNotEmpty()) {
+                            backupStore.saveBackupAtomic(
+                                volumeLabel = backupVolumeLabel.ifBlank { rootDir.name.ifBlank { "SD 卡" } },
+                                previousTag = previousInstalledTag,
+                                modEntries = currentModBytes
+                            )
+                        }
+                    }
+
+                    for ((fileName, bytes) in validated) {
+                        writeBytesToFileStrict(modsDir, fileName, bytes)
+                    }
+
+                    var removedCount = 0
+                    for (obsolete in safeDeletes) {
+                        val target = findChildFileCaseInsensitive(modsDir, obsolete)
+                        if (target != null && target.isFile && target.delete()) {
+                            removedCount++
+                        }
+                    }
+
+                    val cleanSuffix = if (removedCount > 0) "、清理 $removedCount 个旧模块" else ""
+                    "已更新至 $tagLabel（写入 ${validated.size} 个 .mod$cleanSuffix），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                },
+                safAction = { rootDoc ->
+                    val modsDoc = findDocDirCaseInsensitive(rootDoc, A7cPluginProtocol.MODS_DIR)
+                        ?: rootDoc.createDirectory(A7cPluginProtocol.MODS_DIR)
+                        ?: throw IOException("无法创建 mods/ 目录")
+                    val existingMods = listDocModFilesPairs(modsDoc)
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = validated.map { it.first to it.second.size.toLong() },
+                        deleteNames = safeDeletes
+                    ).getOrThrow()
+
+                    if (backupStore != null) {
+                        val currentModBytes = readAllModsFromSafDir(modsDoc)
+                        if (currentModBytes.isNotEmpty()) {
+                            backupStore.saveBackupAtomic(
+                                volumeLabel = backupVolumeLabel.ifBlank { rootDoc.name.orEmpty().ifBlank { "SD 卡" } },
+                                previousTag = previousInstalledTag,
+                                modEntries = currentModBytes
+                            )
+                        }
+                    }
+
+                    for ((fileName, bytes) in validated) {
+                        writeBytesToSafStrict(modsDoc, fileName, bytes)
+                    }
+
+                    var removedCount = 0
+                    for (obsolete in safeDeletes) {
+                        val target = findDocFileCaseInsensitive(modsDoc, obsolete)
+                        if (target != null && target.isFile && target.delete()) {
+                            removedCount++
+                        }
+                    }
+
+                    val cleanSuffix = if (removedCount > 0) "、清理 $removedCount 个旧模块" else ""
+                    "已更新至 $tagLabel（写入 ${validated.size} 个 .mod$cleanSuffix），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                }
+            )
+        }
+    }
+
+    /**
+     * Restores `SD:/mods/` from a phone-local backup snapshot, removing newer extra `.mod` files
+     * not present in the backup (never deleting protected core mods unless overwritten by backup).
+     */
+    suspend fun restoreModsFromBackup(
+        backupFiles: List<Pair<String, ByteArray>>,
+        isUsbDirectActive: Boolean,
+        autoDir: File?,
+        treeUri: Uri?,
+        folderName: String
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (backupFiles.isEmpty()) {
+            return@withContext PluginOperationResult(false, "手机端备份为空，无法回滚")
+        }
+        val validated = mutableListOf<Pair<String, ByteArray>>()
+        for ((rawName, bytes) in backupFiles) {
+            val validName = A7cPluginProtocol.validateModFileName(rawName).getOrElse { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "备份文件异常：$rawName")
+            }
+            A7cPluginProtocol.validateSmodContent(bytes, validName).onFailure { err ->
+                return@withContext PluginOperationResult(false, "备份校验失败：${err.message}")
+            }
+            validated.add(validName to bytes)
+        }
+        val targetNamesLower = validated.map { it.first.lowercase() }.toSet()
+
+        OtgThumbnailLoader.withHighPriorityOtg {
+            executeWriteLocked(
+                isUsbDirectActive = isUsbDirectActive,
+                autoDir = autoDir,
+                treeUri = treeUri,
+                folderName = folderName,
+                fileAction = { rootDir ->
+                    val modsDir = findChildDirCaseInsensitive(rootDir, A7cPluginProtocol.MODS_DIR)
+                        ?: File(rootDir, A7cPluginProtocol.MODS_DIR).also {
+                            if (!it.mkdirs() && !it.isDirectory) {
+                                throw IOException("无法创建 mods/ 目录")
+                            }
+                        }
+                    val existingMods = listModFilesPairs(modsDir)
+                    val toRemove = existingMods.map { it.first }
+                        .filter { it.lowercase() !in targetNamesLower && !A7cPluginProtocol.isProtectedCoreMod(it) }
+                        .toSet()
+
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = validated.map { it.first to it.second.size.toLong() },
+                        deleteNames = toRemove
+                    ).getOrThrow()
+
+                    for ((fileName, bytes) in validated) {
+                        writeBytesToFileStrict(modsDir, fileName, bytes)
+                    }
+                    for (extra in toRemove) {
+                        findChildFileCaseInsensitive(modsDir, extra)?.delete()
+                    }
+                    "已回滚至上一版备份（恢复 ${validated.size} 个 .mod），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                },
+                safAction = { rootDoc ->
+                    val modsDoc = findDocDirCaseInsensitive(rootDoc, A7cPluginProtocol.MODS_DIR)
+                        ?: rootDoc.createDirectory(A7cPluginProtocol.MODS_DIR)
+                        ?: throw IOException("无法创建 mods/ 目录")
+                    val existingMods = listDocModFilesPairs(modsDoc)
+                    val toRemove = existingMods.map { it.first }
+                        .filter { it.lowercase() !in targetNamesLower && !A7cPluginProtocol.isProtectedCoreMod(it) }
+                        .toSet()
+
+                    A7cPluginProtocol.validateModsQuotaAfterChange(
+                        existingMods = existingMods,
+                        incomingMods = validated.map { it.first to it.second.size.toLong() },
+                        deleteNames = toRemove
+                    ).getOrThrow()
+
+                    for ((fileName, bytes) in validated) {
+                        writeBytesToSafStrict(modsDoc, fileName, bytes)
+                    }
+                    for (extra in toRemove) {
+                        findDocFileCaseInsensitive(modsDoc, extra)?.delete()
+                    }
+                    "已回滚至上一版备份（恢复 ${validated.size} 个 .mod），${A7cPluginProtocol.COLD_BOOT_HINT}"
                 }
             )
         }
@@ -481,10 +862,17 @@ class A7cPluginRepository(
         treeUri: Uri?,
         folderName: String
     ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (A7cPluginProtocol.isProtectedCoreMod(fileName)) {
+            return@withContext PluginOperationResult(
+                success = false,
+                message = "「$fileName」为核心基础模块，受保护不允许删除"
+            )
+        }
         OtgThumbnailLoader.withHighPriorityOtg {
             deleteFromSubdirLocked(
                 subDirName = A7cPluginProtocol.MODS_DIR,
                 fileName = fileName,
+                appendColdBootHint = true,
                 isUsbDirectActive = isUsbDirectActive,
                 autoDir = autoDir,
                 treeUri = treeUri,
@@ -506,16 +894,191 @@ class A7cPluginRepository(
         val validName = A7cPluginProtocol.validateBinImportFileName(rawFileName).getOrElse { err ->
             return@withContext PluginOperationResult(false, err.message ?: "无效的 .bin 文件")
         }
+        val maxLimit = if (targetDirName.equals(A7cPluginProtocol.ZVC_DIR, ignoreCase = true)) {
+            A7cPluginProtocol.MAX_ZVC_BYTES
+        } else {
+            A7cPluginProtocol.MAX_SOUND_BYTES
+        }
+        val binBytes = readUriBytesBounded(sourceUri, maxLimit).getOrElse { err ->
+            return@withContext PluginOperationResult(false, err.message ?: "读取 $validName 失败")
+        }
+        A7cPluginProtocol.validateBinContentForDir(targetDirName, binBytes, validName).onFailure { err ->
+            return@withContext PluginOperationResult(false, err.message ?: "文件内容不符合规范")
+        }
+
+        importBinBytesBatch(
+            targetDirName = targetDirName,
+            binFiles = listOf(validName to binBytes),
+            overwrite = overwrite,
+            isUsbDirectActive = isUsbDirectActive,
+            autoDir = autoDir,
+            treeUri = treeUri,
+            folderName = folderName
+        )
+    }
+
+    suspend fun importBinUrisBatch(
+        targetDirName: String,
+        sourceEntries: List<Pair<Uri, String>>,
+        overwrite: Boolean,
+        isUsbDirectActive: Boolean,
+        autoDir: File?,
+        treeUri: Uri?,
+        folderName: String
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (sourceEntries.isEmpty()) {
+            return@withContext PluginOperationResult(false, "未选择任何 .bin 文件")
+        }
+        val maxLimit = if (targetDirName.equals(A7cPluginProtocol.ZVC_DIR, ignoreCase = true)) {
+            A7cPluginProtocol.MAX_ZVC_BYTES
+        } else {
+            A7cPluginProtocol.MAX_SOUND_BYTES
+        }
+        val prepared = ArrayList<Pair<String, ByteArray>>(sourceEntries.size)
+        for ((uri, rawName) in sourceEntries) {
+            val validName = A7cPluginProtocol.validateBinImportFileName(rawName).getOrElse { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "无效文件名：$rawName")
+            }
+            val bytes = readUriBytesBounded(uri, maxLimit).getOrElse { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "读取 $validName 失败")
+            }
+            A7cPluginProtocol.validateBinContentForDir(targetDirName, bytes, validName).onFailure { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "文件校验失败：$validName")
+            }
+            prepared.add(validName to bytes)
+        }
+        importBinBytesBatch(
+            targetDirName = targetDirName,
+            binFiles = prepared,
+            overwrite = overwrite,
+            isUsbDirectActive = isUsbDirectActive,
+            autoDir = autoDir,
+            treeUri = treeUri,
+            folderName = folderName
+        )
+    }
+
+    suspend fun importBinBytesBatch(
+        targetDirName: String,
+        binFiles: List<Pair<String, ByteArray>>,
+        overwrite: Boolean,
+        isUsbDirectActive: Boolean,
+        autoDir: File?,
+        treeUri: Uri?,
+        folderName: String
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (binFiles.isEmpty()) {
+            return@withContext PluginOperationResult(false, "没有可写入的 .bin 文件")
+        }
+        val validated = ArrayList<Pair<String, ByteArray>>(binFiles.size)
+        for ((rawName, bytes) in binFiles) {
+            val validName = A7cPluginProtocol.validateBinImportFileName(rawName).getOrElse { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "无效的 .bin 文件名：$rawName")
+            }
+            A7cPluginProtocol.validateBinContentForDir(targetDirName, bytes, validName).onFailure { err ->
+                return@withContext PluginOperationResult(false, err.message ?: "文件校验失败：$validName")
+            }
+            validated.add(validName to bytes)
+        }
+
         OtgThumbnailLoader.withHighPriorityOtg {
-            importIntoSubdirLocked(
-                subDirName = targetDirName,
-                sourceUri = sourceUri,
-                targetFileName = validName,
-                overwrite = overwrite,
+            executeWriteLocked(
                 isUsbDirectActive = isUsbDirectActive,
                 autoDir = autoDir,
                 treeUri = treeUri,
-                folderName = folderName
+                folderName = folderName,
+                fileAction = { rootDir ->
+                    val subDir = findChildDirCaseInsensitive(rootDir, targetDirName)
+                        ?: File(rootDir, targetDirName).also {
+                            if (!it.mkdirs() && !it.isDirectory) {
+                                throw IOException("自动创建目录 $targetDirName/ 失败")
+                            }
+                        }
+                    if (!overwrite) {
+                        for ((fileName, _) in validated) {
+                            if (findChildFileCaseInsensitive(subDir, fileName) != null) {
+                                throw IOException("已存在同名文件：$fileName")
+                            }
+                        }
+                    }
+                    var overwrittenCount = 0
+                    for ((fileName, bytes) in validated) {
+                        if (findChildFileCaseInsensitive(subDir, fileName) != null) overwrittenCount++
+                        writeBytesToFileStrict(subDir, fileName, bytes)
+                    }
+                    formatBinBatchSuccessMessage(validated.size, validated.first().first, overwrittenCount, targetDirName)
+                },
+                safAction = { rootDoc ->
+                    val subDoc = findDocDirCaseInsensitive(rootDoc, targetDirName)
+                        ?: rootDoc.createDirectory(targetDirName)
+                        ?: throw IOException("自动创建目录 $targetDirName/ 失败")
+                    if (!overwrite) {
+                        for ((fileName, _) in validated) {
+                            if (findDocFileCaseInsensitive(subDoc, fileName) != null) {
+                                throw IOException("已存在同名文件：$fileName")
+                            }
+                        }
+                    }
+                    var overwrittenCount = 0
+                    for ((fileName, bytes) in validated) {
+                        if (findDocFileCaseInsensitive(subDoc, fileName) != null) overwrittenCount++
+                        writeBytesToSafStrict(subDoc, fileName, bytes)
+                    }
+                    formatBinBatchSuccessMessage(validated.size, validated.first().first, overwrittenCount, targetDirName)
+                }
+            )
+        }
+    }
+
+    suspend fun deleteBinFilesBatch(
+        targetDirName: String,
+        fileNames: List<String>,
+        isUsbDirectActive: Boolean,
+        autoDir: File?,
+        treeUri: Uri?,
+        folderName: String
+    ): PluginOperationResult = withContext(Dispatchers.IO) {
+        if (fileNames.isEmpty()) {
+            return@withContext PluginOperationResult(false, "未指定待删除文件")
+        }
+        OtgThumbnailLoader.withHighPriorityOtg {
+            executeWriteLocked(
+                isUsbDirectActive = isUsbDirectActive,
+                autoDir = autoDir,
+                treeUri = treeUri,
+                folderName = folderName,
+                fileAction = { rootDir ->
+                    val subDir = findChildDirCaseInsensitive(rootDir, targetDirName)
+                        ?: throw IOException("未找到目录 $targetDirName/")
+                    var deleted = 0
+                    for (name in fileNames) {
+                        val target = findChildFileCaseInsensitive(subDir, name)
+                        if (target != null && target.delete()) {
+                            deleted++
+                        }
+                    }
+                    if (deleted == 0) {
+                        throw IOException("未找到可删除的文件")
+                    }
+                    val label = if (deleted == 1) "已卸载 ${fileNames.first()}" else "已卸载 $deleted 个文件"
+                    "$label，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                },
+                safAction = { rootDoc ->
+                    val subDoc = findDocDirCaseInsensitive(rootDoc, targetDirName)
+                        ?: throw IOException("未找到目录 $targetDirName/")
+                    var deleted = 0
+                    for (name in fileNames) {
+                        val target = findDocFileCaseInsensitive(subDoc, name)
+                        if (target != null && target.delete()) {
+                            deleted++
+                        }
+                    }
+                    if (deleted == 0) {
+                        throw IOException("未找到可删除的文件")
+                    }
+                    val label = if (deleted == 1) "已卸载 ${fileNames.first()}" else "已卸载 $deleted 个文件"
+                    "$label，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                }
             )
         }
     }
@@ -558,7 +1121,7 @@ class A7cPluginRepository(
                     if (!src.renameTo(dst)) {
                         throw IOException("重命名失败，请检查 SD 卡写保护")
                     }
-                    "已重命名为 $normalizedNew"
+                    "已重命名为 $normalizedNew，${A7cPluginProtocol.COLD_BOOT_HINT}"
                 },
                 safAction = { rootDoc ->
                     val dir = findDocDirCaseInsensitive(rootDoc, targetDirName)
@@ -569,7 +1132,7 @@ class A7cPluginRepository(
                     if (!renamed) {
                         throw IOException("重命名失败，请确认已授予写入权限")
                     }
-                    "已重命名为 $normalizedNew"
+                    "已重命名为 $normalizedNew，${A7cPluginProtocol.COLD_BOOT_HINT}"
                 }
             )
         }
@@ -587,6 +1150,7 @@ class A7cPluginRepository(
             deleteFromSubdirLocked(
                 subDirName = targetDirName,
                 fileName = fileName,
+                appendColdBootHint = true,
                 isUsbDirectActive = isUsbDirectActive,
                 autoDir = autoDir,
                 treeUri = treeUri,
@@ -596,6 +1160,21 @@ class A7cPluginRepository(
     }
 
     // ── Internal locked helpers ──────────────────────────────────────────────────────────
+
+    private fun formatBinBatchSuccessMessage(
+        count: Int,
+        firstName: String,
+        overwrittenCount: Int,
+        targetDirName: String
+    ): String {
+        val core = when {
+            count == 1 && overwrittenCount > 0 -> "已覆盖更新 $targetDirName/$firstName"
+            count == 1 -> "已导入 $targetDirName/$firstName"
+            overwrittenCount > 0 -> "已写入 $count 个文件到 $targetDirName/（含覆盖 $overwrittenCount 个）"
+            else -> "已批量导入 $count 个文件到 $targetDirName/"
+        }
+        return "$core，${A7cPluginProtocol.COLD_BOOT_HINT}"
+    }
 
     private fun inspectCardLocked(
         isUsbDirectActive: Boolean,
@@ -639,11 +1218,16 @@ class A7cPluginRepository(
         val rootDirNames = rootEntries.filter { it.isDirectory }.map { it.name }
         val rootFileNames = rootEntries.filter { !it.isDirectory }.map { it.name }
 
+        val cleanVolumeLabel = session.displayLabel
+            .substringBefore(" · USB")
+            .trim()
+            .ifBlank { "SD 卡" }
+
         if (!A7cPluginProtocol.hasModsDirectory(rootDirNames)) {
             return A7cPluginCardSnapshot(
                 connectionStatus = PluginCardConnectionStatus.STANDARD_CARD,
                 channel = PluginAccessChannel.USB_DIRECT,
-                volumeLabel = session.displayLabel
+                volumeLabel = cleanVolumeLabel
             )
         }
 
@@ -654,7 +1238,19 @@ class A7cPluginRepository(
         val modFiles = modsNode?.let { dir ->
             runCatching { fs.listNodeChildren(dir) }.getOrDefault(emptyList())
                 .filter { !it.isDirectory && !it.name.startsWith(".") && it.name.lowercase().endsWith(".mod") }
-                .map { PluginFileEntry(it.name, it.sizeBytes.coerceAtLeast(0L), it.lastModifiedMillis) }
+                .map { node ->
+                    val bytes = if (node.sizeBytes in 1L..A7cPluginProtocol.MAX_MOD_BYTES.toLong()) {
+                        runCatching {
+                            fs.openInputStream(node, strictVerify = false).use { it.readBytes() }
+                        }.getOrNull()
+                    } else null
+                    buildModEntry(
+                        name = node.name,
+                        sizeBytes = node.sizeBytes.coerceAtLeast(0L),
+                        lastModifiedMillis = node.lastModifiedMillis,
+                        bytes = bytes
+                    )
+                }
                 .sortedBy { it.name.lowercase() }
         }.orEmpty()
 
@@ -673,11 +1269,13 @@ class A7cPluginRepository(
                     } else {
                         false
                     }
+                    val size = node.sizeBytes.coerceAtLeast(0L)
                     PluginFileEntry(
                         name = node.name,
-                        sizeBytes = node.sizeBytes.coerceAtLeast(0L),
+                        sizeBytes = size,
                         lastModifiedMillis = node.lastModifiedMillis,
-                        hasZvLookHeader = magicOk
+                        hasZvLookHeader = magicOk,
+                        isFormatValid = magicOk && size in A7cPluginProtocol.MIN_ZVC_BYTES.toLong()..A7cPluginProtocol.MAX_ZVC_BYTES.toLong()
                     )
                 }
                 .sortedBy { it.name.lowercase() }
@@ -686,14 +1284,23 @@ class A7cPluginRepository(
         val soundFiles = soundsNode?.let { dir ->
             runCatching { fs.listNodeChildren(dir) }.getOrDefault(emptyList())
                 .filter { !it.isDirectory && !it.name.startsWith(".") && it.name.lowercase().endsWith(".bin") }
-                .map { PluginFileEntry(it.name, it.sizeBytes.coerceAtLeast(0L), it.lastModifiedMillis) }
+                .map { node ->
+                    val size = node.sizeBytes.coerceAtLeast(0L)
+                    PluginFileEntry(
+                        name = node.name,
+                        sizeBytes = size,
+                        lastModifiedMillis = node.lastModifiedMillis,
+                        isFormatValid = size in 1L..A7cPluginProtocol.MAX_SOUND_BYTES.toLong() &&
+                            size % A7cPluginProtocol.SOUND_FRAME_BYTES == 0L
+                    )
+                }
                 .sortedBy { it.name.lowercase() }
         }.orEmpty()
 
         return A7cPluginCardSnapshot(
             connectionStatus = PluginCardConnectionStatus.PLUGIN_CARD,
             channel = PluginAccessChannel.USB_DIRECT,
-            volumeLabel = session.displayLabel,
+            volumeLabel = cleanVolumeLabel,
             isSafeModeEnabled = A7cPluginProtocol.hasSafeModeFlag(rootFileNames),
             missingRequiredDirs = A7cPluginProtocol.findMissingRequiredDirs(rootDirNames),
             modFiles = modFiles,
@@ -721,13 +1328,25 @@ class A7cPluginRepository(
 
         val modFiles = modsDir?.listFiles().orEmpty()
             .filter { it.isFile && !it.name.startsWith(".") && it.name.lowercase().endsWith(".mod") }
-            .map { PluginFileEntry(it.name, it.length().coerceAtLeast(0L), it.lastModified()) }
+            .map { f ->
+                val size = f.length().coerceAtLeast(0L)
+                val bytes = if (size in 1L..A7cPluginProtocol.MAX_MOD_BYTES.toLong()) {
+                    runCatching { f.readBytes() }.getOrNull()
+                } else null
+                buildModEntry(
+                    name = f.name,
+                    sizeBytes = size,
+                    lastModifiedMillis = f.lastModified(),
+                    bytes = bytes
+                )
+            }
             .sortedBy { it.name.lowercase() }
 
         val zvcFiles = zvcDir?.listFiles().orEmpty()
             .filter { it.isFile && !it.name.startsWith(".") && it.name.lowercase().endsWith(".bin") }
             .map { f ->
-                val magicOk = if (f.length() >= 8L) {
+                val size = f.length().coerceAtLeast(0L)
+                val magicOk = if (size >= 8L) {
                     runCatching {
                         FileInputStream(f).use { input ->
                             val buf = ByteArray(8)
@@ -740,16 +1359,26 @@ class A7cPluginRepository(
                 }
                 PluginFileEntry(
                     name = f.name,
-                    sizeBytes = f.length().coerceAtLeast(0L),
+                    sizeBytes = size,
                     lastModifiedMillis = f.lastModified(),
-                    hasZvLookHeader = magicOk
+                    hasZvLookHeader = magicOk,
+                    isFormatValid = magicOk && size in A7cPluginProtocol.MIN_ZVC_BYTES.toLong()..A7cPluginProtocol.MAX_ZVC_BYTES.toLong()
                 )
             }
             .sortedBy { it.name.lowercase() }
 
         val soundFiles = soundsDir?.listFiles().orEmpty()
             .filter { it.isFile && !it.name.startsWith(".") && it.name.lowercase().endsWith(".bin") }
-            .map { PluginFileEntry(it.name, it.length().coerceAtLeast(0L), it.lastModified()) }
+            .map { f ->
+                val size = f.length().coerceAtLeast(0L)
+                PluginFileEntry(
+                    name = f.name,
+                    sizeBytes = size,
+                    lastModifiedMillis = f.lastModified(),
+                    isFormatValid = size in 1L..A7cPluginProtocol.MAX_SOUND_BYTES.toLong() &&
+                        size % A7cPluginProtocol.SOUND_FRAME_BYTES == 0L
+                )
+            }
             .sortedBy { it.name.lowercase() }
 
         return A7cPluginCardSnapshot(
@@ -805,10 +1434,18 @@ class A7cPluginRepository(
                 doc.isFile && n != null && !n.startsWith(".") && n.lowercase().endsWith(".mod")
             }
             .map { doc ->
-                PluginFileEntry(
-                    name = doc.name.orEmpty(),
-                    sizeBytes = doc.length().coerceAtLeast(0L),
-                    lastModifiedMillis = doc.lastModified()
+                val name = doc.name.orEmpty()
+                val size = doc.length().coerceAtLeast(0L)
+                val bytes = if (size in 1L..A7cPluginProtocol.MAX_MOD_BYTES.toLong()) {
+                    runCatching {
+                        context.contentResolver.openInputStream(doc.uri)?.use { it.readBytes() }
+                    }.getOrNull()
+                } else null
+                buildModEntry(
+                    name = name,
+                    sizeBytes = size,
+                    lastModifiedMillis = doc.lastModified(),
+                    bytes = bytes
                 )
             }
             .sortedBy { it.name.lowercase() }
@@ -819,7 +1456,8 @@ class A7cPluginRepository(
                 doc.isFile && n != null && !n.startsWith(".") && n.lowercase().endsWith(".bin")
             }
             .map { doc ->
-                val magicOk = if (doc.length() >= 8L) {
+                val size = doc.length().coerceAtLeast(0L)
+                val magicOk = if (size >= 8L) {
                     runCatching {
                         context.contentResolver.openInputStream(doc.uri)?.use { input ->
                             val buf = ByteArray(8)
@@ -832,9 +1470,10 @@ class A7cPluginRepository(
                 }
                 PluginFileEntry(
                     name = doc.name.orEmpty(),
-                    sizeBytes = doc.length().coerceAtLeast(0L),
+                    sizeBytes = size,
                     lastModifiedMillis = doc.lastModified(),
-                    hasZvLookHeader = magicOk
+                    hasZvLookHeader = magicOk,
+                    isFormatValid = magicOk && size in A7cPluginProtocol.MIN_ZVC_BYTES.toLong()..A7cPluginProtocol.MAX_ZVC_BYTES.toLong()
                 )
             }
             .sortedBy { it.name.lowercase() }
@@ -845,10 +1484,13 @@ class A7cPluginRepository(
                 doc.isFile && n != null && !n.startsWith(".") && n.lowercase().endsWith(".bin")
             }
             .map { doc ->
+                val size = doc.length().coerceAtLeast(0L)
                 PluginFileEntry(
                     name = doc.name.orEmpty(),
-                    sizeBytes = doc.length().coerceAtLeast(0L),
-                    lastModifiedMillis = doc.lastModified()
+                    sizeBytes = size,
+                    lastModifiedMillis = doc.lastModified(),
+                    isFormatValid = size in 1L..A7cPluginProtocol.MAX_SOUND_BYTES.toLong() &&
+                        size % A7cPluginProtocol.SOUND_FRAME_BYTES == 0L
                 )
             }
             .sortedBy { it.name.lowercase() }
@@ -866,72 +1508,39 @@ class A7cPluginRepository(
         )
     }
 
-    private suspend fun importIntoSubdirLocked(
-        subDirName: String,
-        sourceUri: Uri,
-        targetFileName: String,
-        overwrite: Boolean,
-        isUsbDirectActive: Boolean,
-        autoDir: File?,
-        treeUri: Uri?,
-        folderName: String
-    ): PluginOperationResult {
-        return executeWriteLocked(
-            isUsbDirectActive = isUsbDirectActive,
-            autoDir = autoDir,
-            treeUri = treeUri,
-            folderName = folderName,
-            fileAction = { rootDir ->
-                val subDir = findChildDirCaseInsensitive(rootDir, subDirName) ?: File(rootDir, subDirName).also {
-                    if (!it.mkdirs() && !it.isDirectory) {
-                        throw IOException("自动创建目录 $subDirName/ 失败")
-                    }
-                }
-                val existing = findChildFileCaseInsensitive(subDir, targetFileName)
-                if (existing != null && !overwrite) {
-                    throw IOException("已存在同名文件：$targetFileName")
-                }
-                val targetFile = if (existing != null && existing.name == targetFileName) {
-                    existing
-                } else {
-                    if (existing != null && !existing.delete()) {
-                        throw IOException("无法覆盖旧文件：$targetFileName")
-                    }
-                    File(subDir, targetFileName)
-                }
-                val copied = copyUriToFileSynced(sourceUri, targetFile)
-                if (copied <= 0L && !targetFile.exists()) {
-                    throw IOException("写入文件失败")
-                }
-                if (existing != null) "已覆盖更新 $targetFileName" else "已导入 $targetFileName"
-            },
-            safAction = { rootDoc ->
-                val subDoc = findDocDirCaseInsensitive(rootDoc, subDirName)
-                    ?: rootDoc.createDirectory(subDirName)
-                    ?: throw IOException("自动创建目录 $subDirName/ 失败")
-                val existing = findDocFileCaseInsensitive(subDoc, targetFileName)
-                if (existing != null && !overwrite) {
-                    throw IOException("已存在同名文件：$targetFileName")
-                }
-                if (existing != null && !existing.delete()) {
-                    throw IOException("无法覆盖旧文件：$targetFileName")
-                }
-                val created = subDoc.createFile("application/octet-stream", targetFileName)
-                    ?: throw IOException("无法创建目标文件：$targetFileName")
-                copyUriToSafSynced(sourceUri, created.uri)
-                if (existing != null) "已覆盖更新 $targetFileName" else "已导入 $targetFileName"
-            }
+    private fun buildModEntry(
+        name: String,
+        sizeBytes: Long,
+        lastModifiedMillis: Long,
+        bytes: ByteArray?
+    ): PluginFileEntry {
+        val sha = if (bytes != null && bytes.isNotEmpty()) sha256Hex(bytes) else ""
+        val valid = if (bytes != null) {
+            A7cPluginProtocol.validateSmodContent(bytes, name).isSuccess
+        } else {
+            sizeBytes in A7cPluginProtocol.MIN_MOD_BYTES.toLong()..A7cPluginProtocol.MAX_MOD_BYTES.toLong()
+        }
+        return PluginFileEntry(
+            name = name,
+            sizeBytes = sizeBytes,
+            lastModifiedMillis = lastModifiedMillis,
+            sha256 = sha,
+            isProtectedCore = A7cPluginProtocol.isProtectedCoreMod(name),
+            isSoftSkin = A7cPluginProtocol.isSoftSkinMod(name),
+            isFormatValid = valid
         )
     }
 
     private suspend fun deleteFromSubdirLocked(
         subDirName: String,
         fileName: String,
+        appendColdBootHint: Boolean,
         isUsbDirectActive: Boolean,
         autoDir: File?,
         treeUri: Uri?,
         folderName: String
     ): PluginOperationResult {
+        val suffix = if (appendColdBootHint) "，${A7cPluginProtocol.COLD_BOOT_HINT}" else ""
         return executeWriteLocked(
             isUsbDirectActive = isUsbDirectActive,
             autoDir = autoDir,
@@ -945,7 +1554,7 @@ class A7cPluginRepository(
                 if (!target.delete()) {
                     throw IOException("删除失败，请检查 SD 卡写保护")
                 }
-                "已删除 $fileName"
+                "已删除 $fileName$suffix"
             },
             safAction = { rootDoc ->
                 val subDoc = findDocDirCaseInsensitive(rootDoc, subDirName)
@@ -955,7 +1564,7 @@ class A7cPluginRepository(
                 if (!target.delete()) {
                     throw IOException("删除失败，请确认已授予写入权限")
                 }
-                "已删除 $fileName"
+                "已删除 $fileName$suffix"
             }
         )
     }
@@ -1036,62 +1645,118 @@ class A7cPluginRepository(
         return PluginOperationResult(false, "未检测到可写入的 SD 卡")
     }
 
-    private fun copyUriToFileSynced(sourceUri: Uri, targetFile: File): Long {
-        val input = context.contentResolver.openInputStream(sourceUri)
+    private fun readUriBytesBounded(uri: Uri, maxBytes: Int): Result<ByteArray> = runCatching {
+        val input = context.contentResolver.openInputStream(uri)
             ?: throw IOException("无法读取所选文件")
-        var total = 0L
         input.use { src ->
-            FileOutputStream(targetFile, false).use { out ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val n = src.read(buffer)
-                    if (n <= 0) break
-                    out.write(buffer, 0, n)
-                    total += n
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = src.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IOException("文件体积超过限制（上限 ${maxBytes / 1024} KiB）")
                 }
-                out.flush()
-                out.fd.sync()
+                out.write(buf, 0, n)
             }
+            out.toByteArray()
         }
-        return total
     }
 
-    private fun copyUriToSafSynced(sourceUri: Uri, targetUri: Uri): Long {
-        val input = context.contentResolver.openInputStream(sourceUri)
-            ?: throw IOException("无法读取所选文件")
-        var total = 0L
-        input.use { src ->
-            val pfd = runCatching { context.contentResolver.openFileDescriptor(targetUri, "wt") }.getOrNull()
-            if (pfd != null) {
-                pfd.use { descriptor ->
-                    FileOutputStream(descriptor.fileDescriptor).use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = src.read(buffer)
-                            if (n <= 0) break
-                            out.write(buffer, 0, n)
-                            total += n
-                        }
-                        out.flush()
-                        runCatching { descriptor.fileDescriptor.sync() }
-                    }
-                }
-            } else {
-                val out = context.contentResolver.openOutputStream(targetUri, "wt")
-                    ?: throw IOException("无法打开目标文件写入流")
-                out.use { dst ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = src.read(buffer)
-                        if (n <= 0) break
-                        dst.write(buffer, 0, n)
-                        total += n
-                    }
-                    dst.flush()
-                }
+    private fun writeBytesToFileStrict(parentDir: File, fileName: String, bytes: ByteArray) {
+        val existing = findChildFileCaseInsensitive(parentDir, fileName)
+        val target = if (existing != null && existing.name == fileName) {
+            existing
+        } else {
+            if (existing != null && !existing.delete()) {
+                throw IOException("无法覆盖旧文件：$fileName")
+            }
+            File(parentDir, fileName)
+        }
+        FileOutputStream(target, false).use { out ->
+            out.write(bytes)
+            out.flush()
+            out.fd.sync()
+        }
+        if (bytes.isEmpty() || !target.exists() || target.length() != bytes.size.toLong()) {
+            throw IOException("写入 $fileName 后长度校验失败")
+        }
+    }
+
+    private fun writeBytesToSafStrict(parentDoc: DocumentFile, fileName: String, bytes: ByteArray) {
+        val existing = findDocFileCaseInsensitive(parentDoc, fileName)
+        if (existing != null && !existing.delete()) {
+            throw IOException("无法覆盖旧文件：$fileName")
+        }
+        val created = parentDoc.createFile("application/octet-stream", fileName)
+            ?: throw IOException("无法创建目标文件：$fileName")
+        writeBytesToSafSynced(bytes, created.uri)
+        verifySafWrittenFile(created, fileName, bytes.size.toLong())
+    }
+
+    /**
+     * Verifies SAF written file length and guards against Android SAF providers that silently
+     * append an extra `.bin` suffix (e.g. `AspectCrop.mod.bin`).
+     */
+    private fun verifySafWrittenFile(created: DocumentFile, expectedName: String, expectedSize: Long) {
+        val actualName = created.name
+        if (actualName != null && !actualName.equals(expectedName, ignoreCase = true)) {
+            val fixed = runCatching { created.renameTo(expectedName) }.getOrDefault(false)
+            if (!fixed) {
+                runCatching { created.delete() }
+                throw IOException("系统自动追加了异常后缀（$actualName），已中止写入以避免相机识别失败")
             }
         }
-        return total
+        val actualLength = created.length()
+        if (!created.exists() || actualLength != expectedSize) {
+            runCatching { created.delete() }
+            throw IOException("写入 $expectedName 后长度校验失败（实际 $actualLength B / 预期 $expectedSize B）")
+        }
+    }
+
+    private fun listModFilesPairs(modsDir: File): List<Pair<String, Long>> {
+        return modsDir.listFiles().orEmpty()
+            .filter { it.isFile && !it.name.startsWith(".") && it.name.lowercase().endsWith(".mod") }
+            .map { it.name to it.length().coerceAtLeast(0L) }
+    }
+
+    private fun listDocModFilesPairs(modsDoc: DocumentFile): List<Pair<String, Long>> {
+        return modsDoc.listFiles()
+            .filter { doc ->
+                val n = doc.name
+                doc.isFile && n != null && !n.startsWith(".") && n.lowercase().endsWith(".mod")
+            }
+            .map { doc -> doc.name.orEmpty() to doc.length().coerceAtLeast(0L) }
+    }
+
+    private fun readAllModsFromFileDir(modsDir: File): List<Pair<String, ByteArray>> {
+        return modsDir.listFiles().orEmpty()
+            .filter { it.isFile && !it.name.startsWith(".") && it.name.lowercase().endsWith(".mod") }
+            .sortedBy { it.name.lowercase() }
+            .mapNotNull { file ->
+                if (file.length() in 1L..A7cPluginProtocol.MAX_MOD_BYTES.toLong()) {
+                    runCatching { file.name to file.readBytes() }.getOrNull()
+                } else null
+            }
+    }
+
+    private fun readAllModsFromSafDir(modsDoc: DocumentFile): List<Pair<String, ByteArray>> {
+        return modsDoc.listFiles()
+            .filter { doc ->
+                val n = doc.name
+                doc.isFile && n != null && !n.startsWith(".") && n.lowercase().endsWith(".mod")
+            }
+            .sortedBy { it.name.orEmpty().lowercase() }
+            .mapNotNull { doc ->
+                val n = doc.name ?: return@mapNotNull null
+                if (doc.length() in 1L..A7cPluginProtocol.MAX_MOD_BYTES.toLong()) {
+                    runCatching {
+                        context.contentResolver.openInputStream(doc.uri)?.use { n to it.readBytes() }
+                    }.getOrNull()
+                } else null
+            }
     }
 
     private fun writeBytesToSafSynced(bytes: ByteArray, targetUri: Uri) {
@@ -1130,7 +1795,16 @@ class A7cPluginRepository(
         }
     }
 
-    private fun readFullyUpTo(input: java.io.InputStream, buf: ByteArray): Int {
+    private fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            sb.append(String.format("%02x", b))
+        }
+        return sb.toString()
+    }
+
+    private fun readFullyUpTo(input: InputStream, buf: ByteArray): Int {
         var offset = 0
         while (offset < buf.size) {
             val n = input.read(buf, offset, buf.size - offset)

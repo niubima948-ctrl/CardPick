@@ -48,7 +48,7 @@ data class UsbDirectSession(
 
 sealed class UsbMountResult {
     data object NoDevice : UsbMountResult()
-    data class PermissionDenied(val target: UsbBotTarget) : UsbMountResult()
+    data class PermissionDenied(val target: UsbBotTarget, val timedOut: Boolean = false) : UsbMountResult()
     data class Mounted(val session: UsbDirectSession) : UsbMountResult()
     data class Failed(val reason: String) : UsbMountResult()
 }
@@ -138,11 +138,14 @@ object UsbDirectDriveManager {
 
         if (!usbManager.hasPermission(target.device)) {
             if (!requestPermissionIfNeeded) {
-                return UsbMountResult.PermissionDenied(target)
+                return UsbMountResult.PermissionDenied(target, timedOut = false)
             }
-            val granted = requestUsbPermission(appCtx, usbManager, target.device)
-            if (!granted) {
-                return UsbMountResult.PermissionDenied(target)
+            val outcome = requestUsbPermission(appCtx, usbManager, target.device)
+            if (outcome != UsbPermOutcome.GRANTED) {
+                return UsbMountResult.PermissionDenied(
+                    target = target,
+                    timedOut = outcome == UsbPermOutcome.TIMED_OUT
+                )
             }
         }
 
@@ -186,7 +189,7 @@ object UsbDirectDriveManager {
             val volLabel = runCatching { bestFs.volumeLabel }.getOrNull()
                 ?.takeIf { it.isNotBlank() && !it.equals("disk", ignoreCase = true) && !it.equals("NO NAME", ignoreCase = true) }
             val devLabel = target.displayName
-            val finalLabel = "${volLabel ?: devLabel} · USB直驱"
+            val finalLabel = "${volLabel ?: devLabel} · USB 直连"
 
             val session = UsbDirectSession(
                 sessionId = sessionSeq.getAndIncrement(),
@@ -274,14 +277,20 @@ object UsbDirectDriveManager {
         return "USB直驱=在线($vidPid ${s.fileSystem.fsType} files=${s.nodesByRelPath.size} reset=${s.blockDevice.resetCount} reclaim=${s.blockDevice.reclaimCount} heal=${s.blockDevice.silentHealCount})"
     }
 
+    private enum class UsbPermOutcome {
+        GRANTED,
+        DENIED,
+        TIMED_OUT
+    }
+
     private suspend fun requestUsbPermission(
         context: Context,
         usbManager: UsbManager,
         device: UsbDevice
-    ): Boolean {
-        if (usbManager.hasPermission(device)) return true
+    ): UsbPermOutcome {
+        if (usbManager.hasPermission(device)) return UsbPermOutcome.GRANTED
 
-        val granted = withTimeoutOrNull(30_000L) {
+        val granted: Boolean? = withTimeoutOrNull(60_000L) {
             suspendCancellableCoroutine<Boolean> { cont ->
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -312,6 +321,7 @@ object UsbDirectDriveManager {
             }
         }
 
-        return granted == true || usbManager.hasPermission(device)
+        if (granted == true || usbManager.hasPermission(device)) return UsbPermOutcome.GRANTED
+        return if (granted == null) UsbPermOutcome.TIMED_OUT else UsbPermOutcome.DENIED
     }
 }
