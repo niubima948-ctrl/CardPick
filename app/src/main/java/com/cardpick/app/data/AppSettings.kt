@@ -1,6 +1,7 @@
 package com.cardpick.app.data
 
 import android.content.Context
+import org.json.JSONObject
 
 enum class AppThemeMode(val id: String, val label: String) {
     SYSTEM("system", "跟随系统"),
@@ -103,6 +104,36 @@ enum class VolumeKeyAction(val id: String, val label: String) {
     }
 }
 
+enum class UsbDirectWriteMode(val id: String, val label: String, val description: String) {
+    ALL_VERIFIED(
+        id = "all_verified",
+        label = "全设备校验直写（默认）",
+        description = "开启 USB 直连后，USB 2.0/3.0 均采用写后回读校验直写，免弹窗与全部文件权限"
+    ),
+    USB2_ONLY(
+        id = "usb2_only",
+        label = "仅 USB 2.0 直写",
+        description = "相机直连与 USB 2.0 读卡器直写，USB 3.0 读卡器走系统交接"
+    ),
+    HANDOFF_ONLY(
+        id = "handoff_only",
+        label = "仅系统交接写入",
+        description = "通过系统挂载完成写卡、删片与插件管理（兼容模式）"
+    );
+
+    fun allowsDirectWrite(isUsb2Connection: Boolean): Boolean = when (this) {
+        HANDOFF_ONLY -> false
+        USB2_ONLY -> isUsb2Connection
+        ALL_VERIFIED -> true
+    }
+
+    companion object {
+        fun fromId(id: String?): UsbDirectWriteMode {
+            return entries.firstOrNull { it.id == id } ?: ALL_VERIFIED
+        }
+    }
+}
+
 enum class ImportFilter(val label: String) {
     ALL("全部"),
     NOT_IMPORTED("未导入"),
@@ -160,7 +191,8 @@ data class AppSettings(
     val burstWeightExpression: Int = PortraitWeightPreset.PORTRAIT_BALANCED.expression,
     val enableBurstOriginalEyeRefine: Boolean = false,
     val syncRatingToXmp: Boolean = true,
-    val enableUsbDirectDrive: Boolean = true,
+    val enableUsbDirectDrive: Boolean = false,
+    val usbDirectWriteMode: UsbDirectWriteMode = UsbDirectWriteMode.ALL_VERIFIED,
     val volumeKeyAction: VolumeKeyAction = VolumeKeyAction.NONE,
     val focusPointDisplayMode: FocusPointDisplayMode = FocusPointDisplayMode.BREATHING,
     val githubMirrorPrefix: String = ""
@@ -198,9 +230,12 @@ class AppSettingsStore(context: Context) {
         private const val KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE = "setting_enable_burst_original_eye_refine"
         private const val KEY_SYNC_RATING_XMP = "setting_sync_rating_to_xmp"
         private const val KEY_ENABLE_USB_DIRECT = "setting_enable_usb_direct_drive"
+        private const val KEY_USB_DIRECT_WRITE_MODE = "setting_usb_direct_write_mode"
         private const val KEY_VOLUME_KEY_ACTION = "setting_volume_key_action"
         private const val KEY_FOCUS_POINT_MODE = "setting_focus_point_display_mode"
         private const val KEY_GITHUB_MIRROR_PREFIX = "setting_github_mirror_prefix"
+        private const val KEY_OTG_HEALTH_RECORDS = "otg_health_records_json"
+        private const val MAX_STORED_HEALTH_RECORDS = 16
     }
 
     fun load(): AppSettings {
@@ -232,7 +267,8 @@ class AppSettingsStore(context: Context) {
             ).coerceIn(0, 100),
             enableBurstOriginalEyeRefine = prefs.getBoolean(KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE, false),
             syncRatingToXmp = prefs.getBoolean(KEY_SYNC_RATING_XMP, true),
-            enableUsbDirectDrive = prefs.getBoolean(KEY_ENABLE_USB_DIRECT, true),
+            enableUsbDirectDrive = prefs.getBoolean(KEY_ENABLE_USB_DIRECT, false),
+            usbDirectWriteMode = UsbDirectWriteMode.fromId(prefs.getString(KEY_USB_DIRECT_WRITE_MODE, null)),
             volumeKeyAction = VolumeKeyAction.fromId(prefs.getString(KEY_VOLUME_KEY_ACTION, null)),
             focusPointDisplayMode = FocusPointDisplayMode.fromId(prefs.getString(KEY_FOCUS_POINT_MODE, null)),
             githubMirrorPrefix = prefs.getString(KEY_GITHUB_MIRROR_PREFIX, "") ?: ""
@@ -260,9 +296,50 @@ class AppSettingsStore(context: Context) {
             .putBoolean(KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE, settings.enableBurstOriginalEyeRefine)
             .putBoolean(KEY_SYNC_RATING_XMP, settings.syncRatingToXmp)
             .putBoolean(KEY_ENABLE_USB_DIRECT, settings.enableUsbDirectDrive)
+            .putString(KEY_USB_DIRECT_WRITE_MODE, settings.usbDirectWriteMode.id)
             .putString(KEY_VOLUME_KEY_ACTION, settings.volumeKeyAction.id)
             .putString(KEY_FOCUS_POINT_MODE, settings.focusPointDisplayMode.id)
             .putString(KEY_GITHUB_MIRROR_PREFIX, settings.githubMirrorPrefix.trim())
             .apply()
+    }
+
+    fun saveOtgHealthRecord(record: OtgHealthRecord) {
+        val map = loadAllOtgHealthRecords().toMutableMap()
+        val key = record.usbVidPid?.takeIf { it.isNotBlank() } ?: "default"
+        map[key] = record
+        // Retain at most MAX_STORED_HEALTH_RECORDS newest entries
+        val trimmed = map.entries
+            .sortedByDescending { it.value.timestampMs }
+            .take(MAX_STORED_HEALTH_RECORDS)
+        val root = JSONObject()
+        for ((k, rec) in trimmed) {
+            root.put(k, rec.toJsonObject())
+        }
+        prefs.edit().putString(KEY_OTG_HEALTH_RECORDS, root.toString()).apply()
+    }
+
+    fun getOtgHealthRecord(vidPid: String?): OtgHealthRecord? {
+        val map = loadAllOtgHealthRecords()
+        if (map.isEmpty()) return null
+        if (!vidPid.isNullOrBlank()) {
+            map[vidPid]?.let { return it }
+        }
+        return map.values.maxByOrNull { it.timestampMs }
+    }
+
+    private fun loadAllOtgHealthRecords(): Map<String, OtgHealthRecord> {
+        val raw = prefs.getString(KEY_OTG_HEALTH_RECORDS, null) ?: return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            val result = LinkedHashMap<String, OtgHealthRecord>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                val rec = OtgHealthRecord.fromJsonObject(obj) ?: continue
+                result[k] = rec
+            }
+            result
+        }.getOrDefault(emptyMap())
     }
 }

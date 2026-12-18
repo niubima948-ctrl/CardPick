@@ -7,6 +7,15 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.util.Log
+import java.io.IOException
+
+/**
+ * Thrown immediately (with zero retries and zero bus resets) when the SD card or bridge reports
+ * physical/logical write protection (MODE SENSE WP=1 or SCSI SK=0x07 / ASC=0x27).
+ */
+class UsbWriteProtectedException(
+    message: String = "SD 卡处于写保护状态"
+) : IOException(message)
 
 /**
  * Pure read-only block storage abstraction.
@@ -19,6 +28,16 @@ interface RawBlockDevice : AutoCloseable {
     fun readSectors(lba: Long, sectorCount: Int, dest: ByteArray, destOffset: Int = 0): Boolean
     fun readSectorsVerified(lba: Long, sectorCount: Int, dest: ByteArray, destOffset: Int = 0): Boolean =
         readSectors(lba, sectorCount, dest, destOffset)
+}
+
+/**
+ * Verified writable block storage extension used ONLY inside isolated write transactions
+ * wrapped by [PartitionWindowBlockDevice].
+ */
+interface WritableRawBlockDevice : RawBlockDevice {
+    fun queryWriteProtected(): Boolean
+    fun writeSectorsVerified(lba: Long, sectorCount: Int, src: ByteArray, srcOffset: Int = 0): Boolean
+    fun flushCache(): Boolean
 }
 
 data class UsbBotTarget(
@@ -65,7 +84,8 @@ data class UsbLunCandidate(
  * 4. Transparently handles SCSI CHECK CONDITION / UNIT ATTENTION via REQUEST SENSE + retry.
  * 5. Transparently self-heals periodic USB bus resets in ~150ms via openDevice + claimInterface(force=true)
  *    + TEST UNIT READY readiness polling.
- * 6. Strictly READ-ONLY (never sends WRITE(10)), guaranteeing 0% risk of SD card filesystem corruption.
+ * 6. Supports verified WRITE(10) (FUA=1 with automatic FUA=0 fallback) + read-after-write verification
+ *    and SYNCHRONIZE CACHE(10), guarded by write-protect checks and PartitionWindowBlockDevice.
  */
 class UsbBotBlockDevice private constructor(
     private val usbManager: UsbManager,
@@ -75,20 +95,75 @@ class UsbBotBlockDevice private constructor(
     override val blockCount: Long,
     val inquiry: ScsiInquiryInfo?,
     private var conn: UsbDeviceConnection
-) : RawBlockDevice {
+) : WritableRawBlockDevice {
 
     companion object {
         private const val TAG = "UsbBotBlockDevice"
         private const val BULK_TIMEOUT_MS = 1_800
+        private const val BULK_WRITE_TIMEOUT_MS = 6_000
+        private const val SYNC_CACHE_TIMEOUT_MS = 8_000
         private const val CTRL_TIMEOUT_MS = 1_200
         // Strictly <= 16384 bytes (Android libusbhost MAX_USBFS_BUFFER_SIZE)
         const val USBFS_MAX_CHUNK = 16 * 1024
         // 256KB per SCSI READ(10) maximizes throughput while minimizing CBW/CSW overhead
         const val OPTIMAL_SCSI_READ_BYTES = 256 * 1024
+        // 64KB per SCSI WRITE(10) keeps NAND GC latency bounded and read-after-write verification fast
+        const val OPTIMAL_SCSI_WRITE_BYTES = 64 * 1024
         // Minimum LUN size (16 MB) to filter out virtual 0B/tiny camera CD-ROM LUNs (e.g. Sony A7C LUN 1)
         private const val MIN_MEDIA_BYTES = 16L * 1024L * 1024L
         // Genesys Logic (GL3224 etc.) exhibits rare silent 1KB/110KB zero-fill bursts under USB 3.0
         private const val VID_GENESYS_LOGIC = 0x05E3
+
+        internal data class WriteVerifyStats(
+            val ok: Boolean,
+            val writeAttempts: Int,
+            val disambigReads: Int,
+            val rewriteRetries: Int
+        )
+
+        /**
+         * Pure read-after-write verification state machine (shared with unit tests):
+         * 1. Issues [writeBatch] once.
+         * 2. Immediately reads back the same LBA into [verifyScratch].
+         *    - Match -> verified OK.
+         *    - Mismatch -> performs a second disambiguation read to rule out GL3224 read-side
+         *      transient silent zero-fill. If #2 matches -> verified OK.
+         *    - If #2 still mismatches -> genuine write distortion -> rewrites same LBA in-place
+         *      (up to [maxAttempts] total attempts) before tripping the circuit breaker.
+         */
+        internal fun executeWriteBatchWithVerify(
+            src: ByteArray,
+            srcOffset: Int,
+            batchBytes: Int,
+            verifyScratch: ByteArray,
+            maxAttempts: Int = 3,
+            writeBatch: () -> Boolean,
+            readBack: (dest: ByteArray) -> Boolean,
+            onMismatchBeforeRewrite: ((attempt: Int) -> Unit)? = null
+        ): WriteVerifyStats {
+            var disambigReads = 0
+            var rewriteRetries = 0
+            for (attempt in 1..maxAttempts) {
+                if (!writeBatch()) {
+                    return WriteVerifyStats(false, attempt, disambigReads, rewriteRetries)
+                }
+                val r1Ok = readBack(verifyScratch)
+                if (r1Ok && bytesEqual(src, srcOffset, verifyScratch, 0, batchBytes)) {
+                    return WriteVerifyStats(true, attempt, disambigReads, rewriteRetries)
+                }
+                // Disambiguate transient read-side glitch (e.g. GL3224 zero-fill) from real write corruption
+                disambigReads++
+                val r2Ok = readBack(verifyScratch)
+                if (r2Ok && bytesEqual(src, srcOffset, verifyScratch, 0, batchBytes)) {
+                    return WriteVerifyStats(true, attempt, disambigReads, rewriteRetries)
+                }
+                onMismatchBeforeRewrite?.invoke(attempt)
+                if (attempt < maxAttempts) {
+                    rewriteRetries++
+                }
+            }
+            return WriteVerifyStats(false, maxAttempts, disambigReads, rewriteRetries)
+        }
 
         internal fun bytesEqual(a: ByteArray, aOff: Int, b: ByteArray, bOff: Int, len: Int): Boolean {
             var i = 0
@@ -176,7 +251,7 @@ class UsbBotBlockDevice private constructor(
          * for each ready media LUN >= 16MB (sorted largest-first so primary SD slot is tried first).
          */
         fun open(usbManager: UsbManager, target: UsbBotTarget): Pair<UsbBotBlockDevice, List<UsbLunCandidate>>? {
-            val (conn, freshTarget) = openAndClaimRaw(usbManager, target) ?: return null
+            val (conn, freshTarget) = openAndClaimRaw(usbManager, target, isReclaim = false) ?: return null
             try {
                 Thread.sleep(140L)
             } catch (_: InterruptedException) {
@@ -247,13 +322,40 @@ class UsbBotBlockDevice private constructor(
             return device to sorted
         }
 
+        private fun identityOf(device: UsbDevice): UsbDeviceIdentity {
+            val serial = runCatching { device.serialNumber?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull()
+            return UsbDeviceIdentity(
+                vendorId = device.vendorId,
+                productId = device.productId,
+                deviceName = device.deviceName.orEmpty(),
+                serialNumber = serial
+            )
+        }
+
         private fun openAndClaimRaw(
             usbManager: UsbManager,
-            target: UsbBotTarget
+            target: UsbBotTarget,
+            isReclaim: Boolean
         ): Pair<UsbDeviceConnection, UsbBotTarget>? {
-            val freshTarget = findAllMassStorageTargets(usbManager).firstOrNull {
-                it.device.vendorId == target.device.vendorId && it.device.productId == target.device.productId
-            } ?: target
+            val candidates = findAllMassStorageTargets(usbManager)
+            val selected = selectMatchingUsbTarget(
+                target = identityOf(target.device),
+                candidates = candidates.map { identityOf(it.device) to it }
+            )
+            val freshTarget = when {
+                selected != null -> selected
+                isReclaim -> {
+                    Log.e(
+                        TAG,
+                        "Refusing USB reclaim: cannot uniquely identify target ${target.device.deviceName} " +
+                            "(${String.format("%04x:%04x", target.device.vendorId, target.device.productId)}) " +
+                            "among ${candidates.size} mass-storage devices"
+                    )
+                    OtgDiagnostics.log("USB-DIRECT", "多读卡器重连无法唯一匹配目标设备，已中止接管以防误写")
+                    return null
+                }
+                else -> target
+            }
 
             val conn = usbManager.openDevice(freshTarget.device) ?: return null
             if (!conn.claimInterface(freshTarget.botInterface, true)) {
@@ -271,6 +373,7 @@ class UsbBotBlockDevice private constructor(
     private val ioLock = Any()
     private val cswBuf = ByteArray(UsbBotProtocol.CSW_LENGTH)
     private val verifyScratch = ByteArray(OPTIMAL_SCSI_READ_BYTES)
+    private val writeVerifyScratch = ByteArray(OPTIMAL_SCSI_WRITE_BYTES)
     private var nextTag = 1
 
     /**
@@ -278,9 +381,28 @@ class UsbBotBlockDevice private constructor(
      * so bit-exact double-read verification still achieves ~22-25 MB/s while mathematically eliminating
      * silent USB 3.0 hardware corruption.
      */
+    val isSuperSpeed: Boolean = target.epIn.maxPacketSize >= 1024
+    val isUsb2Connection: Boolean = !isSuperSpeed
+    val is32BitLbaSaturated: Boolean = (blockCount >= 0x1_0000_0000L)
     val isStrictVerifyDefault: Boolean =
-        (target.device.vendorId == VID_GENESYS_LOGIC) || (target.epIn.maxPacketSize >= 1024)
+        (target.device.vendorId == VID_GENESYS_LOGIC) || isSuperSpeed
 
+    private enum class ModeSenseSupport {
+        UNKNOWN,
+        MODE_SENSE_6,
+        MODE_SENSE_10,
+        UNSUPPORTED
+    }
+
+    @Volatile
+    private var modeSenseSupport: ModeSenseSupport = ModeSenseSupport.UNKNOWN
+
+    @Volatile
+    var supportsWriteFua: Boolean = true
+        private set
+    @Volatile
+    var supportsSyncCache: Boolean = true
+        private set
     @Volatile
     var isClosed = false
         private set
@@ -292,6 +414,18 @@ class UsbBotBlockDevice private constructor(
         private set
     @Volatile
     var silentHealCount = 0
+        private set
+    @Volatile
+    var writeBatchCount = 0L
+        private set
+    @Volatile
+    var writeBytesTotal = 0L
+        private set
+    @Volatile
+    var writeVerifyRetryCount = 0
+        private set
+    @Volatile
+    var writeReadDisambigCount = 0
         private set
 
     fun switchLun(candidate: UsbLunCandidate): UsbBotBlockDevice {
@@ -309,6 +443,12 @@ class UsbBotBlockDevice private constructor(
                 it.reclaimCount = reclaimCount
                 it.resetCount = resetCount
                 it.silentHealCount = silentHealCount
+                it.supportsWriteFua = supportsWriteFua
+                it.supportsSyncCache = supportsSyncCache
+                it.writeBatchCount = writeBatchCount
+                it.writeBytesTotal = writeBytesTotal
+                it.writeVerifyRetryCount = writeVerifyRetryCount
+                it.writeReadDisambigCount = writeReadDisambigCount
             }
         }
     }
@@ -400,6 +540,288 @@ class UsbBotBlockDevice private constructor(
         }
     }
 
+    private enum class ModeSenseProbeOutcome {
+        OK,
+        ILLEGAL_REQUEST,
+        TRANSIENT_ERROR
+    }
+
+    private fun executeModeSenseProbeLocked(
+        cdb: ByteArray,
+        dest: ByteArray,
+        minHeaderBytes: Int
+    ): ModeSenseProbeOutcome {
+        val res = executeRawTransactionLocked(
+            lunIdx = lun,
+            cdb = cdb,
+            dest = dest,
+            destOffset = 0,
+            expectedLen = dest.size
+        )
+        if (res.csw != null && res.csw.isPassed && res.bytesRead >= minHeaderBytes) {
+            return ModeSenseProbeOutcome.OK
+        }
+        if (res.csw != null && res.csw.isFailed) {
+            val sense = clearUnitAttentionLocked(lun)
+            val action = UsbBotProtocol.classifySense(sense)
+            if (action == ScsiSenseAction.ILLEGAL_REQUEST) {
+                return ModeSenseProbeOutcome.ILLEGAL_REQUEST
+            }
+            return ModeSenseProbeOutcome.TRANSIENT_ERROR
+        }
+        return ModeSenseProbeOutcome.TRANSIENT_ERROR
+    }
+
+    /**
+     * Lightweight SCSI TEST UNIT READY health probe for foreground resume checks.
+     * Recovers once via BOMSR on a transient USB auto-suspend (`csw == null`) before reporting offline.
+     */
+    fun testUnitReady(): Boolean {
+        if (isClosed) return false
+        return synchronized(ioLock) {
+            if (isClosed) return@synchronized false
+            val res = executeRawTransactionLocked(
+                lunIdx = lun,
+                cdb = UsbBotProtocol.buildTestUnitReadyCdb(),
+                dest = null,
+                destOffset = 0,
+                expectedLen = 0
+            )
+            if (res.csw?.isPassed == true) return@synchronized true
+            if (res.csw == null) {
+                massStorageResetLocked()
+                val afterReset = executeRawTransactionLocked(
+                    lunIdx = lun,
+                    cdb = UsbBotProtocol.buildTestUnitReadyCdb(),
+                    dest = null,
+                    destOffset = 0,
+                    expectedLen = 0
+                )
+                if (afterReset.csw?.isPassed == true) return@synchronized true
+                if (afterReset.csw?.isFailed == true) {
+                    val sense = clearUnitAttentionLocked(lun)
+                    if (UsbBotProtocol.classifySense(sense) == ScsiSenseAction.RETRYABLE) {
+                        val retry = executeRawTransactionLocked(
+                            lunIdx = lun,
+                            cdb = UsbBotProtocol.buildTestUnitReadyCdb(),
+                            dest = null,
+                            destOffset = 0,
+                            expectedLen = 0
+                        )
+                        return@synchronized retry.csw?.isPassed == true
+                    }
+                }
+                return@synchronized false
+            }
+            if (res.csw.isFailed) {
+                val sense = clearUnitAttentionLocked(lun)
+                val action = UsbBotProtocol.classifySense(sense)
+                if (action == ScsiSenseAction.RETRYABLE) {
+                    val retry = executeRawTransactionLocked(
+                        lunIdx = lun,
+                        cdb = UsbBotProtocol.buildTestUnitReadyCdb(),
+                        dest = null,
+                        destOffset = 0,
+                        expectedLen = 0
+                    )
+                    return@synchronized retry.csw?.isPassed == true
+                }
+            }
+            false
+        }
+    }
+
+    override fun queryWriteProtected(): Boolean {
+        if (isClosed) return true
+        return synchronized(ioLock) {
+            if (isClosed) return@synchronized true
+            when (modeSenseSupport) {
+                ModeSenseSupport.UNSUPPORTED -> return@synchronized false
+                ModeSenseSupport.MODE_SENSE_6 -> {
+                    val buf = ByteArray(192)
+                    val outcome = executeModeSenseProbeLocked(
+                        cdb = UsbBotProtocol.buildModeSense6Cdb(allocLen = 192),
+                        dest = buf,
+                        minHeaderBytes = 4
+                    )
+                    return@synchronized if (outcome == ModeSenseProbeOutcome.OK) {
+                        UsbBotProtocol.parseModeSense6WriteProtected(buf, buf.size) ?: false
+                    } else {
+                        false
+                    }
+                }
+                ModeSenseSupport.MODE_SENSE_10 -> {
+                    val buf = ByteArray(192)
+                    val outcome = executeModeSenseProbeLocked(
+                        cdb = UsbBotProtocol.buildModeSense10Cdb(allocLen = 192),
+                        dest = buf,
+                        minHeaderBytes = 8
+                    )
+                    return@synchronized if (outcome == ModeSenseProbeOutcome.OK) {
+                        UsbBotProtocol.parseModeSense10WriteProtected(buf, buf.size) ?: false
+                    } else {
+                        false
+                    }
+                }
+                ModeSenseSupport.UNKNOWN -> {
+                    val ms6Buf = ByteArray(192)
+                    val ms6 = executeModeSenseProbeLocked(
+                        cdb = UsbBotProtocol.buildModeSense6Cdb(allocLen = 192),
+                        dest = ms6Buf,
+                        minHeaderBytes = 4
+                    )
+                    if (ms6 == ModeSenseProbeOutcome.OK) {
+                        modeSenseSupport = ModeSenseSupport.MODE_SENSE_6
+                        return@synchronized UsbBotProtocol.parseModeSense6WriteProtected(ms6Buf, ms6Buf.size) ?: false
+                    }
+
+                    val ms10Buf = ByteArray(192)
+                    val ms10 = executeModeSenseProbeLocked(
+                        cdb = UsbBotProtocol.buildModeSense10Cdb(allocLen = 192),
+                        dest = ms10Buf,
+                        minHeaderBytes = 8
+                    )
+                    if (ms10 == ModeSenseProbeOutcome.OK) {
+                        modeSenseSupport = ModeSenseSupport.MODE_SENSE_10
+                        return@synchronized UsbBotProtocol.parseModeSense10WriteProtected(ms10Buf, ms10Buf.size) ?: false
+                    }
+
+                    if (ms6 == ModeSenseProbeOutcome.ILLEGAL_REQUEST && ms10 == ModeSenseProbeOutcome.ILLEGAL_REQUEST) {
+                        modeSenseSupport = ModeSenseSupport.UNSUPPORTED
+                        OtgDiagnostics.log("USB-WRITE", "设备不支持 MODE SENSE(6/10) 写保护探测，后续由 WRITE(10) 硬件状态拦截")
+                    }
+                    false
+                }
+            }
+        }
+    }
+
+    override fun writeSectorsVerified(lba: Long, sectorCount: Int, src: ByteArray, srcOffset: Int): Boolean {
+        if (isClosed) return false
+        if (lba < 0L || sectorCount <= 0 || lba + sectorCount > blockCount) return false
+        val totalBytesNeeded = sectorCount.toLong() * blockSize.toLong()
+        if (srcOffset < 0 || srcOffset + totalBytesNeeded > src.size) return false
+
+        return synchronized(ioLock) {
+            if (isClosed) return@synchronized false
+            val maxSectorsPerCmd = (OPTIMAL_SCSI_WRITE_BYTES / blockSize).coerceIn(1, 0xFFFF)
+            var currentLba = lba
+            var remainingSectors = sectorCount
+            var currentSrcOffset = srcOffset
+
+            while (remainingSectors > 0) {
+                val batchSectors = minOf(remainingSectors, maxSectorsPerCmd)
+                val batchBytes = batchSectors * blockSize
+                val readCdb = UsbBotProtocol.buildRead10Cdb(currentLba, batchSectors)
+
+                val stats = executeWriteBatchWithVerify(
+                    src = src,
+                    srcOffset = currentSrcOffset,
+                    batchBytes = batchBytes,
+                    verifyScratch = writeVerifyScratch,
+                    maxAttempts = 3,
+                    writeBatch = {
+                        executeScsiWriteLocked(
+                            lunIdx = lun,
+                            lba = currentLba,
+                            batchSectors = batchSectors,
+                            src = src,
+                            srcOffset = currentSrcOffset,
+                            batchBytes = batchBytes
+                        )
+                    },
+                    readBack = { scratch ->
+                        executeScsiReadOffsetLocked(
+                            lunIdx = lun,
+                            cdb = readCdb,
+                            dest = scratch,
+                            destOffset = 0,
+                            expectedLen = batchBytes
+                        )
+                    },
+                    onMismatchBeforeRewrite = { attempt ->
+                        Log.w(TAG, "Write-after-read mismatch @LBA=$currentLba len=$batchBytes attempt=$attempt")
+                        OtgDiagnostics.log(
+                            "USB-WRITE",
+                            "写后回读不一致 @LBA=$currentLba (${batchBytes / 1024}KB) 第${attempt}次，执行原位重写"
+                        )
+                    }
+                )
+                writeReadDisambigCount += stats.disambigReads
+                writeVerifyRetryCount += stats.rewriteRetries
+                if (!stats.ok) {
+                    Log.e(TAG, "Write verification failed permanently @LBA=$currentLba len=$batchBytes")
+                    OtgDiagnostics.log("USB-WRITE", "写后校验熔断中止 @LBA=$currentLba (${batchBytes / 1024}KB)")
+                    return@synchronized false
+                }
+
+                writeBatchCount++
+                writeBytesTotal += batchBytes.toLong()
+                currentLba += batchSectors
+                remainingSectors -= batchSectors
+                currentSrcOffset += batchBytes
+            }
+            true
+        }
+    }
+
+    override fun flushCache(): Boolean {
+        if (isClosed) return false
+        return synchronized(ioLock) {
+            if (isClosed) return@synchronized false
+            if (!supportsSyncCache) return@synchronized true
+            val cdb = UsbBotProtocol.buildSynchronizeCache10Cdb()
+            for (attempt in 1..4) {
+                val (csw, _, dataErr) = executeRawOutTransactionLocked(
+                    lunIdx = lun,
+                    cdb = cdb,
+                    src = null,
+                    srcOffset = 0,
+                    totalLen = 0,
+                    timeoutMs = SYNC_CACHE_TIMEOUT_MS
+                )
+                if (csw != null && csw.isPassed && dataErr == 0) {
+                    return@synchronized true
+                }
+                if (csw != null && csw.isFailed) {
+                    val sense = clearUnitAttentionLocked(lun)
+                    when (UsbBotProtocol.classifySense(sense)) {
+                        ScsiSenseAction.WRITE_PROTECTED -> {
+                            throw UsbWriteProtectedException("SD 卡已开启物理写保护开关 (${sense?.summary ?: "WP"})")
+                        }
+                        ScsiSenseAction.ILLEGAL_REQUEST -> {
+                            supportsSyncCache = false
+                            Log.i(TAG, "Controller does not support SYNCHRONIZE CACHE(10) (${sense?.summary}); degrading gracefully")
+                            OtgDiagnostics.log("USB-WRITE", "设备不支持 SYNCHRONIZE CACHE(10)，自动跳过缓存刷盘指令")
+                            return@synchronized true
+                        }
+                        ScsiSenseAction.MEDIUM_OR_HW_ERROR -> {
+                            Log.e(TAG, "SYNCHRONIZE CACHE(10) medium/hw error: ${sense?.summary}")
+                            return@synchronized false
+                        }
+                        ScsiSenseAction.RETRYABLE -> {
+                            if (attempt < 4) {
+                                try {
+                                    Thread.sleep(80L)
+                                } catch (_: InterruptedException) {
+                                }
+                                continue
+                            }
+                            return@synchronized false
+                        }
+                    }
+                }
+                if (attempt < 4) {
+                    val bomsrRc = massStorageResetLocked()
+                    if (bomsrRc < 0 && !reclaimInterfaceLocked()) {
+                        return@synchronized false
+                    }
+                }
+            }
+            false
+        }
+    }
+
     private fun getMaxLunLocked(): Int {
         val buf = ByteArray(1)
         val rc = conn.controlTransfer(
@@ -451,7 +873,7 @@ class UsbBotBlockDevice private constructor(
         runCatching { conn.releaseInterface(target.botInterface) }
         runCatching { conn.close() }
 
-        val reopened = openAndClaimRaw(usbManager, target) ?: return false
+        val reopened = openAndClaimRaw(usbManager, target, isReclaim = true) ?: return false
         conn = reopened.first
         target = reopened.second
         reclaimCount++
@@ -524,24 +946,32 @@ class UsbBotBlockDevice private constructor(
                 expectedLen = expectedLen
             )
 
-            if (csw != null && csw.isPassed && dataErr == 0 && (expectedLen == 0 || readBytes == expectedLen)) {
+            if (isCswTransferComplete(csw, expectedLen, readBytes, dataErr, allowShortRead = false)) {
                 return true
             }
 
             // Per USB MSC-BOT spec 6.7.2: on SCSI CHECK CONDITION (CSW status == 0x01), the device
             // stalls Bulk-IN (so dataErr < 0 is NORMAL!) and returns valid CSW(status=1).
-            // Never trigger BOMSR/reclaim for CHECK CONDITION — just issue REQUEST SENSE and retry!
+            // Never trigger BOMSR/reclaim for CHECK CONDITION — issue REQUEST SENSE and classify!
             if (csw != null && csw.isFailed) {
                 val sense = clearUnitAttentionLocked(lunIdx)
-                Log.w(TAG, "SCSI CHECK CONDITION att=$attempt dataErr=$dataErr sense=${sense?.summary ?: "null"}")
-                if (attempt < 5) {
-                    try {
-                        Thread.sleep(60L)
-                    } catch (_: InterruptedException) {
+                val action = UsbBotProtocol.classifySense(sense)
+                Log.w(TAG, "SCSI CHECK CONDITION att=$attempt dataErr=$dataErr action=$action sense=${sense?.summary ?: "null"}")
+                when (action) {
+                    ScsiSenseAction.ILLEGAL_REQUEST,
+                    ScsiSenseAction.WRITE_PROTECTED,
+                    ScsiSenseAction.MEDIUM_OR_HW_ERROR -> return false
+                    ScsiSenseAction.RETRYABLE -> {
+                        if (attempt < 5) {
+                            try {
+                                Thread.sleep(60L)
+                            } catch (_: InterruptedException) {
+                            }
+                            continue
+                        }
+                        return false
                     }
-                    continue
                 }
-                return false
             }
 
             // Transport error / phase error / bus reset -> try BOMSR; if BOMSR fails (< 0), auto-reclaim!
@@ -560,6 +990,138 @@ class UsbBotBlockDevice private constructor(
             }
         }
         return false
+    }
+
+    private fun executeScsiWriteLocked(
+        lunIdx: Int,
+        lba: Long,
+        batchSectors: Int,
+        src: ByteArray,
+        srcOffset: Int,
+        batchBytes: Int
+    ): Boolean {
+        for (attempt in 1..5) {
+            val cdb = UsbBotProtocol.buildWrite10Cdb(lba, batchSectors, fua = supportsWriteFua)
+            val (csw, writtenBytes, dataErr) = executeRawOutTransactionLocked(
+                lunIdx = lunIdx,
+                cdb = cdb,
+                src = src,
+                srcOffset = srcOffset,
+                totalLen = batchBytes,
+                timeoutMs = BULK_WRITE_TIMEOUT_MS
+            )
+
+            if (isCswTransferComplete(csw, batchBytes, writtenBytes, dataErr, allowShortRead = false)) {
+                return true
+            }
+
+            if (csw != null && csw.isFailed) {
+                val sense = clearUnitAttentionLocked(lunIdx)
+                val action = UsbBotProtocol.classifySense(sense)
+                Log.w(TAG, "SCSI WRITE CHECK CONDITION att=$attempt lba=$lba fua=$supportsWriteFua action=$action sense=${sense?.summary ?: "null"}")
+                when (action) {
+                    ScsiSenseAction.WRITE_PROTECTED -> {
+                        throw UsbWriteProtectedException("SD 卡已开启物理写保护开关 (${sense?.summary ?: "WP"})")
+                    }
+                    ScsiSenseAction.ILLEGAL_REQUEST -> {
+                        if (supportsWriteFua) {
+                            supportsWriteFua = false
+                            Log.i(TAG, "Controller rejected WRITE(10) FUA=1 (${sense?.summary}); falling back to FUA=0")
+                            OtgDiagnostics.log("USB-WRITE", "设备不支持 WRITE(10) FUA=1，自动降级为 FUA=0 + SyncCache")
+                            continue
+                        }
+                        return false
+                    }
+                    ScsiSenseAction.MEDIUM_OR_HW_ERROR -> {
+                        OtgDiagnostics.log("USB-WRITE", "写入介质/硬件错误 @LBA=$lba (${sense?.summary ?: "unknown"})")
+                        return false
+                    }
+                    ScsiSenseAction.RETRYABLE -> {
+                        if (attempt < 5) {
+                            try {
+                                Thread.sleep(80L)
+                            } catch (_: InterruptedException) {
+                            }
+                            continue
+                        }
+                        return false
+                    }
+                }
+            }
+
+            Log.w(TAG, "USB WRITE transport err att=$attempt lba=$lba written=$writtenBytes/$batchBytes dataErr=$dataErr csw=${csw?.status}")
+            if (attempt < 5) {
+                val bomsrRc = massStorageResetLocked()
+                if (bomsrRc < 0) {
+                    if (!reclaimInterfaceLocked()) {
+                        try {
+                            Thread.sleep(250L)
+                        } catch (_: InterruptedException) {
+                        }
+                        if (!reclaimInterfaceLocked()) return false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private fun executeRawOutTransactionLocked(
+        lunIdx: Int,
+        cdb: ByteArray,
+        src: ByteArray?,
+        srcOffset: Int,
+        totalLen: Int,
+        timeoutMs: Int
+    ): RawTxResult {
+        val tag = nextTag++
+        val cbw = UsbBotProtocol.buildCbw(
+            tag = tag,
+            dataTransferLength = totalLen,
+            directionIn = false,
+            lun = lunIdx,
+            cdb = cdb
+        )
+
+        val cbwSent = conn.bulkTransfer(target.epOut, cbw, cbw.size, timeoutMs)
+        if (cbwSent != cbw.size) {
+            return RawTxResult(null, 0, -1)
+        }
+
+        var totalWritten = 0
+        var dataErr = 0
+
+        if (totalLen > 0 && src != null) {
+            while (totalWritten < totalLen) {
+                val toWrite = minOf(USBFS_MAX_CHUNK, totalLen - totalWritten)
+                val n = conn.bulkTransfer(target.epOut, src, srcOffset + totalWritten, toWrite, timeoutMs)
+                if (n < 0) {
+                    dataErr = n
+                    clearHaltLocked(target.epOut)
+                    break
+                }
+                if (n == 0) {
+                    dataErr = -100
+                    break
+                }
+                totalWritten += n
+                if (n < toWrite) break
+            }
+        }
+
+        var cswRead = conn.bulkTransfer(target.epIn, cswBuf, cswBuf.size, timeoutMs)
+        if (cswRead < 0) {
+            clearHaltLocked(target.epIn)
+            cswRead = conn.bulkTransfer(target.epIn, cswBuf, cswBuf.size, timeoutMs)
+        }
+
+        val csw = if (cswRead == UsbBotProtocol.CSW_LENGTH) {
+            UsbBotProtocol.parseCsw(cswBuf, cswRead)?.takeIf { it.signatureOk && it.tag == tag }
+        } else {
+            null
+        }
+
+        return RawTxResult(csw, totalWritten, dataErr)
     }
 
     private data class RawTxResult(
@@ -633,4 +1195,72 @@ class UsbBotBlockDevice private constructor(
             runCatching { conn.close() }
         }
     }
+}
+
+internal data class UsbDeviceIdentity(
+    val vendorId: Int,
+    val productId: Int,
+    val deviceName: String,
+    val serialNumber: String?
+)
+
+/**
+ * Resolves a USB Mass Storage target across enumeration / bus-reset reclaim without ever
+ * silently switching to a different physical card reader that happens to share the same VID:PID.
+ */
+internal fun <T> selectMatchingUsbTarget(
+    target: UsbDeviceIdentity,
+    candidates: List<Pair<UsbDeviceIdentity, T>>
+): T? {
+    val sameVidPid = candidates.filter { (id, _) ->
+        id.vendorId == target.vendorId && id.productId == target.productId
+    }
+    if (sameVidPid.isEmpty()) return null
+
+    // 1. Exact deviceName match (same USB bus/device node)
+    if (target.deviceName.isNotEmpty()) {
+        val byName = sameVidPid.filter { (id, _) -> id.deviceName == target.deviceName }
+        if (byName.size == 1) return byName.first().second
+    }
+
+    // 2. Exact non-blank serialNumber match (survives hard bus-reset device node increment)
+    val targetSerial = target.serialNumber?.trim()?.takeIf { it.isNotEmpty() }
+    if (targetSerial != null) {
+        val bySerial = sameVidPid.filter { (id, _) ->
+            id.serialNumber?.trim()?.equals(targetSerial, ignoreCase = false) == true
+        }
+        if (bySerial.size == 1) return bySerial.first().second
+    }
+
+    // 3. Single unambiguous device with matching VID:PID — never take over a different serial number
+    if (sameVidPid.size == 1) {
+        val candSerial = sameVidPid.first().first.serialNumber?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetSerial != null && candSerial != null && candSerial != targetSerial) {
+            return null
+        }
+        return sameVidPid.first().second
+    }
+
+    // 4. Multiple identical VID:PID readers and neither deviceName nor unique serialNumber distinguishes them:
+    //    refuse reclaim to prevent cross-card sector writes.
+    return null
+}
+
+/**
+ * USB MSC BOT 1.0 §6.3/§6.7 transfer completion check.
+ * Fixed-length commands (READ(10), WRITE(10), READ CAPACITY(10)) require both full byte count
+ * and zero dCSWDataResidue; variable-length commands (INQUIRY/MODE SENSE/REQUEST SENSE) allow
+ * short transfers with non-zero residue.
+ */
+internal fun isCswTransferComplete(
+    csw: CswResult?,
+    expectedLen: Int,
+    actualTransferred: Int,
+    dataErr: Int,
+    allowShortRead: Boolean
+): Boolean {
+    if (csw == null || !csw.isPassed || dataErr != 0) return false
+    if (expectedLen == 0) return true
+    if (allowShortRead) return actualTransferred >= 4
+    return actualTransferred == expectedLen && csw.dataResidue == 0
 }

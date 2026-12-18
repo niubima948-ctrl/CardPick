@@ -66,6 +66,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -121,10 +122,13 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -308,6 +312,8 @@ fun CardPickScreen(
     CardPickMainContent(
         state = state,
         volumeNavigateEvents = viewModel.volumeNavigateEvents,
+        fallbackRecommendationEvents = viewModel.fallbackRecommendationEvents,
+        onEnableUsbDirectDriveFromRecommendation = { viewModel.enableUsbDirectDriveFromRecommendation() },
         onClearMessage = { viewModel.clearMessage() },
         onRefresh = { viewModel.refresh() },
         onPickDirectory = onPickDirectory,
@@ -336,10 +342,19 @@ fun CardPickScreen(
         onRefreshCacheSize = { viewModel.refreshCacheSize() },
         onClearCache = { viewModel.clearLocalCache() },
         onSyncRatingsToCardXmp = { viewModel.syncRatingsToCardXmp() },
+        onOpenDirectCommitSheet = { viewModel.openDirectCommitSheet() },
+        onDismissDirectCommitSheet = { viewModel.dismissDirectCommitSheet() },
+        onCommitPendingDirectChanges = { viewModel.commitPendingDirectChanges() },
+        onStagePendingDeleteForCommit = { viewModel.stagePendingDeleteForCommit() },
+        onStageAllRejectedForDelete = { viewModel.stageAllRejectedForDelete() },
+        onClearStagedDeletes = { viewModel.clearStagedDeletes() },
         onUpdateSettings = { viewModel.updateSettings(it) },
         onRunDiagnostics = { viewModel.runOtgDiagnostics() },
         onRunUsbRawProbe = { viewModel.runUsbRawProbe(it) },
         onCancelDiagnostics = { viewModel.cancelDiagnostics() },
+        onRunOtgHealthCheck = { viewModel.runOtgHealthCheck(it) },
+        onCancelOtgHealthCheck = { viewModel.cancelOtgHealthCheck() },
+        onResetOtgHealthState = { viewModel.resetOtgHealthState() },
         onConfirmDelete = { viewModel.confirmDelete() },
         onDismissDeleteDialog = { viewModel.dismissDeleteDialog() },
         onStartCompareFromPreview = { viewModel.startCompareFromPreview(it) },
@@ -382,6 +397,8 @@ fun CardPickScreen(
 internal fun CardPickMainContent(
     state: CardPickUiState,
     volumeNavigateEvents: SharedFlow<Int> = remember { MutableSharedFlow() },
+    fallbackRecommendationEvents: SharedFlow<com.cardpick.app.data.OtgFallbackRecommendation> = remember { MutableSharedFlow() },
+    onEnableUsbDirectDriveFromRecommendation: () -> Unit = {},
     onClearMessage: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onPickDirectory: () -> Unit = {},
@@ -410,10 +427,19 @@ internal fun CardPickMainContent(
     onRefreshCacheSize: () -> Unit = {},
     onClearCache: () -> Unit = {},
     onSyncRatingsToCardXmp: () -> Unit = {},
+    onOpenDirectCommitSheet: () -> Unit = {},
+    onDismissDirectCommitSheet: () -> Unit = {},
+    onCommitPendingDirectChanges: () -> Unit = {},
+    onStagePendingDeleteForCommit: () -> Unit = {},
+    onStageAllRejectedForDelete: () -> Unit = {},
+    onClearStagedDeletes: () -> Unit = {},
     onUpdateSettings: (com.cardpick.app.data.AppSettings) -> Unit = {},
     onRunDiagnostics: () -> Unit = {},
     onRunUsbRawProbe: (com.cardpick.app.data.UsbProbeMode) -> Unit = {},
     onCancelDiagnostics: () -> Unit = {},
+    onRunOtgHealthCheck: (com.cardpick.app.data.OtgHealthMode) -> Unit = {},
+    onCancelOtgHealthCheck: () -> Unit = {},
+    onResetOtgHealthState: () -> Unit = {},
     onConfirmDelete: () -> Unit = {},
     onDismissDeleteDialog: () -> Unit = {},
     onStartCompareFromPreview: (String) -> Unit = {},
@@ -667,6 +693,20 @@ internal fun CardPickMainContent(
         val msg = state.message ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         onClearMessage()
+    }
+
+    LaunchedEffect(fallbackRecommendationEvents) {
+        fallbackRecommendationEvents.collect {
+            val result = snackbarHostState.showSnackbar(
+                message = "系统读卡异常，建议开启 USB 直连",
+                actionLabel = "开启",
+                withDismissAction = true,
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                onEnableUsbDirectDriveFromRecommendation()
+            }
+        }
     }
 
     val effectivePreviewKey = state.previewPhotoKey ?: compareExitUnderlayPreviewKey
@@ -984,8 +1024,8 @@ internal fun CardPickMainContent(
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0)
-            ) { _ ->
-                Box(modifier = Modifier.fillMaxSize()) {
+            ) { innerPadding ->
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                     HorizontalPager(
                         state = topPagerState,
                         userScrollEnabled = allowTopPagerScroll,
@@ -1313,9 +1353,10 @@ internal fun CardPickMainContent(
                     SeamlessCollapsingHeader(
                         hasSource = state.hasSource,
                         isScanning = state.isScanning || (topPagerState.currentPage == 1 && state.isLoadingPluginCard),
-                        showSyncXmpButton = (state.hasUnsyncedXmpRatings || state.isSyncingXmp) && topPagePosition < 0.5f,
+                        showSyncXmpButton = (state.hasPendingDirectCommit || state.isSyncingXmp) && topPagePosition < 0.5f,
                         isSyncingXmp = state.isSyncingXmp,
-                        unsyncedXmpCount = state.unsyncedXmpCount,
+                        pendingCommitSummary = state.pendingCommitSummary,
+                        hasStagedDeletes = state.stagedDeleteCount > 0,
                         isElevated = topBarElevated,
                         topPagePosition = topPagePosition,
                         canSwitchPage = allowTopPagerScroll,
@@ -1330,7 +1371,7 @@ internal fun CardPickMainContent(
                                 )
                             }
                         },
-                        onSyncRatingsToCardXmp = onSyncRatingsToCardXmp,
+                        onOpenDirectCommit = onOpenDirectCommitSheet,
                         onRefresh = {
                             if (topPagerState.currentPage == 1) {
                                 if (state.hasSource) onRefreshPluginCard() else onRefresh()
@@ -1613,7 +1654,9 @@ internal fun CardPickMainContent(
                     hasSource = state.hasSource,
                     isUsbDirectActive = state.isUsbDirectActive,
                     isSyncingXmp = state.isSyncingXmp,
-                    unsyncedXmpCount = state.unsyncedXmpCount,
+                    unsyncedXmpCount = state.effectivePendingXmpCount,
+                    stagedDeleteCount = state.stagedDeleteCount,
+                    pendingCommitSummary = state.pendingCommitSummary,
                     hasAllFilesAccess = state.hasAllFilesAccess,
                     cacheSizeBytes = state.cacheSizeBytes,
                     onRefreshCacheSize = onRefreshCacheSize,
@@ -1628,6 +1671,11 @@ internal fun CardPickMainContent(
                     onRunDiagnostics = onRunDiagnostics,
                     onRunUsbRawProbe = onRunUsbRawProbe,
                     onCancelDiagnostics = onCancelDiagnostics,
+                    otgHealthState = state.otgHealthState,
+                    lastOtgHealthRecord = state.lastOtgHealthRecord,
+                    onRunOtgHealthCheck = onRunOtgHealthCheck,
+                    onCancelOtgHealthCheck = onCancelOtgHealthCheck,
+                    onResetOtgHealthState = onResetOtgHealthState,
                     onShowMessage = onShowMessage,
                     onClose = onCloseSettings
                 )
@@ -1656,8 +1704,24 @@ internal fun CardPickMainContent(
             DeleteConfirmDialog(
                 photos = state.pendingDeletePhotos,
                 linkedDeleteRelated = state.settings.linkedDeleteRelated,
+                isUsbDirectActive = state.isUsbDirectActive,
+                hasSonyAvfInfo = state.hasSonyAvfInfo,
                 onConfirm = onConfirmDelete,
+                onStageForCommit = onStagePendingDeleteForCommit,
                 onDismiss = onDismissDeleteDialog
+            )
+        }
+
+        if (state.showDirectCommitSheet) {
+            DirectCommitBottomSheet(
+                effectivePendingXmpCount = state.effectivePendingXmpCount,
+                stagedDeletePhotos = state.stagedDeletePhotos,
+                unstagedRejectedCount = state.unstagedRejectedCount,
+                linkedDeleteRelated = state.settings.linkedDeleteRelated,
+                onStageAllRejected = onStageAllRejectedForDelete,
+                onClearStagedDeletes = onClearStagedDeletes,
+                onCommit = onCommitPendingDirectChanges,
+                onDismiss = onDismissDirectCommitSheet
             )
         }
 
@@ -1686,12 +1750,13 @@ private fun SeamlessCollapsingHeader(
     isScanning: Boolean,
     showSyncXmpButton: Boolean,
     isSyncingXmp: Boolean,
-    unsyncedXmpCount: Int,
+    pendingCommitSummary: String,
+    hasStagedDeletes: Boolean,
     isElevated: Boolean,
     topPagePosition: Float,
     canSwitchPage: Boolean,
     onSelectPage: (Int) -> Unit,
-    onSyncRatingsToCardXmp: () -> Unit,
+    onOpenDirectCommit: () -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -1772,7 +1837,7 @@ private fun SeamlessCollapsingHeader(
                 .align(Alignment.CenterEnd)
                 .padding(end = 6.dp)
         ) {
-            // Compact XMP write-back action: softly expands only when USB direct-drive has unsynced ratings
+            // Compact unified direct-commit pill: softly expands when USB direct-drive has pending XMP or staged deletes
             AnimatedVisibility(
                 visible = showSyncXmpButton,
                 enter = expandHorizontally(
@@ -1784,23 +1849,53 @@ private fun SeamlessCollapsingHeader(
                     shrinkTowards = Alignment.End
                 ) + fadeOut(tween(140))
             ) {
-                FilledTonalIconButton(
-                    onClick = { if (!isSyncingXmp) onSyncRatingsToCardXmp() },
-                    modifier = Modifier.padding(end = 2.dp)
+                val pillBg = if (hasStagedDeletes && !isSyncingXmp) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.secondaryContainer
+                }
+                val pillFg = if (hasStagedDeletes && !isSyncingXmp) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = pillBg,
+                    contentColor = pillFg,
+                    onClick = { if (!isSyncingXmp) onOpenDirectCommit() },
+                    modifier = Modifier
+                        .padding(end = 4.dp)
+                        .height(34.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = if (isSyncingXmp) {
-                            "正在写回评价到 SD 卡"
-                        } else {
-                            "写回 $unsyncedXmpCount 项评价 (.xmp)"
-                        },
-                        modifier = Modifier
-                            .size(20.dp)
-                            .graphicsLayer {
-                                rotationZ = syncSpinAngle.value
-                            }
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = null,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer {
+                                    rotationZ = syncSpinAngle.value
+                                }
+                        )
+                        Text(
+                            text = if (isSyncingXmp) {
+                                "提交中…"
+                            } else {
+                                pendingCommitSummary.ifBlank { "待提交" }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 128.dp)
+                        )
+                    }
                 }
             }
 
@@ -2483,7 +2578,10 @@ private fun FilterBottomSheet(
 private fun DeleteConfirmDialog(
     photos: List<SdPhoto>,
     linkedDeleteRelated: Boolean,
+    isUsbDirectActive: Boolean,
+    hasSonyAvfInfo: Boolean,
     onConfirm: () -> Unit,
+    onStageForCommit: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val photoCount = photos.size
@@ -2525,6 +2623,9 @@ private fun DeleteConfirmDialog(
             append("（共释放 ${formatSize(totalBytes)}）。")
         }
         append("\n\n删除后无法恢复。")
+        if (hasSonyAvfInfo) {
+            append("\n相机回放若提示图像数据库错误，按机身提示点击恢复即可，不会影响照片。")
+        }
     }
 
     AlertDialog(
@@ -2544,11 +2645,22 @@ private fun DeleteConfirmDialog(
             )
         },
         text = {
-            Text(
-                text = bodyText,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = bodyText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (isUsbDirectActive) {
+                    FilledTonalButton(
+                        onClick = onStageForCommit,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("加入待提交（稍后与评价一并写卡）")
+                    }
+                }
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -2564,10 +2676,189 @@ private fun DeleteConfirmDialog(
                     contentColor = MaterialTheme.colorScheme.onError
                 )
             ) {
-                Text("删除")
+                Text(if (isUsbDirectActive) "立即删除" else "删除")
             }
         }
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DirectCommitBottomSheet(
+    effectivePendingXmpCount: Int,
+    stagedDeletePhotos: List<SdPhoto>,
+    unstagedRejectedCount: Int,
+    linkedDeleteRelated: Boolean,
+    onStageAllRejected: () -> Unit,
+    onClearStagedDeletes: () -> Unit,
+    onCommit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val delCount = stagedDeletePhotos.size
+    val delRawCount = if (linkedDeleteRelated) stagedDeletePhotos.sumOf { p -> p.relatedFiles.count { it.isRaw } } else 0
+    val delCropCount = if (linkedDeleteRelated) stagedDeletePhotos.count { it.hasCrop } else 0
+    val delBytes = if (linkedDeleteRelated) {
+        stagedDeletePhotos.sumOf { it.totalBytesWithRelated }
+    } else {
+        stagedDeletePhotos.sumOf { it.sizeBytes }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "提交待写回变更",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "将一次性切换至系统存储通道写入 SD 卡并自动恢复直连，请勿拔卡。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    if (effectivePendingXmpCount > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "写回 $effectivePendingXmpCount 项评价 (.xmp)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    if (delCount > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteForever,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "永久删除 $delCount 张照片",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    val extras = buildList {
+                                        if (delRawCount > 0) add("$delRawCount 个 RAW")
+                                        if (delCropCount > 0) add("$delCropCount 张裁切图")
+                                    }
+                                    val sub = if (extras.isNotEmpty()) {
+                                        "含 ${extras.joinToString("、")} · 释放 ${formatSize(delBytes)}，不可恢复"
+                                    } else {
+                                        "释放 ${formatSize(delBytes)}，删除后无法恢复"
+                                    }
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            TextButton(onClick = onClearStagedDeletes) {
+                                Text("清空")
+                            }
+                        }
+                    }
+
+                    if (effectivePendingXmpCount == 0 && delCount == 0) {
+                        Text(
+                            text = "当前没有待提交的评价或待删照片。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            if (unstagedRejectedCount > 0) {
+                FilledTonalButton(
+                    onClick = onStageAllRejected,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("将 $unstagedRejectedCount 张弃用照片加入待删")
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("取消")
+                }
+                val canSubmit = effectivePendingXmpCount > 0 || delCount > 0
+                Button(
+                    onClick = onCommit,
+                    enabled = canSubmit,
+                    colors = if (delCount > 0) {
+                        ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        )
+                    } else {
+                        ButtonDefaults.buttonColors()
+                    },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (delCount > 0) "确认提交并删除" else "立即提交")
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -4699,7 +4990,10 @@ internal fun FullScreenPreviewOverlay(
                     Text(
                         text = subtitle,
                         color = Color.White.copy(alpha = 0.8f),
-                        style = MaterialTheme.typography.labelSmall
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -4794,7 +5088,7 @@ internal fun FullScreenPreviewOverlay(
             }
         }
 
-        // AspectCrop lossless crop switcher pill (Original <-> Crop) when SD:/CROP/ match exists
+        // AspectCrop lossless crop switcher pill (M3 Expressive sliding tonal pill matching TopPageCapsuleSwitcher)
         AnimatedVisibility(
             visible = chromeVisible && currentPhoto.hasCrop,
             enter = fadeIn(tween(200, easing = EmphasizedDecelerate)) +
@@ -4805,56 +5099,101 @@ internal fun FullScreenPreviewOverlay(
                 .statusBarsPadding()
                 .padding(top = 66.dp)
         ) {
+            val cropProgress by animateFloatAsState(
+                targetValue = if (isCurrentViewingCrop) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "cropSwitcherPill"
+            )
+            val p = cropProgress.coerceIn(0f, 1f)
+            val origWidth = 56.dp
+            val cropWidth = 68.dp
+            val indicatorOffsetX = lerpDp(0.dp, origWidth, p)
+            val indicatorWidth = lerpDp(origWidth, cropWidth, p)
+
             Surface(
                 shape = CircleShape,
-                color = Color(0xCC181B22),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
+                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)),
+                modifier = Modifier.height(34.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.padding(3.dp)
-                ) {
-                    val origBg = if (!isCurrentViewingCrop) Color.White else Color.Transparent
-                    val origFg = if (!isCurrentViewingCrop) Color(0xFF14171D) else Color.White.copy(alpha = 0.82f)
-                    val cropBg = if (isCurrentViewingCrop) Color.White else Color.Transparent
-                    val cropFg = if (isCurrentViewingCrop) Color(0xFF14171D) else Color.White.copy(alpha = 0.82f)
+                Box(modifier = Modifier.padding(3.dp)) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier
+                            .offset(x = indicatorOffsetX)
+                            .width(indicatorWidth)
+                            .fillMaxHeight()
+                    ) {}
 
-                    Surface(
-                        shape = CircleShape,
-                        color = origBg,
-                        onClick = { viewingCroppedKeys[currentPhoto.key] = false }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxHeight()
                     ) {
-                        Text(
-                            text = "原图",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = origFg,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                        val origColor = lerpColor(
+                            start = MaterialTheme.colorScheme.onSecondaryContainer,
+                            stop = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fraction = p
                         )
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = cropBg,
-                        onClick = { viewingCroppedKeys[currentPhoto.key] = true }
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                        val cropColor = lerpColor(
+                            start = MaterialTheme.colorScheme.onSurfaceVariant,
+                            stop = MaterialTheme.colorScheme.onSecondaryContainer,
+                            fraction = p
+                        )
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .width(origWidth)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { viewingCroppedKeys[currentPhoto.key] = false }
+                                )
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Crop,
-                                contentDescription = null,
-                                tint = cropFg,
-                                modifier = Modifier.size(14.dp)
-                            )
                             Text(
-                                text = "裁切",
+                                text = "原图",
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = cropFg
+                                fontWeight = if (p < 0.5f) FontWeight.SemiBold else FontWeight.Medium,
+                                color = origColor,
+                                maxLines = 1
                             )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .width(cropWidth)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { viewingCroppedKeys[currentPhoto.key] = true }
+                                )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Crop,
+                                    contentDescription = null,
+                                    tint = cropColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "裁切",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (p >= 0.5f) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = cropColor,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }

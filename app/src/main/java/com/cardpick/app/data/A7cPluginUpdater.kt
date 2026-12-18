@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -571,7 +572,11 @@ object A7cPluginUpdater {
 
     private const val CONNECT_TIMEOUT_MS = 4_000
     private const val READ_TIMEOUT_MS = 9_000
-    private const val USER_AGENT = "CardPick-Android/2.5.4"
+    private const val USER_AGENT = "CardPick-Android/2.6.1"
+    internal const val MAX_MANIFEST_BYTES = 1 * 1024 * 1024
+    internal const val MAX_ZIP_BYTES = 16 * 1024 * 1024
+
+    internal class PayloadTooLargeException(message: String) : IOException(message)
 
     private data class CachedSdBoot(
         val tagName: String,
@@ -836,9 +841,12 @@ object A7cPluginUpdater {
         )
     }
 
-    private fun fetchFirstInStrictOrder(candidates: List<Pair<String, String>>): Pair<ByteArray, String>? {
+    private fun fetchFirstInStrictOrder(
+        candidates: List<Pair<String, String>>,
+        maxBytes: Int = MAX_MANIFEST_BYTES
+    ): Pair<ByteArray, String>? {
         for ((url, label) in candidates) {
-            val data = runCatching { httpGetBytes(url) }.getOrNull()
+            val data = runCatching { httpGetBytes(url, maxBytes) }.getOrNull()
             if (data != null && data.isNotEmpty()) {
                 return data to label
             }
@@ -848,10 +856,11 @@ object A7cPluginUpdater {
 
     private fun fetchFirstVerified(
         candidates: List<Pair<String, String>>,
-        expectedSha256: String
+        expectedSha256: String,
+        maxBytes: Int = MAX_ZIP_BYTES
     ): Pair<ByteArray, String>? {
         for ((url, label) in prioritizeWorkingCandidate(candidates)) {
-            val data = runCatching { httpGetBytes(url) }.getOrNull() ?: continue
+            val data = runCatching { httpGetBytes(url, maxBytes) }.getOrNull() ?: continue
             if (A7cPluginUpdateParser.verifySha256(data, expectedSha256)) {
                 lastWorkingMirrorLabel = label
                 return data to label
@@ -860,7 +869,24 @@ object A7cPluginUpdater {
         return null
     }
 
-    private fun httpGetBytes(urlStr: String): ByteArray {
+    internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray {
+        require(maxBytes > 0) { "maxBytes must be positive" }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) {
+                throw PayloadTooLargeException("响应体超过允许上限 ($maxBytes bytes)")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun httpGetBytes(urlStr: String, maxBytes: Int): ByteArray {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             instanceFollowRedirects = true
@@ -874,15 +900,12 @@ object A7cPluginUpdater {
             if (code !in 200..299) {
                 throw IOException("HTTP $code")
             }
+            val declaredLen = conn.contentLengthLong
+            if (declaredLen > maxBytes) {
+                throw PayloadTooLargeException("响应体超过允许上限 ($maxBytes bytes)")
+            }
             conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
+                readBoundedBytes(input, maxBytes)
             }
         } finally {
             conn.disconnect()

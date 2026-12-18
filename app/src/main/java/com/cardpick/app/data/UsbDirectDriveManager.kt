@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
@@ -22,14 +23,34 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
+/**
+ * Snapshot of an active USB Direct session captured right before Safe Write Handoff so
+ * [UsbDirectDriveManager.mountOrReuse] can preserve the same [sessionId] when reclaiming
+ * the exact same physical SD card (preventing stale-session URI rejection on live UI lists)
+ * while still minting a fresh [sessionId] if a different card was swapped in.
+ */
+data class UsbDirectHandoffAnchor(
+    val sessionId: Long,
+    val vendorId: Int,
+    val productId: Int,
+    val deviceKey: String,
+    val volumeSerialNumber: String,
+    val volumeId: String,
+    val partitionStartLba: Long,
+    val partitionSectorCount: Long
+)
+
 data class UsbDirectSession(
     val sessionId: Long,
     val target: UsbBotTarget,
     val blockDevice: UsbBotBlockDevice,
-    val fileSystem: UsbFileSystem,
+    @Volatile var fileSystem: UsbFileSystem,
     val displayLabel: String,
     val nodesByRelPath: ConcurrentHashMap<String, UsbFsNode> = ConcurrentHashMap()
 ) {
+    val volumeId: String
+        get() = fileSystem.volumeSerialNumber.ifBlank { displayLabel }
+
     fun buildUri(relativePath: String): Uri {
         val builder = Uri.Builder()
             .scheme(UsbDirectDriveManager.URI_SCHEME)
@@ -71,7 +92,9 @@ object UsbDirectDriveManager {
 
     private val sessionSeq = AtomicLong(1L)
     private val claimingFlag = AtomicBoolean(false)
+    private val internalTransitionFlag = AtomicBoolean(false)
     private val mountMutex = Mutex()
+    internal val ioMutex = Mutex()
 
     @Volatile
     private var currentSession: UsbDirectSession? = null
@@ -89,13 +112,18 @@ object UsbDirectDriveManager {
         return if (s.blockDevice.isClosed) null else s
     }
 
+    fun setInternalTransition(active: Boolean) {
+        internalTransitionFlag.set(active)
+    }
+
     /**
-     * Returns true while we are actively claiming a USB interface or holding an active session.
+     * Returns true while we are actively claiming a USB interface, running an internal
+     * handoff/health-check transition, or holding an active session.
      * Used to ignore Android's expected ACTION_MEDIA_UNMOUNTED / BAD_REMOVAL broadcasts triggered
      * when our own `claimInterface(force = true)` detaches kernel `usb-storage`.
      */
     fun isClaimingOrActive(): Boolean {
-        return claimingFlag.get() || getActiveSession() != null
+        return claimingFlag.get() || internalTransitionFlag.get() || getActiveSession() != null
     }
 
     fun findConnectedDevice(context: Context): UsbBotTarget? {
@@ -110,18 +138,59 @@ object UsbDirectDriveManager {
         return usbManager.hasPermission(target.device)
     }
 
+    fun captureHandoffAnchor(): UsbDirectHandoffAnchor? {
+        val session = getActiveSession() ?: return null
+        val fs = session.fileSystem
+        return UsbDirectHandoffAnchor(
+            sessionId = session.sessionId,
+            vendorId = session.target.device.vendorId,
+            productId = session.target.device.productId,
+            deviceKey = session.target.deviceKey,
+            volumeSerialNumber = fs.volumeSerialNumber,
+            volumeId = session.volumeId,
+            partitionStartLba = fs.partitionStartLba,
+            partitionSectorCount = fs.partitionSectorCount
+        )
+    }
+
+    internal fun shouldPreserveSessionIdOnReclaim(
+        anchor: UsbDirectHandoffAnchor?,
+        reclaimedVendorId: Int,
+        reclaimedProductId: Int,
+        reclaimedDeviceKey: String,
+        reclaimedVolumeSerial: String,
+        reclaimedVolumeId: String,
+        reclaimedPartitionStartLba: Long,
+        reclaimedPartitionSectorCount: Long
+    ): Boolean {
+        if (anchor == null) return false
+        if (anchor.vendorId != reclaimedVendorId || anchor.productId != reclaimedProductId) return false
+        if (anchor.partitionStartLba != reclaimedPartitionStartLba) return false
+        if (anchor.partitionSectorCount != reclaimedPartitionSectorCount) return false
+        val oldSerial = anchor.volumeSerialNumber.trim()
+        val newSerial = reclaimedVolumeSerial.trim()
+        if (oldSerial.isNotEmpty() || newSerial.isNotEmpty()) {
+            return oldSerial == newSerial
+        }
+        return anchor.deviceKey == reclaimedDeviceKey &&
+            anchor.volumeId.isNotBlank() &&
+            anchor.volumeId == reclaimedVolumeId
+    }
+
     suspend fun mountOrReuse(
         context: Context,
-        requestPermissionIfNeeded: Boolean = true
+        requestPermissionIfNeeded: Boolean = true,
+        preserveSessionAnchor: UsbDirectHandoffAnchor? = null
     ): UsbMountResult = mountMutex.withLock {
         withContext(Dispatchers.IO) {
-            mountOrReuseLocked(context, requestPermissionIfNeeded)
+            mountOrReuseLocked(context, requestPermissionIfNeeded, preserveSessionAnchor)
         }
     }
 
     private suspend fun mountOrReuseLocked(
         context: Context,
-        requestPermissionIfNeeded: Boolean
+        requestPermissionIfNeeded: Boolean,
+        preserveSessionAnchor: UsbDirectHandoffAnchor? = null
     ): UsbMountResult {
         val appCtx = context.applicationContext
         val usbManager = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager
@@ -151,8 +220,8 @@ object UsbDirectDriveManager {
 
         claimingFlag.set(true)
         return try {
-            // Release any previous stale session first
-            releaseSessionInternal("re-mount")
+            // Release any previous stale session gracefully inside ioMutex before re-opening
+            releaseSessionSafely("re-mount")
 
             val opened = UsbBotBlockDevice.open(usbManager, target)
                 ?: return UsbMountResult.Failed("无法接管 USB 读卡器或未检测到就绪存储卡")
@@ -191,8 +260,25 @@ object UsbDirectDriveManager {
             val devLabel = target.displayName
             val finalLabel = "${volLabel ?: devLabel} · USB 直连"
 
+            val newVolumeId = bestFs.volumeSerialNumber.ifBlank { finalLabel }
+            val preserveSessionId = shouldPreserveSessionIdOnReclaim(
+                anchor = preserveSessionAnchor,
+                reclaimedVendorId = target.device.vendorId,
+                reclaimedProductId = target.device.productId,
+                reclaimedDeviceKey = target.deviceKey,
+                reclaimedVolumeSerial = bestFs.volumeSerialNumber,
+                reclaimedVolumeId = newVolumeId,
+                reclaimedPartitionStartLba = bestFs.partitionStartLba,
+                reclaimedPartitionSectorCount = bestFs.partitionSectorCount
+            )
+            val assignedSessionId = if (preserveSessionId) {
+                preserveSessionAnchor!!.sessionId
+            } else {
+                sessionSeq.getAndIncrement()
+            }
+
             val session = UsbDirectSession(
-                sessionId = sessionSeq.getAndIncrement(),
+                sessionId = assignedSessionId,
                 target = target,
                 blockDevice = activeDev,
                 fileSystem = bestFs,
@@ -217,48 +303,267 @@ object UsbDirectDriveManager {
     }
 
     /**
-     * Re-indexes the filesystem node map after a safe OS-level write handoff re-mount,
-     * so existing UI [SdPhoto] URIs continue resolving seamlessly.
+     * Re-mounts the pure-Kotlin read-only [UsbFileSystem] in-place after a direct FatFs write
+     * transaction (dropping stale CachedFatTable entries in < 5 ms) and refreshes the full root
+     * node index while keeping [session.sessionId] unchanged so UI `usbdirect://` URIs stay valid.
+     */
+    fun remountFileSystemInPlace(
+        session: UsbDirectSession,
+        dirtyParentDirs: Set<String>? = null
+    ): Boolean {
+        if (session.blockDevice.isClosed) return false
+        val prevFs = session.fileSystem
+        val freshFs = runCatching {
+            UsbFileSystem.tryMountPartition(
+                blockDevice = session.blockDevice,
+                partStartLba = prevFs.partitionStartLba,
+                partSectorCountHint = prevFs.partitionSectorCount
+            ) ?: UsbFileSystem.mountBestPartition(session.blockDevice)
+        }.getOrNull() ?: return false
+        session.fileSystem = freshFs
+        if (dirtyParentDirs.isNullOrEmpty() || !refreshDirtyDirectories(session, dirtyParentDirs)) {
+            refreshNodeIndex(session)
+        }
+        return true
+    }
+
+    /**
+     * Incrementally refreshes only the directories listed in [dirtyParentDirs] (e.g. `DCIM/100MSDCF`, `mods`)
+     * instead of walking the entire SD card tree.
+     * - If a target directory genuinely does not exist on the refreshed filesystem, any stale cached
+     *   subtree for that path is pruned without forcing a full-card rescan.
+     * - If an underlying filesystem listing call fails (I/O error), returns false so the caller
+     *   automatically falls back to a full [refreshNodeIndex].
+     */
+    internal fun refreshDirtyDirectories(
+        session: UsbDirectSession,
+        dirtyParentDirs: Set<String>
+    ): Boolean {
+        val fs = session.fileSystem
+        return refreshDirtyDirectoriesCore(
+            nodesByRelPath = session.nodesByRelPath,
+            dirtyParentDirs = dirtyParentDirs,
+            listRoot = { runCatching { fs.listRoot() }.getOrNull() },
+            listChildren = { node -> runCatching { fs.listNodeChildren(node) }.getOrNull() }
+        )
+    }
+
+    internal fun refreshDirtyDirectoriesCore(
+        nodesByRelPath: MutableMap<String, UsbFsNode>,
+        dirtyParentDirs: Set<String>,
+        listRoot: () -> List<UsbFsNode>?,
+        listChildren: (UsbFsNode) -> List<UsbFsNode>?
+    ): Boolean {
+        val normalizedDirs = dirtyParentDirs
+            .map { it.replace('\\', '/').trim().trim('/') }
+            .distinct()
+        if (normalizedDirs.isEmpty()) return false
+
+        val cachedRoot = listRoot() ?: return false
+        for (dirPath in normalizedDirs) {
+            if (dirPath.isEmpty()) {
+                pruneStaleNodesForDirtyDir(nodesByRelPath, "", cachedRoot)
+                continue
+            }
+            val segments = dirPath.split('/').filter { it.isNotEmpty() }
+            var currentEntries = cachedRoot
+            var targetDirNode: UsbFsNode? = null
+            var missingSegment = false
+            for (seg in segments) {
+                val matched = currentEntries.firstOrNull {
+                    it.isDirectory && it.name.equals(seg, ignoreCase = true)
+                }
+                if (matched == null) {
+                    missingSegment = true
+                    break
+                }
+                nodesByRelPath[matched.relativePath] = matched
+                targetDirNode = matched
+                currentEntries = listChildren(matched) ?: return false
+            }
+            if (missingSegment || targetDirNode == null) {
+                pruneAbsentDirectorySubtree(nodesByRelPath, dirPath)
+                continue
+            }
+            pruneStaleNodesForDirtyDir(nodesByRelPath, dirPath, currentEntries)
+        }
+        return true
+    }
+
+    internal fun pruneAbsentDirectorySubtree(
+        nodesByRelPath: MutableMap<String, UsbFsNode>,
+        dirPath: String
+    ) {
+        val normDir = dirPath.replace('\\', '/').trim().trim('/')
+        if (normDir.isEmpty()) return
+        val prefix = "$normDir/"
+        val stale = nodesByRelPath.keys.filter { key ->
+            key.equals(normDir, ignoreCase = true) || key.startsWith(prefix, ignoreCase = true)
+        }
+        for (k in stale) {
+            nodesByRelPath.remove(k)
+        }
+    }
+
+    /**
+     * Removes stale direct children under [dirPath] from [nodesByRelPath], cascading deletion
+     * to nested descendants of any subdirectory that no longer exists in [freshChildren],
+     * then inserts the refreshed children.
+     */
+    internal fun pruneStaleNodesForDirtyDir(
+        nodesByRelPath: MutableMap<String, UsbFsNode>,
+        dirPath: String,
+        freshChildren: List<UsbFsNode>
+    ) {
+        val normDir = dirPath.replace('\\', '/').trim().trim('/')
+        val prefix = if (normDir.isEmpty()) "" else "$normDir/"
+        val freshDirLowerNames = freshChildren
+            .asSequence()
+            .filter { it.isDirectory && !it.name.startsWith(".") && !FatFsAtomicOperations.isInternalArtifactName(it.name) }
+            .map { it.name.lowercase() }
+            .toHashSet()
+
+        val removedDirPrefixes = mutableListOf<String>()
+        val staleKeys = mutableListOf<String>()
+        for ((key, node) in nodesByRelPath) {
+            val isDirectChild = if (normDir.isEmpty()) {
+                !key.contains('/')
+            } else {
+                key.startsWith(prefix, ignoreCase = true) && !key.substring(prefix.length).contains('/')
+            }
+            if (isDirectChild) {
+                staleKeys.add(key)
+                if (node.isDirectory) {
+                    val baseName = key.substringAfterLast('/')
+                    if (baseName.lowercase() !in freshDirLowerNames) {
+                        removedDirPrefixes.add("$key/")
+                    }
+                }
+            }
+        }
+        if (removedDirPrefixes.isNotEmpty()) {
+            for (key in nodesByRelPath.keys) {
+                if (removedDirPrefixes.any { p -> key.startsWith(p, ignoreCase = true) }) {
+                    staleKeys.add(key)
+                }
+            }
+        }
+        for (k in staleKeys) {
+            nodesByRelPath.remove(k)
+        }
+        for (child in freshChildren) {
+            if (child.name.startsWith(".") || FatFsAtomicOperations.isInternalArtifactName(child.name)) continue
+            nodesByRelPath[child.relativePath] = child
+        }
+    }
+
+    /**
+     * Re-indexes the full root directory tree (DCIM/, CROP/, mods/, ZVC/, SOUNDS/, A7C_OFF, etc.)
+     * after a write transaction or safe OS-level write handoff re-mount, so all UI URIs continue
+     * resolving seamlessly without losing CROP/ or plugin paths.
      */
     fun refreshNodeIndex(session: UsbDirectSession) {
         val rootEntries = runCatching { session.fileSystem.listRoot() }.getOrDefault(emptyList())
-        val dcim = rootEntries.firstOrNull { it.isDirectory && it.name.equals("DCIM", ignoreCase = true) }
-        val startNodes = if (dcim != null) listOf(dcim) else rootEntries
         session.nodesByRelPath.clear()
 
         fun walk(dir: UsbFsNode, depth: Int) {
             if (depth > 4) return
             val children = runCatching { session.fileSystem.listNodeChildren(dir) }.getOrDefault(emptyList())
             for (c in children) {
-                if (c.name.startsWith(".")) continue
+                if (c.name.startsWith(".") || FatFsAtomicOperations.isInternalArtifactName(c.name)) continue
                 session.nodesByRelPath[c.relativePath] = c
                 if (c.isDirectory) walk(c, depth + 1)
             }
         }
-        for (n in startNodes) {
+        for (n in rootEntries) {
+            if (n.name.startsWith(".") || FatFsAtomicOperations.isInternalArtifactName(n.name)) continue
             session.nodesByRelPath[n.relativePath] = n
             if (n.isDirectory) walk(n, 0)
         }
     }
 
+    internal fun resolveNodeForSession(
+        uriScheme: String?,
+        uriAuthority: String?,
+        relPath: String?,
+        activeSessionId: Long,
+        nodesByRelPath: Map<String, UsbFsNode>
+    ): UsbFsNode? {
+        if (uriScheme != URI_SCHEME) return null
+        if (uriAuthority != activeSessionId.toString()) return null
+        if (relPath.isNullOrEmpty()) return null
+        val node = nodesByRelPath[relPath] ?: return null
+        return if (node.isDirectory) null else node
+    }
+
     fun openRandomAccess(uri: Uri): RandomAccessReader? {
         val session = getActiveSession() ?: return null
-        val relPath = extractRelativePath(uri) ?: return null
-        val node = session.nodesByRelPath[relPath] ?: return null
-        if (node.isDirectory) return null
+        val node = resolveNodeForSession(
+            uriScheme = uri.scheme,
+            uriAuthority = uri.authority,
+            relPath = extractRelativePath(uri),
+            activeSessionId = session.sessionId,
+            nodesByRelPath = session.nodesByRelPath
+        ) ?: return null
         return session.fileSystem.openRandomAccess(node)
     }
 
     fun openInputStream(uri: Uri, strictVerify: Boolean = false): InputStream? {
         val session = getActiveSession() ?: return null
-        val relPath = extractRelativePath(uri) ?: return null
-        val node = session.nodesByRelPath[relPath] ?: return null
-        if (node.isDirectory) return null
+        val node = resolveNodeForSession(
+            uriScheme = uri.scheme,
+            uriAuthority = uri.authority,
+            relPath = extractRelativePath(uri),
+            activeSessionId = session.sessionId,
+            nodesByRelPath = session.nodesByRelPath
+        ) ?: return null
         return session.fileSystem.openInputStream(node, strictVerify = strictVerify)
+    }
+
+    /**
+     * Lightweight foreground resume check via SCSI TEST UNIT READY.
+     * Returns true if no active session exists, if the session was concurrently replaced by a newer
+     * mount, or if the expected session responds healthy; releases ONLY the probed stale session
+     * inside [ioMutex] and returns false if that card/reader was unplugged in background.
+     */
+    suspend fun probeActiveSessionHealth(expectedSessionId: Long? = null): Boolean = withContext(Dispatchers.IO) {
+        val session = getActiveSession() ?: return@withContext true
+        if (expectedSessionId != null && session.sessionId != expectedSessionId) {
+            return@withContext true
+        }
+        ioMutex.withLock {
+            // If currentSession was legitimately replaced or released while waiting for ioMutex,
+            // do NOT touch the new session and treat this stale probe as non-fatal.
+            if (currentSession !== session) return@withLock true
+            val alive = runCatching {
+                !session.blockDevice.isClosed && session.blockDevice.testUnitReady()
+            }.getOrDefault(false)
+            if (!alive && currentSession === session) {
+                OtgDiagnostics.log("USB-DIRECT", "回前台探活失败，自动释放失联直驱会话 #${session.sessionId}")
+                releaseSessionInternal("resume-tur-failed")
+            }
+            alive
+        }
     }
 
     fun releaseSession(reason: String = "manual") {
         releaseSessionInternal(reason)
+    }
+
+    /**
+     * Waits for any active [UsbDirectWriteEngine] transaction holding [ioMutex] to finish
+     * its short unmount+sync sequence before closing the underlying [UsbDeviceConnection].
+     */
+    suspend fun releaseSessionSafely(reason: String = "manual") {
+        val locked = withTimeoutOrNull(5_000L) {
+            ioMutex.withLock {
+                releaseSessionInternal(reason)
+            }
+            true
+        }
+        if (locked == null) {
+            releaseSessionInternal("$reason-timeout")
+        }
     }
 
     private fun releaseSessionInternal(reason: String) {
@@ -274,7 +579,12 @@ object UsbDirectDriveManager {
     fun describeState(): String {
         val s = getActiveSession() ?: return "USB直驱=未激活"
         val vidPid = String.format("0x%04X:0x%04X", s.target.device.vendorId, s.target.device.productId)
-        return "USB直驱=在线($vidPid ${s.fileSystem.fsType} files=${s.nodesByRelPath.size} reset=${s.blockDevice.resetCount} reclaim=${s.blockDevice.reclaimCount} heal=${s.blockDevice.silentHealCount})"
+        val dev = s.blockDevice
+        val speed = if (dev.isSuperSpeed) "USB3" else "USB2"
+        return "USB直驱=在线($vidPid $speed ${s.fileSystem.fsType} files=${s.nodesByRelPath.size} " +
+            "reset=${dev.resetCount} reclaim=${dev.reclaimCount} heal=${dev.silentHealCount} " +
+            "wBatch=${dev.writeBatchCount} wDisambig=${dev.writeReadDisambigCount} wRetry=${dev.writeVerifyRetryCount} " +
+            "fua=${dev.supportsWriteFua} sync=${dev.supportsSyncCache})"
     }
 
     private enum class UsbPermOutcome {
@@ -295,6 +605,13 @@ object UsbDirectDriveManager {
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
                         if (intent?.action != ACTION_USB_DIRECT_PERM) return
+                        val receivedDevice: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                        }
+                        if (receivedDevice != null && receivedDevice.deviceId != device.deviceId) return
                         val ok = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                         runCatching { context.unregisterReceiver(this) }
                         if (cont.isActive) cont.resume(ok)

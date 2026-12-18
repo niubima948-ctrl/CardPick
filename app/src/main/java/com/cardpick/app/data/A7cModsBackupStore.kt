@@ -48,17 +48,27 @@ class A7cModsBackupStore(private val context: Context) {
             return sb.toString().trim('_').ifEmpty { "default_card" }.take(64)
         }
 
+        fun resolveBackupVolumeKey(volumeLabel: String, volumeId: String? = null): String {
+            val cleanId = volumeId?.trim()?.takeIf { it.isNotEmpty() }
+            return if (cleanId != null) {
+                "id_${sanitizeVolumeKey(cleanId)}".take(64)
+            } else {
+                sanitizeVolumeKey(volumeLabel)
+            }
+        }
+
         internal fun saveBackupAtomicToDir(
             backupRoot: File,
             volumeLabel: String,
             previousTag: String?,
             modEntries: List<Pair<String, ByteArray>>,
-            nowMillis: Long = System.currentTimeMillis()
+            nowMillis: Long = System.currentTimeMillis(),
+            volumeId: String? = null
         ): A7cModsBackupMeta {
             if (modEntries.isEmpty()) {
                 throw IOException("当前 SD:/mods/ 为空，无需备份")
             }
-            val key = sanitizeVolumeKey(volumeLabel)
+            val key = resolveBackupVolumeKey(volumeLabel, volumeId)
             if (!backupRoot.exists() && !backupRoot.mkdirs() && !backupRoot.isDirectory) {
                 throw IOException("无法创建手机端备份目录")
             }
@@ -111,7 +121,7 @@ class A7cModsBackupStore(private val context: Context) {
 
                 if (targetDir.exists()) {
                     if (!targetDir.renameTo(oldDir)) {
-                        targetDir.deleteRecursively()
+                        throw IOException("无法暂存旧版手机端备份，已中止更新以保留原有备份")
                     }
                 }
                 if (!tmpDir.renameTo(targetDir)) {
@@ -137,72 +147,105 @@ class A7cModsBackupStore(private val context: Context) {
             )
         }
 
-        internal fun loadBackupMetaFromDir(backupRoot: File, volumeLabel: String): A7cModsBackupMeta? {
-            val key = sanitizeVolumeKey(volumeLabel)
-            val dir = File(backupRoot, key)
-            val metaFile = File(dir, META_FILE_NAME)
-            val filesDir = File(dir, FILES_SUBDIR)
-            if (!metaFile.isFile || !filesDir.isDirectory) return null
+        internal fun loadBackupMetaFromDir(
+            backupRoot: File,
+            volumeLabel: String,
+            volumeId: String? = null
+        ): A7cModsBackupMeta? {
+            val candidateKeys = buildList {
+                val primary = resolveBackupVolumeKey(volumeLabel, volumeId)
+                add(primary)
+                val legacy = sanitizeVolumeKey(volumeLabel)
+                if (legacy != primary) add(legacy)
+            }
+            for (key in candidateKeys) {
+                val dir = File(backupRoot, key)
+                val metaFile = File(dir, META_FILE_NAME)
+                val filesDir = File(dir, FILES_SUBDIR)
+                if (!metaFile.isFile || !filesDir.isDirectory) continue
 
-            return runCatching {
-                val props = Properties()
-                metaFile.inputStream().use { props.load(it) }
-                val actualFiles = filesDir.listFiles().orEmpty()
+                val parsed = runCatching {
+                    val props = Properties()
+                    metaFile.inputStream().use { props.load(it) }
+                    val actualFiles = filesDir.listFiles().orEmpty()
+                        .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
+                        .sortedBy { it.name.lowercase() }
+                    if (actualFiles.isEmpty()) return@runCatching null
+                    A7cModsBackupMeta(
+                        volumeKey = props.getProperty("volumeKey", key),
+                        volumeLabel = props.getProperty("volumeLabel", volumeLabel.ifBlank { "SD 卡" }),
+                        createdAtMillis = props.getProperty("createdAtMillis", "0").toLongOrNull() ?: 0L,
+                        previousTag = props.getProperty("previousTag", "").takeIf { it.isNotBlank() },
+                        fileNames = actualFiles.map { it.name },
+                        totalBytes = actualFiles.sumOf { it.length().coerceAtLeast(0L) }
+                    )
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+            return null
+        }
+
+        internal fun loadBackupFilesFromDir(
+            backupRoot: File,
+            volumeLabel: String,
+            volumeId: String? = null
+        ): List<Pair<String, ByteArray>> {
+            val candidateKeys = buildList {
+                val primary = resolveBackupVolumeKey(volumeLabel, volumeId)
+                add(primary)
+                val legacy = sanitizeVolumeKey(volumeLabel)
+                if (legacy != primary) add(legacy)
+            }
+            for (key in candidateKeys) {
+                val filesDir = File(File(backupRoot, key), FILES_SUBDIR)
+                if (!filesDir.isDirectory) continue
+                val files = filesDir.listFiles().orEmpty()
                     .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
                     .sortedBy { it.name.lowercase() }
-                if (actualFiles.isEmpty()) return null
-                A7cModsBackupMeta(
-                    volumeKey = props.getProperty("volumeKey", key),
-                    volumeLabel = props.getProperty("volumeLabel", volumeLabel.ifBlank { "SD 卡" }),
-                    createdAtMillis = props.getProperty("createdAtMillis", "0").toLongOrNull() ?: 0L,
-                    previousTag = props.getProperty("previousTag", "").takeIf { it.isNotBlank() },
-                    fileNames = actualFiles.map { it.name },
-                    totalBytes = actualFiles.sumOf { it.length().coerceAtLeast(0L) }
-                )
-            }.getOrNull()
-        }
-
-        internal fun loadBackupFilesFromDir(backupRoot: File, volumeLabel: String): List<Pair<String, ByteArray>> {
-            val key = sanitizeVolumeKey(volumeLabel)
-            val filesDir = File(File(backupRoot, key), FILES_SUBDIR)
-            if (!filesDir.isDirectory) return emptyList()
-            return filesDir.listFiles().orEmpty()
-                .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
-                .sortedBy { it.name.lowercase() }
-                .mapNotNull { file ->
-                    runCatching { file.name to file.readBytes() }.getOrNull()
-                }
+                    .mapNotNull { file ->
+                        runCatching { file.name to file.readBytes() }.getOrNull()
+                    }
+                if (files.isNotEmpty()) return files
+            }
+            return emptyList()
         }
     }
 
-    fun getLastInstalledTag(volumeLabel: String): String? {
-        val key = KEY_TAG_PREFIX + sanitizeVolumeKey(volumeLabel)
-        return prefs.getString(key, null)?.takeIf { it.isNotBlank() }
+    fun getLastInstalledTag(volumeLabel: String, volumeId: String? = null): String? {
+        val primary = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId)
+        prefs.getString(primary, null)?.takeIf { it.isNotBlank() }?.let { return it }
+        val legacy = KEY_TAG_PREFIX + sanitizeVolumeKey(volumeLabel)
+        if (legacy != primary) {
+            return prefs.getString(legacy, null)?.takeIf { it.isNotBlank() }
+        }
+        return null
     }
 
-    fun recordInstalledTag(volumeLabel: String, tag: String) {
-        val key = KEY_TAG_PREFIX + sanitizeVolumeKey(volumeLabel)
+    fun recordInstalledTag(volumeLabel: String, tag: String, volumeId: String? = null) {
+        val key = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId)
         prefs.edit().putString(key, tag.trim()).apply()
     }
 
     fun saveBackupAtomic(
         volumeLabel: String,
         previousTag: String?,
-        modEntries: List<Pair<String, ByteArray>>
+        modEntries: List<Pair<String, ByteArray>>,
+        volumeId: String? = null
     ): A7cModsBackupMeta {
         return saveBackupAtomicToDir(
             backupRoot = backupRootDir,
             volumeLabel = volumeLabel,
             previousTag = previousTag,
-            modEntries = modEntries
+            modEntries = modEntries,
+            volumeId = volumeId
         )
     }
 
-    fun loadBackupMeta(volumeLabel: String): A7cModsBackupMeta? {
-        return loadBackupMetaFromDir(backupRootDir, volumeLabel)
+    fun loadBackupMeta(volumeLabel: String, volumeId: String? = null): A7cModsBackupMeta? {
+        return loadBackupMetaFromDir(backupRootDir, volumeLabel, volumeId)
     }
 
-    fun loadBackupFiles(volumeLabel: String): List<Pair<String, ByteArray>> {
-        return loadBackupFilesFromDir(backupRootDir, volumeLabel)
+    fun loadBackupFiles(volumeLabel: String, volumeId: String? = null): List<Pair<String, ByteArray>> {
+        return loadBackupFilesFromDir(backupRootDir, volumeLabel, volumeId)
     }
 }

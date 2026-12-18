@@ -1,4 +1,4 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -10,16 +10,30 @@ android {
     namespace = "com.cardpick.app"
     compileSdk = 35
     buildToolsVersion = "35.0.1"
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.cardpick.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 34
-        versionName = "2.5.4"
+        versionCode = 36
+        versionName = "2.6.1"
 
         ndk {
             abiFilters += "arm64-v8a"
+        }
+
+        externalNativeBuild {
+            cmake {
+                abiFilters += "arm64-v8a"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 

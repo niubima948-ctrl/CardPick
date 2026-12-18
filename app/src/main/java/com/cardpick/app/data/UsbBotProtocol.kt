@@ -28,6 +28,13 @@ data class ScsiSenseInfo(
         get() = String.format("SK=0x%02X ASC=0x%02X ASCQ=0x%02X", senseKey, asc, ascq)
 }
 
+enum class ScsiSenseAction {
+    RETRYABLE,
+    ILLEGAL_REQUEST,
+    WRITE_PROTECTED,
+    MEDIUM_OR_HW_ERROR
+}
+
 data class CswResult(
     val signatureOk: Boolean,
     val tag: Int,
@@ -142,7 +149,7 @@ object UsbBotProtocol {
     )
 
     /**
-     * Builds a 10-byte SCSI READ(10) CDB (strictly read-only).
+     * Builds a 10-byte SCSI READ(10) CDB.
      */
     fun buildRead10Cdb(lba: Long, blockCount: Int): ByteArray {
         require(lba >= 0L && lba <= 0xFFFF_FFFFL) { "LBA out of READ(10) range: $lba" }
@@ -159,6 +166,115 @@ object UsbBotProtocol {
             (blockCount and 0xFF).toByte(),
             0x00
         )
+    }
+
+    /**
+     * Builds a 6-byte SCSI MODE SENSE(6) CDB (opcode 0x1A) to inspect write-protect status (WP bit).
+     */
+    fun buildModeSense6Cdb(pageCode: Int = 0x3F, allocLen: Int = 192): ByteArray {
+        require(allocLen in 4..0xFF) { "MODE SENSE(6) allocLen out of range: $allocLen" }
+        return byteArrayOf(
+            0x1A,
+            0x00,
+            (pageCode and 0x3F).toByte(),
+            0x00,
+            (allocLen and 0xFF).toByte(),
+            0x00
+        )
+    }
+
+    /**
+     * Builds a 10-byte SCSI MODE SENSE(10) CDB (opcode 0x5A) for bridges that reject MODE SENSE(6).
+     */
+    fun buildModeSense10Cdb(pageCode: Int = 0x3F, allocLen: Int = 192): ByteArray {
+        require(allocLen in 8..0xFFFF) { "MODE SENSE(10) allocLen out of range: $allocLen" }
+        return byteArrayOf(
+            0x5A,
+            0x00,
+            (pageCode and 0x3F).toByte(),
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            ((allocLen ushr 8) and 0xFF).toByte(),
+            (allocLen and 0xFF).toByte(),
+            0x00
+        )
+    }
+
+    /**
+     * Parses the Device-Specific Parameter WP bit (byte 2, bit 7) from a MODE SENSE(6) header.
+     */
+    fun parseModeSense6WriteProtected(bytes: ByteArray, length: Int = bytes.size): Boolean? {
+        if (length < 4 || bytes.size < 4) return null
+        return (bytes[2].toInt() and 0x80) != 0
+    }
+
+    /**
+     * Parses the Device-Specific Parameter WP bit (byte 3, bit 7) from a MODE SENSE(10) header.
+     */
+    fun parseModeSense10WriteProtected(bytes: ByteArray, length: Int = bytes.size): Boolean? {
+        if (length < 8 || bytes.size < 8) return null
+        return (bytes[3].toInt() and 0x80) != 0
+    }
+
+    /**
+     * Builds a 10-byte SCSI WRITE(10) CDB (opcode 0x2A).
+     * When [fua] is true, sets Force Unit Access (cdb[1] = 0x08) to bypass volatile device cache.
+     */
+    fun buildWrite10Cdb(lba: Long, blockCount: Int, fua: Boolean = true): ByteArray {
+        require(lba >= 0L && lba <= 0xFFFF_FFFFL) { "LBA out of WRITE(10) range: $lba" }
+        require(blockCount in 1..0xFFFF) { "Block count out of WRITE(10) range: $blockCount" }
+        return byteArrayOf(
+            0x2A,
+            if (fua) 0x08 else 0x00,
+            ((lba ushr 24) and 0xFF).toByte(),
+            ((lba ushr 16) and 0xFF).toByte(),
+            ((lba ushr 8) and 0xFF).toByte(),
+            (lba and 0xFF).toByte(),
+            0x00,
+            ((blockCount ushr 8) and 0xFF).toByte(),
+            (blockCount and 0xFF).toByte(),
+            0x00
+        )
+    }
+
+    /**
+     * Builds a 10-byte SCSI SYNCHRONIZE CACHE(10) CDB (opcode 0x35).
+     * Default (lba=0, blockCount=0) flushes the entire logical unit's volatile cache.
+     */
+    fun buildSynchronizeCache10Cdb(lba: Long = 0L, blockCount: Int = 0): ByteArray {
+        require(lba >= 0L && lba <= 0xFFFF_FFFFL) { "LBA out of SYNCHRONIZE CACHE(10) range: $lba" }
+        require(blockCount in 0..0xFFFF) { "Block count out of SYNCHRONIZE CACHE(10) range: $blockCount" }
+        return byteArrayOf(
+            0x35,
+            0x00,
+            ((lba ushr 24) and 0xFF).toByte(),
+            ((lba ushr 16) and 0xFF).toByte(),
+            ((lba ushr 8) and 0xFF).toByte(),
+            (lba and 0xFF).toByte(),
+            0x00,
+            ((blockCount ushr 8) and 0xFF).toByte(),
+            (blockCount and 0xFF).toByte(),
+            0x00
+        )
+    }
+
+    /**
+     * Classifies SCSI REQUEST SENSE output so callers avoid blind retries on write-protect or
+     * unsupported command flags (e.g. FUA=1 / SYNCHRONIZE CACHE).
+     */
+    fun classifySense(sense: ScsiSenseInfo?): ScsiSenseAction {
+        if (sense == null) return ScsiSenseAction.RETRYABLE
+        if (sense.senseKey == 0x07 || sense.asc == 0x27) {
+            return ScsiSenseAction.WRITE_PROTECTED
+        }
+        return when (sense.senseKey) {
+            0x05 -> ScsiSenseAction.ILLEGAL_REQUEST
+            0x00, 0x01, 0x02, 0x06, 0x0B -> ScsiSenseAction.RETRYABLE
+            0x03, 0x04 -> ScsiSenseAction.MEDIUM_OR_HW_ERROR
+            else -> ScsiSenseAction.MEDIUM_OR_HW_ERROR
+        }
     }
 
     fun parseInquiry(bytes: ByteArray, length: Int = bytes.size): ScsiInquiryInfo? {

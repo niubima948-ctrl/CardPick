@@ -20,6 +20,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -47,6 +50,12 @@ sealed class OriginalLoadResult {
     data class Failed(val reason: String) : OriginalLoadResult()
 }
 
+data class OtgReadAnomalyEvent(
+    val uri: Uri,
+    val fileName: String,
+    val kind: String
+)
+
 data class OtgThumbRequest(
     val uri: Uri,
     val name: String,
@@ -63,16 +72,7 @@ data class OtgThumbRequest(
     )
 
     val cacheKey: String
-        get() = sha256Hex("${name}|${sizeBytes}|${lastModified}")
-}
-
-private fun sha256Hex(input: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-    return buildString(digest.size * 2) {
-        for (b in digest) {
-            append(String.format("%02x", b))
-        }
-    }
+        get() = A7cPluginUpdateParser.sha256Hex("${name}|${sizeBytes}|${lastModified}".toByteArray(Charsets.UTF_8))
 }
 
 object OtgThumbnailLoader {
@@ -101,6 +101,14 @@ object OtgThumbnailLoader {
     private val originalWaiters = AtomicInteger(0)
     private val cleanupStarted = AtomicBoolean(false)
     private val metadataCache = LruCache<String, PhotoMetadata>(512)
+    private val _anomalyEvents = MutableSharedFlow<OtgReadAnomalyEvent>(extraBufferCapacity = 16)
+    val anomalyEvents: SharedFlow<OtgReadAnomalyEvent> = _anomalyEvents.asSharedFlow()
+
+    private fun emitFileAnomaly(uri: Uri, fileName: String, kind: String) {
+        if (uri.scheme == "file") {
+            _anomalyEvents.tryEmit(OtgReadAnomalyEvent(uri = uri, fileName = fileName, kind = kind))
+        }
+    }
 
     @Volatile
     private var cachedImageLoader: ImageLoader? = null
@@ -272,6 +280,23 @@ object OtgThumbnailLoader {
     }
 
     /**
+     * Checks whether a given file on SD card is already present in local `otg_orig_v4` cache,
+     * used by [SystemOtgHealthChecker] to prefer uncached samples and avoid OS/app cache skew.
+     */
+    fun isOriginalFileCached(context: Context, file: File): Boolean {
+        val appCtx = context.applicationContext
+        val req = OtgThumbRequest(
+            uri = Uri.fromFile(file),
+            name = file.name,
+            sizeBytes = file.length(),
+            lastModified = file.lastModified(),
+            quality = OtgImageQuality.FULL_ORIGINAL
+        )
+        val cached = File(File(appCtx.cacheDir, ORIGINAL_CACHE_DIR), "${req.cacheKey}.jpg")
+        return cached.exists() && cached.length() == file.length()
+    }
+
+    /**
      * Copies the full original JPG once over the single-stream OTG queue into a local LRU cache
      * with strict byte-count and JPEG SOI/EOI verification.
      * NEVER falls back to unguarded direct SD-card reads so OTG single-concurrency is 100% preserved.
@@ -328,14 +353,17 @@ object OtgThumbnailLoader {
                         is OtgCopyResult.Truncated -> {
                             lastError = "OTG 读取中断 (${result.actualBytes * 100 / result.expectedBytes.coerceAtLeast(1L)}%)"
                             OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt TRUNC ${result.actualBytes}/${result.expectedBytes} | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
+                            emitFileAnomaly(req.uri, photo.name, "TRUNC")
                         }
                         is OtgCopyResult.CorruptJpeg -> {
                             lastError = result.detail
                             OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt CORRUPT ${result.detail} | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
+                            emitFileAnomaly(req.uri, photo.name, "CORRUPT")
                         }
                         OtgCopyResult.Empty -> {
                             lastError = "OTG 文件流为空"
                             OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt EMPTY | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
+                            emitFileAnomaly(req.uri, photo.name, "EMPTY")
                         }
                     }
                 } catch (ce: CancellationException) {
@@ -343,6 +371,7 @@ object OtgThumbnailLoader {
                 } catch (t: Throwable) {
                     lastError = t.message?.take(60) ?: t.javaClass.simpleName
                     OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt ERR ${t.javaClass.simpleName}: ${t.message} | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
+                    emitFileAnomaly(req.uri, photo.name, "ERR")
                 }
                 if (attempt < retryDelays.size) {
                     delay(retryDelays[attempt])
@@ -709,6 +738,9 @@ object OtgThumbnailLoader {
                         throw ce
                     } catch (t: Throwable) {
                         OtgDiagnostics.log(data.quality.name, "${data.name} try#$attempt ERR ${t.javaClass.simpleName}: ${t.message} | ${OtgDiagnostics.probeUriHealth(context, data.uri)}")
+                        if (data.quality == OtgImageQuality.FULL_ORIGINAL) {
+                            emitFileAnomaly(data.uri, data.name, "ERR")
+                        }
                     }
                     if (attempt < retryDelays.size) {
                         delay(retryDelays[attempt])
@@ -729,34 +761,6 @@ object OtgThumbnailLoader {
             }
         }
 
-        private fun openRandomAccess(uri: Uri): RandomAccessReader? {
-            return when {
-                UsbDirectDriveManager.isDirectUri(uri) -> UsbDirectDriveManager.openRandomAccess(uri)
-                uri.scheme == "file" -> {
-                    val path = uri.path ?: return null
-                    val file = File(path)
-                    if (!file.exists() || !file.canRead()) return null
-                    RafReader(RandomAccessFile(file, "r"))
-                }
-                else -> {
-                    val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
-                    try {
-                        val fis = FileInputStream(pfd.fileDescriptor)
-                        ChannelReader(
-                            closeable = AutoCloseable {
-                                runCatching { fis.close() }
-                                runCatching { pfd.close() }
-                            },
-                            channel = fis.channel
-                        )
-                    } catch (_: Throwable) {
-                        runCatching { pfd.close() }
-                        null
-                    }
-                }
-            }
-        }
-
         private fun loadMpfOrSampled(
             uri: Uri,
             targetMaxDim: Int,
@@ -766,7 +770,7 @@ object OtgThumbnailLoader {
 
             // Step 1: Single-read 128KB sequential header prefetch + single-read Sony/CIPA MPF HD preview (~250KB)
             val mpfBitmap = runCatching {
-                openRandomAccess(uri)?.use { reader ->
+                OtgThumbnailLoader.openRandomAccessStatic(context, uri)?.use { reader ->
                     checkActive()
                     val meta = OtgIoEngine.parseHeaderWithPrefetch(reader)
                     meta.photoMetadata?.let { metadataCache.put(data.cacheKey, it) }

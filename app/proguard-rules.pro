@@ -1,5 +1,12 @@
 # Keep standard rules
 
+# ChaN FatFs JNI bridge & disk I/O callbacks
+-keep class com.cardpick.app.data.FatFsNativeBridge {
+    native <methods>;
+}
+-keep interface com.cardpick.app.data.FatFsDiskCallbacks { *; }
+-keep class * implements com.cardpick.app.data.FatFsDiskCallbacks { *; }
+
 # MediaPipe Tasks Vision & JNI callbacks
 -keep class com.google.mediapipe.** { *; }
 -keep class com.google.protobuf.** { *; }

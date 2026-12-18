@@ -345,4 +345,98 @@ class OtgIoEngineTest {
         assertEquals(40, completed.get())
         assertEquals(1, maxActive.get())
     }
+
+    private fun buildSimpleJpegWithEntropy(
+        app1Payload: ByteArray = ByteArray(32) { 0x00 },
+        entropyPayload: ByteArray,
+        trailingAfterEoi: ByteArray = ByteArray(0)
+    ): Pair<ByteArray, Int> {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0xFF.toByte(), 0xD8.toByte()))
+        writeSegment(out, 0xE1, app1Payload)
+        // SOS header (length = 2 -> no extra component bytes for minimal valid marker)
+        out.write(byteArrayOf(0xFF.toByte(), 0xDA.toByte(), 0x00, 0x02))
+        val sosDataStart = out.size()
+        out.write(entropyPayload)
+        out.write(byteArrayOf(0xFF.toByte(), 0xD9.toByte()))
+        if (trailingAfterEoi.isNotEmpty()) {
+            out.write(trailingAfterEoi)
+        }
+        return out.toByteArray() to sosDataStart
+    }
+
+    @Test
+    fun findLongZeroRun_respectsThresholdBoundary() {
+        val belowThreshold = ByteArray(1024) { 0x5A }
+        // 511 consecutive 0x00 bytes -> must NOT trigger for threshold=512
+        for (i in 100 until 611) belowThreshold[i] = 0x00
+        val (jpg511, _) = buildSimpleJpegWithEntropy(entropyPayload = belowThreshold)
+        assertEquals(-1, OtgIoEngine.findLongZeroRun(jpg511, jpg511.size, threshold = 512))
+
+        val exactThreshold = ByteArray(1024) { 0x5A }
+        // 512 consecutive 0x00 bytes -> must trigger at exact start offset
+        for (i in 100 until 612) exactThreshold[i] = 0x00
+        val (jpg512, sosStart) = buildSimpleJpegWithEntropy(entropyPayload = exactThreshold)
+        assertEquals(sosStart + 100, OtgIoEngine.findLongZeroRun(jpg512, jpg512.size, threshold = 512))
+    }
+
+    @Test
+    fun findLongZeroRun_ignoresZerosBeforeSosAndAfterEoi() {
+        // 2048 consecutive 0x00 inside APP1 header (before SOS) + 2048 zeros after EOI -> must NOT trigger!
+        val (jpg, _) = buildSimpleJpegWithEntropy(
+            app1Payload = ByteArray(2048) { 0x00 },
+            entropyPayload = ByteArray(1024) { 0x4B },
+            trailingAfterEoi = ByteArray(2048) { 0x00 }
+        )
+        assertEquals(-1, OtgIoEngine.findLongZeroRun(jpg, jpg.size, threshold = 512))
+    }
+
+    @Test
+    fun findLongZeroRun_doesNotFalsePositiveOnFf00ByteStuffing() {
+        // 1000 repetitions of FF 00 byte-stuffing
+        val stuffed = ByteArray(2000)
+        for (i in 0 until 1000) {
+            stuffed[i * 2] = 0xFF.toByte()
+            stuffed[i * 2 + 1] = 0x00
+        }
+        val (jpgStuffed, _) = buildSimpleJpegWithEntropy(entropyPayload = stuffed)
+        assertEquals(-1, OtgIoEngine.findLongZeroRun(jpgStuffed, jpgStuffed.size, threshold = 512))
+
+        // FF 00 followed by 511 raw zeros -> the 0x00 in FF 00 is stuffed, so raw run is only 511 -> -1
+        val stuffedPlus511 = ByteArray(2 + 511 + 10) { 0x33 }
+        stuffedPlus511[0] = 0xFF.toByte()
+        stuffedPlus511[1] = 0x00
+        for (i in 2 until 2 + 511) stuffedPlus511[i] = 0x00
+        val (jpg511, _) = buildSimpleJpegWithEntropy(entropyPayload = stuffedPlus511)
+        assertEquals(-1, OtgIoEngine.findLongZeroRun(jpg511, jpg511.size, threshold = 512))
+
+        // FF 00 followed by 512 raw zeros -> hits at sosStart + 2
+        val stuffedPlus512 = ByteArray(2 + 512 + 10) { 0x33 }
+        stuffedPlus512[0] = 0xFF.toByte()
+        stuffedPlus512[1] = 0x00
+        for (i in 2 until 2 + 512) stuffedPlus512[i] = 0x00
+        val (jpg512, sosStart) = buildSimpleJpegWithEntropy(entropyPayload = stuffedPlus512)
+        assertEquals(sosStart + 2, OtgIoEngine.findLongZeroRun(jpg512, jpg512.size, threshold = 512))
+    }
+
+    @Test
+    fun jpegEntropyZeroRunScanner_detectsAcrossChunkBoundariesAndStopsAtEoi() {
+        val scanner = OtgIoEngine.JpegEntropyZeroRunScanner(threshold = 512)
+        val chunk1 = ByteArray(300) { 0x22 }
+        for (i in 100 until 300) chunk1[i] = 0x00 // 200 trailing zeros
+        val chunk2 = ByteArray(400) { 0x22 }
+        for (i in 0 until 312) chunk2[i] = 0x00 // 312 leading zeros -> 200 + 312 = 512!
+        scanner.feed(chunk1, 0, chunk1.size)
+        assertEquals(0, scanner.hitCount)
+        scanner.feed(chunk2, 0, chunk2.size)
+        assertEquals(1, scanner.hitCount)
+
+        // Feed EOI followed by 1024 zeros -> scanner stops at EOI, hitCount stays 1
+        val chunk3 = ByteArray(1026) { 0x00 }
+        chunk3[0] = 0xFF.toByte()
+        chunk3[1] = 0xD9.toByte()
+        scanner.feed(chunk3, 0, chunk3.size)
+        assertTrue(scanner.reachedEoi)
+        assertEquals(1, scanner.hitCount)
+    }
 }

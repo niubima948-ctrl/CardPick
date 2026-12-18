@@ -96,7 +96,7 @@ object OtgDiagnostics {
         val appCtx = context.applicationContext
         val sb = StringBuilder()
 
-        sb.appendLine("=== CardPick OTG 读写诊断报告 (v2.5.4) ===")
+        sb.appendLine("=== CardPick OTG 读写诊断报告 (v2.6.1) ===")
         sb.appendLine("时间: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}")
         sb.appendLine("机型: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         sb.appendLine("系统: ${Build.DISPLAY}")
@@ -109,6 +109,7 @@ object OtgDiagnostics {
                 else -> "未挂载"
             }
         )
+        sb.appendLine("直写引擎: ${if (UsbDirectWriteEngine.isNativeEngineAvailable()) "FatFs就绪" else "未加载"} | ${UsbDirectWriteEngine.describeStats()}")
         sb.appendLine("照片总数: ${photos.size}")
         sb.appendLine("存储卷: ${formatVolumes(appCtx)}")
         sb.appendLine()
@@ -240,56 +241,8 @@ object OtgDiagnostics {
     private fun runMpfSeekTest(context: Context, photo: SdPhoto): String {
         val startNs = System.nanoTime()
         return try {
-            val reader: RandomAccessReader = when {
-                UsbDirectDriveManager.isDirectUri(photo.uri) -> {
-                    UsbDirectDriveManager.openRandomAccess(photo.uri)
-                        ?: return "${photo.name} | FAIL usbdirect=null"
-                }
-                photo.uri.scheme == "file" -> {
-                    val f = File(photo.uri.path ?: return "${photo.name} | FAIL path=null")
-                    val raf = RandomAccessFile(f, "r")
-                    object : RandomAccessReader {
-                        override val length: Long = raf.length()
-                        override fun readAt(offset: Long, buffer: ByteArray, destOffset: Int, count: Int): Int {
-                            if (offset < 0L || offset >= length) return -1
-                            raf.seek(offset)
-                            var tot = 0
-                            while (tot < count) {
-                                val n = raf.read(buffer, destOffset + tot, count - tot)
-                                if (n <= 0) break
-                                tot += n
-                            }
-                            return tot
-                        }
-                        override fun close() = raf.close()
-                    }
-                }
-                else -> {
-                    val pfd = context.contentResolver.openFileDescriptor(photo.uri, "r")
-                        ?: return "${photo.name} | FAIL pfd=null"
-                    val fis = FileInputStream(pfd.fileDescriptor)
-                    val ch = fis.channel
-                    object : RandomAccessReader {
-                        override val length: Long = runCatching { ch.size() }.getOrDefault(-1L)
-                        override fun readAt(offset: Long, buffer: ByteArray, destOffset: Int, count: Int): Int {
-                            val bb = java.nio.ByteBuffer.wrap(buffer, destOffset, count)
-                            var pos = offset
-                            var tot = 0
-                            while (tot < count) {
-                                val n = ch.read(bb, pos)
-                                if (n <= 0) break
-                                pos += n
-                                tot += n
-                            }
-                            return tot
-                        }
-                        override fun close() {
-                            runCatching { fis.close() }
-                            runCatching { pfd.close() }
-                        }
-                    }
-                }
-            }
+            val reader: RandomAccessReader = OtgThumbnailLoader.openRandomAccessStatic(context, photo.uri)
+                ?: return "${photo.name} | FAIL reader=null"
 
             reader.use { r ->
                 val meta = OtgIoEngine.parseHeaderWithPrefetch(r)

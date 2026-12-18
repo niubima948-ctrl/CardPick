@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
+import java.io.InputStream
 
 data class AssetLibraryItem(
     val id: String,
@@ -47,6 +48,31 @@ class A7cAssetLibraryStore(private val context: Context) {
         private const val PREFS_NAME = "cardpick_a7c_asset_library"
         private const val KEY_LIBRARY_TREE_URI = "asset_library_tree_uri"
         const val DEFAULT_ROOT_FOLDER = "CardPick"
+
+        internal fun readBoundedFileBytes(
+            file: File,
+            displayName: String = file.name,
+            maxBytes: Int = A7cPluginProtocol.MAX_ZVC_BYTES
+        ): ByteArray {
+            if (file.length() > maxBytes.toLong()) {
+                throw IOException("素材文件过大（超过 ${maxBytes / 1024} KiB 上限）：$displayName")
+            }
+            return file.inputStream().use { readBoundedStreamBytes(it, displayName, maxBytes) }
+        }
+
+        internal fun readBoundedStreamBytes(
+            input: InputStream,
+            displayName: String,
+            maxBytes: Int = A7cPluginProtocol.MAX_ZVC_BYTES
+        ): ByteArray {
+            return try {
+                A7cPluginUpdater.readBoundedBytes(input, maxBytes)
+            } catch (e: A7cPluginUpdater.PayloadTooLargeException) {
+                throw IOException("素材文件过大（超过 ${maxBytes / 1024} KiB 上限）：$displayName", e)
+            } catch (e: IOException) {
+                throw IOException("读取素材文件失败（$displayName）：${e.message ?: "I/O 错误"}", e)
+            }
+        }
     }
 
     fun getBoundTreeUri(): Uri? {
@@ -117,12 +143,12 @@ class A7cAssetLibraryStore(private val context: Context) {
                             if (!f.isFile || !f.canRead()) {
                                 throw IOException("无法读取素材文件：${item.name}")
                             }
-                            f.readBytes()
+                            readBoundedFileBytes(f, item.name)
                         }
                         item.contentUri != null -> {
                             val input = context.contentResolver.openInputStream(item.contentUri)
                                 ?: throw IOException("无法打开素材文件：${item.name}")
-                            input.use { it.readBytes() }
+                            input.use { readBoundedStreamBytes(it, item.name) }
                         }
                         else -> throw IOException("无效的素材路径：${item.name}")
                     }

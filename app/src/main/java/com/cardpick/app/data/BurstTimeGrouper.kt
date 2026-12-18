@@ -39,6 +39,7 @@ object BurstTimeGrouper {
     const val RAPID_SINGLE_INTERVAL_MS: Long = 1_500L
     private const val CONFIRMED_BURST_MAX_GAP_MS: Long = 2_000L
     private const val QUANTIZED_BUCKET_MS: Long = 2_000L
+    private const val MAX_DELETED_FRAME_GAP = 5
     private val CAMERA_SEQ_REGEX = Regex("""(\d{4,})(?:\.[^.|]+)?(?:\|.*)?$""")
 
     /**
@@ -215,7 +216,7 @@ object BurstTimeGrouper {
             val prevHint = exifHints[prevKey]
             val currHint = exifHints[currKey]
 
-            val sameBurst = if (prevTs <= 0L || currTs <= 0L || !areSequenceAdjacent(prevKey, currKey)) {
+            val sameBurst = if (prevTs <= 0L || currTs <= 0L || !areSequenceCompatible(prevKey, currKey)) {
                 false
             } else if (
                 mode == BurstDetectionMode.STRICT_BURST_ONLY &&
@@ -229,9 +230,9 @@ object BurstTimeGrouper {
                 currHint?.isContinuousBurst == true
             ) {
                 // Both frames are hardware-confirmed continuous burst shots:
-                // check sequence continuity (prevents merging two back-to-back bursts where seq resets to 1)
+                // check sequence continuity (allows small deleted-frame gaps while still splitting resets)
                 val gap = abs(currTs - prevTs)
-                val seqContinuous = areBurstSequenceNumbersAdjacent(
+                val seqContinuous = areBurstSequenceNumbersCompatible(
                     prevSeq = prevHint.sequenceNumber,
                     currSeq = currHint.sequenceNumber,
                     prevCamSeq = extractCameraSequenceNumber(prevKey),
@@ -265,28 +266,29 @@ object BurstTimeGrouper {
         return result
     }
 
-    private fun areBurstSequenceNumbersAdjacent(
+    private fun areBurstSequenceNumbersCompatible(
         prevSeq: Int?,
         currSeq: Int?,
         prevCamSeq: Long?,
         currCamSeq: Long?
     ): Boolean {
         if (prevSeq == null || currSeq == null) return true
-        // Must differ by exactly 1 in the same chronological direction as camera file numbers
         val diff = currSeq - prevSeq
-        if (abs(diff) != 1) return false
+        if (abs(diff) !in 1..(MAX_DELETED_FRAME_GAP + 1)) return false
         if (prevCamSeq != null && currCamSeq != null) {
             val camDiff = currCamSeq - prevCamSeq
-            if (camDiff > 0L && diff != 1) return false
-            if (camDiff < 0L && diff != -1) return false
+            if (camDiff == 0L) return false
+            if ((camDiff > 0L && diff <= 0) || (camDiff < 0L && diff >= 0)) return false
+            // Exact step parity proves no burst sequence reset occurred inside deleted middle frames
+            if (diff.toLong() != camDiff) return false
         }
         return true
     }
 
-    private fun areSequenceAdjacent(keyA: String, keyB: String): Boolean {
+    private fun areSequenceCompatible(keyA: String, keyB: String): Boolean {
         val seqA = extractCameraSequenceNumber(keyA) ?: return true
         val seqB = extractCameraSequenceNumber(keyB) ?: return true
-        return abs(seqA - seqB) == 1L
+        return abs(seqA - seqB) in 1L..(MAX_DELETED_FRAME_GAP + 1L)
     }
 
     private fun extractCameraSequenceNumber(key: String): Long? {

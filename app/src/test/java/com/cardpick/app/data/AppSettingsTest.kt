@@ -15,6 +15,26 @@ class AppSettingsTest {
         assertFalse(defaults.enableQuickOneTapRating)
         assertEquals(5, defaults.quickRatingStar)
         assertFalse(defaults.autoAdvanceAfterRating)
+        assertFalse(defaults.enableUsbDirectDrive)
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, defaults.usbDirectWriteMode)
+    }
+
+    @Test
+    fun `usbDirectWriteMode parses ids and enforces USB2 vs USB3 policy`() {
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId(null))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("bad"))
+        assertEquals(UsbDirectWriteMode.HANDOFF_ONLY, UsbDirectWriteMode.fromId("handoff_only"))
+        assertEquals(UsbDirectWriteMode.USB2_ONLY, UsbDirectWriteMode.fromId("usb2_only"))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("all_verified"))
+
+        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = true))
+        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = false))
+
+        assertTrue(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = true))
+        assertFalse(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = false))
+
+        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = true))
+        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = false))
     }
 
     @Test

@@ -66,12 +66,59 @@ class BurstTimeGrouperTest {
     }
 
     @Test
-    fun breaksBurstWhenCameraSequenceNumbersAreNonAdjacent() {
-        val entries = listOf(
+    fun preservesBurstWhenMiddleFramesDeletedWithinSmallGap() {
+        val tsEntries = listOf(
             "DSC06435.JPG|1" to 1_700_000_000_500L,
-            "DSC06432.JPG|1" to 1_700_000_000_200L // missing 06433 & 06434
+            "DSC06432.JPG|1" to 1_700_000_000_200L // deleted 06433 & 06434
         )
-        assertTrue(BurstTimeGrouper.detectBurstGroupsByTimestamp(entries).isEmpty())
+        val tsBadges = BurstTimeGrouper.detectBurstGroupsByTimestamp(tsEntries)
+        assertEquals(2, tsBadges["DSC06435.JPG|1"]?.groupSize)
+        assertEquals(2, tsBadges["DSC06432.JPG|1"]?.groupSize)
+
+        val exifEntries = listOf(
+            "DSC06483.JPG|1" to 1_700_000_010_800L,
+            "DSC06482.JPG|1" to 1_700_000_010_600L,
+            "DSC06479.JPG|1" to 1_700_000_010_000L // deleted 06480 & 06481
+        )
+        val exifHints = mapOf(
+            "DSC06483.JPG|1" to BurstExifHint(isContinuousBurst = true, sequenceNumber = 5),
+            "DSC06482.JPG|1" to BurstExifHint(isContinuousBurst = true, sequenceNumber = 4),
+            "DSC06479.JPG|1" to BurstExifHint(isContinuousBurst = true, sequenceNumber = 1)
+        )
+        val exifBadges = BurstTimeGrouper.detectBurstGroupsByTimestamp(
+            entries = exifEntries,
+            mode = BurstDetectionMode.STRICT_BURST_ONLY,
+            exifHints = exifHints
+        )
+        assertEquals(3, exifBadges["DSC06483.JPG|1"]?.groupSize)
+        assertEquals(3, exifBadges["DSC06479.JPG|1"]?.groupSize)
+        assertEquals(exifBadges["DSC06483.JPG|1"]?.groupIndex, exifBadges["DSC06479.JPG|1"]?.groupIndex)
+    }
+
+    @Test
+    fun breaksBurstWhenCameraSequenceGapTooLargeOrResetAcrossDeletedGap() {
+        val largeGap = listOf(
+            "DSC06450.JPG|1" to 1_700_000_000_500L,
+            "DSC06432.JPG|1" to 1_700_000_000_200L // gap = 18 > MAX_DELETED_FRAME_GAP + 1
+        )
+        assertTrue(BurstTimeGrouper.detectBurstGroupsByTimestamp(largeGap).isEmpty())
+
+        // camDiff = -4, seqDiff = -1 -> proves another burst reset occurred in deleted frames
+        val resetAcrossGap = listOf(
+            "DSC06505.JPG|1" to 1_700_000_010_600L,
+            "DSC06501.JPG|1" to 1_700_000_010_000L
+        )
+        val hints = mapOf(
+            "DSC06505.JPG|1" to BurstExifHint(isContinuousBurst = true, sequenceNumber = 2),
+            "DSC06501.JPG|1" to BurstExifHint(isContinuousBurst = true, sequenceNumber = 1)
+        )
+        assertTrue(
+            BurstTimeGrouper.detectBurstGroupsByTimestamp(
+                entries = resetAcrossGap,
+                mode = BurstDetectionMode.STRICT_BURST_ONLY,
+                exifHints = hints
+            ).isEmpty()
+        )
     }
 
     @Test

@@ -120,6 +120,7 @@ class UsbFileSystemTest {
                 putU16Le(out, base + 2 + k * 2, ch)
             }
         }
+        putU16Le(out, 2, computeExFatEntrySetChecksum(out, 0, 1 + secondaryCount))
         return out
     }
 

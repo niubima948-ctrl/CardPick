@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import androidx.annotation.VisibleForTesting
+
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -36,9 +38,173 @@ object OtgIoEngine {
     const val HEADER_PREFETCH_BYTES = 128 * 1024
     const val MAX_HEADER_SCAN_BYTES = 512 * 1024
     const val EOI_TAIL_SCAN_BYTES = 4096
+    const val DEFAULT_ZERO_RUN_THRESHOLD = 512
 
     val ORIGINAL_RETRY_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
     val THUMB_RETRY_DELAYS_MS = longArrayOf(200L, 550L)
+
+    /**
+     * Locates the byte offset immediately after the primary JPEG SOS (0xFF 0xDA) segment header,
+     * where entropy-coded scan data begins. Returns -1 if [buf] is not a JPEG or SOS is not reached.
+     */
+    fun findJpegSosDataStart(buf: ByteArray, length: Int = buf.size): Int {
+        val limit = length.coerceAtMost(buf.size)
+        if (limit < 4 || !hasJpegSoi(buf, limit)) return -1
+        var pos = 2
+        while (pos + 2 <= limit) {
+            if ((buf[pos].toInt() and 0xFF) != 0xFF) {
+                pos++
+                continue
+            }
+            var marker = buf[pos + 1].toInt() and 0xFF
+            pos += 2
+            while (marker == 0xFF && pos < limit) {
+                marker = buf[pos].toInt() and 0xFF
+                pos++
+            }
+            if (marker == 0xD9) return -1
+            if (marker == 0xD8 || marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (pos + 2 > limit) return -1
+            val segLen = ((buf[pos].toInt() and 0xFF) shl 8) or (buf[pos + 1].toInt() and 0xFF)
+            if (segLen < 2) return -1
+            val nextPos = pos + segLen
+            if (marker == 0xDA) {
+                return if (nextPos <= limit) nextPos else -1
+            }
+            if (nextPos > limit) return -1
+            pos = nextPos
+        }
+        return -1
+    }
+
+    /**
+     * Scans a JPEG buffer for any contiguous run of >= [threshold] `0x00` bytes strictly inside
+     * the entropy-coded scan data (after SOS 0xFF 0xDA and before EOI 0xFF 0xD9).
+     * Properly handles JPEG `0xFF 0x00` byte stuffing so stuffed bytes never cause false positives.
+     *
+     * Returns the starting offset of the first qualifying zero run, or -1 if none is found.
+     */
+    @VisibleForTesting
+    fun findLongZeroRun(
+        buf: ByteArray,
+        length: Int = buf.size,
+        threshold: Int = DEFAULT_ZERO_RUN_THRESHOLD
+    ): Int {
+        if (threshold <= 0) return -1
+        val limit = length.coerceAtMost(buf.size)
+        val sosStart = findJpegSosDataStart(buf, limit)
+        if (sosStart < 0 || sosStart >= limit) return -1
+
+        var zeroRun = 0
+        var zeroStart = -1
+        var i = sosStart
+        while (i < limit) {
+            val b = buf[i].toInt() and 0xFF
+            if (b == 0xFF) {
+                zeroRun = 0
+                zeroStart = -1
+                // Skip any fill 0xFF bytes per JPEG spec
+                var nextIdx = i + 1
+                while (nextIdx < limit && (buf[nextIdx].toInt() and 0xFF) == 0xFF) {
+                    nextIdx++
+                }
+                if (nextIdx >= limit) break
+                val marker = buf[nextIdx].toInt() and 0xFF
+                when {
+                    marker == 0x00 -> {
+                        // Stuffed 0xFF 0x00 represents literal 0xFF in entropy data, NOT a zero byte
+                        i = nextIdx + 1
+                        continue
+                    }
+                    marker == 0xD9 -> {
+                        // Reached primary image EOI
+                        break
+                    }
+                    marker in 0xD0..0xD7 -> {
+                        // Restart marker inside entropy stream
+                        i = nextIdx + 1
+                        continue
+                    }
+                    else -> {
+                        // Unexpected marker inside scan; stop primary entropy scan
+                        break
+                    }
+                }
+            } else if (b == 0x00) {
+                if (zeroRun == 0) zeroStart = i
+                zeroRun++
+                if (zeroRun >= threshold) return zeroStart
+            } else {
+                zeroRun = 0
+                zeroStart = -1
+            }
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * Stateful chunked scanner for detecting silent `>= threshold` all-zero runs across streaming
+     * JPEG entropy-coded chunks (after SOS, before EOI) without loading the entire file into RAM.
+     */
+    class JpegEntropyZeroRunScanner(private val threshold: Int = DEFAULT_ZERO_RUN_THRESHOLD) {
+        private var zeroRun = 0
+        private var inFfEscape = false
+        var reachedEoi: Boolean = false
+            private set
+        var hitCount: Int = 0
+            private set
+
+        fun feed(buf: ByteArray, offset: Int, length: Int) {
+            if (reachedEoi || length <= 0 || threshold <= 0) return
+            val end = (offset + length).coerceAtMost(buf.size)
+            var i = offset
+            while (i < end && !reachedEoi) {
+                val b = buf[i].toInt() and 0xFF
+                if (inFfEscape) {
+                    when {
+                        b == 0xFF -> {
+                            // Repeated fill 0xFF
+                        }
+                        b == 0x00 -> {
+                            // Byte-stuffed 0xFF 0x00 -> literal 0xFF, not a zero
+                            inFfEscape = false
+                            zeroRun = 0
+                        }
+                        b == 0xD9 -> {
+                            inFfEscape = false
+                            reachedEoi = true
+                        }
+                        b in 0xD0..0xD7 -> {
+                            inFfEscape = false
+                            zeroRun = 0
+                        }
+                        else -> {
+                            inFfEscape = false
+                            reachedEoi = true
+                        }
+                    }
+                } else {
+                    when (b) {
+                        0xFF -> {
+                            inFfEscape = true
+                            zeroRun = 0
+                        }
+                        0x00 -> {
+                            zeroRun++
+                            if (zeroRun == threshold) {
+                                hitCount++
+                            }
+                        }
+                        else -> {
+                            zeroRun = 0
+                        }
+                    }
+                }
+                i++
+            }
+        }
+    }
 
     fun hasJpegSoi(bytes: ByteArray, length: Int = bytes.size): Boolean {
         return length >= 2 &&

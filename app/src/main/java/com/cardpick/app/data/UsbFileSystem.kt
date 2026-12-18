@@ -37,6 +37,7 @@ abstract class UsbFileSystem(
     protected val blockDevice: RawBlockDevice,
     val fsType: String,
     val partitionStartLba: Long,
+    val partitionSectorCount: Long,
     val bytesPerSector: Int,
     val sectorsPerCluster: Int
 ) {
@@ -44,6 +45,7 @@ abstract class UsbFileSystem(
     val sectorsPerDeviceBlock: Int = (bytesPerSector / blockDevice.blockSize).coerceAtLeast(1)
 
     abstract val volumeLabel: String
+    open val volumeSerialNumber: String = ""
     abstract val rootCluster: Long
 
     abstract fun listDirectory(dirCluster: Long, dirNoFatChain: Boolean, dirSize: Long, parentRelPath: String): List<UsbFsNode>
@@ -260,7 +262,7 @@ abstract class UsbFileSystem(
             val sec0 = ByteArray(blockDevice.blockSize)
             if (!blockDevice.readSectorsVerified(0L, 1, sec0, 0)) return null
 
-            val candidateStartLbas = LinkedHashSet<Long>()
+            val candidatePartitions = LinkedHashMap<Long, Long>()
             val mbrParts = UsbBotProtocol.parseMbrPartitions(sec0)
 
             // Handle GPT protective MBR (type 0xEE)
@@ -279,7 +281,7 @@ abstract class UsbFileSystem(
                         if (blockDevice.readSectorsVerified(gptHeader.partitionEntriesStartLba, entriesSectors, entriesBuf, 0)) {
                             UsbBotProtocol.parseGptPartitions(entriesBuf, gptHeader)
                                 .sortedByDescending { it.sectorCount }
-                                .forEach { candidateStartLbas.add(it.startLba) }
+                                .forEach { candidatePartitions.putIfAbsent(it.startLba, it.sectorCount) }
                         }
                     }
                 }
@@ -289,14 +291,14 @@ abstract class UsbFileSystem(
             mbrParts
                 .filter { it.typeCode != 0xEE }
                 .sortedByDescending { it.sectorCount }
-                .forEach { candidateStartLbas.add(it.startLba) }
+                .forEach { candidatePartitions.putIfAbsent(it.startLba, it.sectorCount) }
 
             // Superfloppy fallback (filesystem directly at LBA 0)
-            candidateStartLbas.add(0L)
+            candidatePartitions.putIfAbsent(0L, 0L)
 
             val mounted = mutableListOf<UsbFileSystem>()
-            for (startLba in candidateStartLbas) {
-                val fs = tryMountPartition(blockDevice, startLba)
+            for ((startLba, partSectorCountHint) in candidatePartitions) {
+                val fs = tryMountPartition(blockDevice, startLba, partSectorCountHint)
                 if (fs != null) mounted.add(fs)
             }
             if (mounted.isEmpty()) return null
@@ -310,15 +312,40 @@ abstract class UsbFileSystem(
             } ?: mounted.first()
         }
 
-        fun tryMountPartition(blockDevice: RawBlockDevice, partStartLba: Long): UsbFileSystem? {
+        fun tryMountPartition(
+            blockDevice: RawBlockDevice,
+            partStartLba: Long,
+            partSectorCountHint: Long = 0L
+        ): UsbFileSystem? {
             if (partStartLba < 0L || partStartLba >= blockDevice.blockCount) return null
             val boot = ByteArray(blockDevice.blockSize)
             if (!blockDevice.readSectorsVerified(partStartLba, 1, boot, 0)) return null
             if (boot.size < 512) return null
 
-            ExFatFileSystem.tryCreate(blockDevice, partStartLba, boot)?.let { return it }
-            Fat32FileSystem.tryCreate(blockDevice, partStartLba, boot)?.let { return it }
+            ExFatFileSystem.tryCreate(blockDevice, partStartLba, boot, partSectorCountHint)?.let { return it }
+            Fat32FileSystem.tryCreate(blockDevice, partStartLba, boot, partSectorCountHint)?.let { return it }
             return null
+        }
+
+        internal fun resolvePartitionSectorCount(
+            blockDevice: RawBlockDevice,
+            partStartLba: Long,
+            partSectorCountHint: Long,
+            fsVolumeFsSectors: Long,
+            fsBytesPerSector: Int
+        ): Long {
+            val maxAvail = (blockDevice.blockCount - partStartLba).coerceAtLeast(1L)
+            val sectorsPerDevBlock = (fsBytesPerSector / blockDevice.blockSize).coerceAtLeast(1)
+            val fsDevSectors = if (fsVolumeFsSectors > 0L && fsVolumeFsSectors <= Long.MAX_VALUE / sectorsPerDevBlock) {
+                fsVolumeFsSectors * sectorsPerDevBlock.toLong()
+            } else {
+                0L
+            }
+            return when {
+                partSectorCountHint > 0L -> minOf(partSectorCountHint, maxAvail)
+                fsDevSectors > 0L -> minOf(fsDevSectors, maxAvail)
+                else -> maxAvail
+            }.coerceAtLeast(1L)
         }
 
         internal fun readU16Le(buf: ByteArray, off: Int): Int {
@@ -468,14 +495,16 @@ private class CachedFatTable(
 class ExFatFileSystem private constructor(
     blockDevice: RawBlockDevice,
     partitionStartLba: Long,
+    partitionSectorCount: Long,
     bytesPerSector: Int,
     sectorsPerCluster: Int,
     private val fatOffset: Long,
     private val fatLength: Long,
     private val clusterHeapOffset: Long,
     private val clusterCount: Long,
-    override val rootCluster: Long
-) : UsbFileSystem(blockDevice, "exFAT", partitionStartLba, bytesPerSector, sectorsPerCluster) {
+    override val rootCluster: Long,
+    override val volumeSerialNumber: String = ""
+) : UsbFileSystem(blockDevice, "exFAT", partitionStartLba, partitionSectorCount, bytesPerSector, sectorsPerCluster) {
 
     private val fatTable = CachedFatTable(fatOffset, fatLength, bytesPerSector) { sec, cnt, dst ->
         readFsSectors(sec, cnt, dst, 0, strictVerify = true)
@@ -536,6 +565,12 @@ class ExFatFileSystem private constructor(
                     i++
                     continue
                 }
+                val storedChecksum = readU16Le(raw, base + 2)
+                val computedChecksum = computeExFatEntrySetChecksum(raw, base, 1 + secondaryCount)
+                if (storedChecksum != computedChecksum) {
+                    i += 1 + secondaryCount
+                    continue
+                }
 
                 val fileAttr = readU16Le(raw, base + 4)
                 val isDir = (fileAttr and 0x10) != 0
@@ -549,8 +584,16 @@ class ExFatFileSystem private constructor(
                     val secFlags = raw[streamBase + 1].toInt() and 0xFF
                     val noFatChain = (secFlags and 0x02) != 0
                     val nameLength = raw[streamBase + 3].toInt() and 0xFF
+                    val validDataLength = readU64Le(raw, streamBase + 8)
                     val firstCluster = readU32Le(raw, streamBase + 20)
                     val dataLength = readU64Le(raw, streamBase + 24)
+                    val effectiveSize = if (isDir) {
+                        dataLength.coerceAtLeast(0L)
+                    } else if (validDataLength >= 0L && dataLength >= 0L) {
+                        minOf(validDataLength, dataLength)
+                    } else {
+                        dataLength.coerceAtLeast(0L)
+                    }
 
                     val nameBuilder = StringBuilder(nameLength)
                     for (s in 2..secondaryCount) {
@@ -571,7 +614,7 @@ class ExFatFileSystem private constructor(
                                 name = name,
                                 relativePath = relPath,
                                 isDirectory = isDir,
-                                sizeBytes = dataLength.coerceAtLeast(0L),
+                                sizeBytes = effectiveSize,
                                 lastModifiedMillis = lastModMs,
                                 firstCluster = firstCluster,
                                 noFatChain = noFatChain
@@ -620,7 +663,12 @@ class ExFatFileSystem private constructor(
     }
 
     companion object {
-        fun tryCreate(blockDevice: RawBlockDevice, partStartLba: Long, boot: ByteArray): ExFatFileSystem? {
+        fun tryCreate(
+            blockDevice: RawBlockDevice,
+            partStartLba: Long,
+            boot: ByteArray,
+            partSectorCountHint: Long = 0L
+        ): ExFatFileSystem? {
             if (boot.size < 512) return null
             // Signature "EXFAT   " at bytes 3..10
             val oem = String(boot, 3, 8, Charsets.US_ASCII)
@@ -633,6 +681,7 @@ class ExFatFileSystem private constructor(
 
             val bps = 1 shl bpsShift
             val spc = 1 shl spcShift
+            val volumeLength = readU64Le(boot, 72)
             val fatOffset = readU32Le(boot, 80)
             val fatLength = readU32Le(boot, 84)
             val clusterHeapOffset = readU32Le(boot, 88)
@@ -645,16 +694,28 @@ class ExFatFileSystem private constructor(
                 return null
             }
 
+            val partSectors = resolvePartitionSectorCount(
+                blockDevice = blockDevice,
+                partStartLba = partStartLba,
+                partSectorCountHint = partSectorCountHint,
+                fsVolumeFsSectors = volumeLength,
+                fsBytesPerSector = bps
+            )
+
+            val volSerial = readU32Le(boot, 100)
+            val serialStr = if (volSerial != 0L) formatVolumeSerialHex(volSerial) else ""
             return ExFatFileSystem(
                 blockDevice = blockDevice,
                 partitionStartLba = partStartLba,
+                partitionSectorCount = partSectors,
                 bytesPerSector = bps,
                 sectorsPerCluster = spc,
                 fatOffset = fatOffset,
                 fatLength = fatLength,
                 clusterHeapOffset = clusterHeapOffset,
                 clusterCount = clusterCount,
-                rootCluster = rootCluster
+                rootCluster = rootCluster,
+                volumeSerialNumber = serialStr
             )
         }
     }
@@ -666,6 +727,7 @@ class ExFatFileSystem private constructor(
 class Fat32FileSystem private constructor(
     blockDevice: RawBlockDevice,
     partitionStartLba: Long,
+    partitionSectorCount: Long,
     bytesPerSector: Int,
     sectorsPerCluster: Int,
     private val fatStartSector: Long,
@@ -673,8 +735,9 @@ class Fat32FileSystem private constructor(
     private val dataStartSector: Long,
     private val clusterCount: Long,
     override val rootCluster: Long,
-    private val bootLabel: String
-) : UsbFileSystem(blockDevice, "FAT32", partitionStartLba, bytesPerSector, sectorsPerCluster) {
+    private val bootLabel: String,
+    override val volumeSerialNumber: String = ""
+) : UsbFileSystem(blockDevice, "FAT32", partitionStartLba, partitionSectorCount, bytesPerSector, sectorsPerCluster) {
 
     private val fatTable = CachedFatTable(fatStartSector, fatSizeSectors, bytesPerSector) { sec, cnt, dst ->
         readFsSectors(sec, cnt, dst, 0, strictVerify = true)
@@ -699,7 +762,7 @@ class Fat32FileSystem private constructor(
         return next
     }
 
-    private data class LfnPart(val seq: Int, val checksum: Int, val text: String)
+    internal data class LfnPart(val seq: Int, val checksum: Int, val text: String, val isLast: Boolean)
 
     override fun listDirectory(
         dirCluster: Long,
@@ -727,12 +790,13 @@ class Fat32FileSystem private constructor(
             if (attr == 0x0F) {
                 // Long File Name (LFN) entry
                 val seq = firstByte and 0x3F
+                val isLast = (firstByte and 0x40) != 0
                 val checksum = raw[base + 13].toInt() and 0xFF
                 val partText = extractLfnChars(raw, base)
-                if ((firstByte and 0x40) != 0) {
+                if (isLast) {
                     lfnParts.clear()
                 }
-                lfnParts.add(LfnPart(seq, checksum, partText))
+                lfnParts.add(LfnPart(seq, checksum, partText, isLast))
                 continue
             }
 
@@ -745,11 +809,7 @@ class Fat32FileSystem private constructor(
             }
 
             val checksum = computeShortNameChecksum(raw, base)
-            val lfnName = if (lfnParts.isNotEmpty() && lfnParts.all { it.checksum == checksum }) {
-                lfnParts.sortedBy { it.seq }.joinToString("") { it.text }.trim()
-            } else {
-                null
-            }
+            val lfnName = assembleValidatedFat32Lfn(lfnParts, checksum)
             lfnParts.clear()
 
             val name = lfnName?.takeIf { it.isNotEmpty() } ?: decodeShortName(raw, base)
@@ -827,7 +887,12 @@ class Fat32FileSystem private constructor(
     }
 
     companion object {
-        fun tryCreate(blockDevice: RawBlockDevice, partStartLba: Long, boot: ByteArray): Fat32FileSystem? {
+        fun tryCreate(
+            blockDevice: RawBlockDevice,
+            partStartLba: Long,
+            boot: ByteArray,
+            partSectorCountHint: Long = 0L
+        ): Fat32FileSystem? {
             if (boot.size < 512) return null
             if ((boot[510].toInt() and 0xFF) != 0x55 || (boot[511].toInt() and 0xFF) != 0xAA) return null
 
@@ -853,10 +918,21 @@ class Fat32FileSystem private constructor(
             if (clusterCount < 65525L) return null // FAT32 requires >= 65525 clusters per Microsoft spec
             if (rootCluster < 2L || rootCluster > clusterCount + 1L) return null
 
+            val partSectors = resolvePartitionSectorCount(
+                blockDevice = blockDevice,
+                partStartLba = partStartLba,
+                partSectorCountHint = partSectorCountHint,
+                fsVolumeFsSectors = totalSectors32,
+                fsBytesPerSector = bps
+            )
+
             val bootLabel = String(boot, 71, 11, Charsets.US_ASCII).trim()
+            val volSerial = readU32Le(boot, 67)
+            val serialStr = if (volSerial != 0L) formatVolumeSerialHex(volSerial) else ""
             return Fat32FileSystem(
                 blockDevice = blockDevice,
                 partitionStartLba = partStartLba,
+                partitionSectorCount = partSectors,
                 bytesPerSector = bps,
                 sectorsPerCluster = spc,
                 fatStartSector = reservedSectors.toLong(),
@@ -864,8 +940,48 @@ class Fat32FileSystem private constructor(
                 dataStartSector = dataStart,
                 clusterCount = clusterCount,
                 rootCluster = rootCluster,
-                bootLabel = bootLabel
+                bootLabel = bootLabel,
+                volumeSerialNumber = serialStr
             )
         }
     }
+}
+
+internal fun formatVolumeSerialHex(serial: Long): String {
+    val u32 = serial and 0xFFFF_FFFFL
+    val hi = (u32 ushr 16) and 0xFFFFL
+    val lo = u32 and 0xFFFFL
+    return String.format("%04X-%04X", hi, lo)
+}
+
+/**
+ * Microsoft exFAT Specification §7.4.1.2 Entry Set Checksum across all 32-byte entries in the set,
+ * excluding bytes 2 and 3 (the stored SetChecksum field itself) of the primary entry.
+ */
+internal fun computeExFatEntrySetChecksum(raw: ByteArray, startOffset: Int, entryCount: Int): Int {
+    var sum = 0
+    val totalBytes = entryCount * 32
+    for (idx in 0 until totalBytes) {
+        if (idx == 2 || idx == 3) continue
+        val b = raw[startOffset + idx].toInt() and 0xFF
+        sum = (((sum and 1) shl 15) or (sum ushr 1)) + b
+        sum = sum and 0xFFFF
+    }
+    return sum
+}
+
+/**
+ * Validates FAT32 LFN parts for matching short-name checksum, last-entry marker, and strictly
+ * contiguous 1..N sequence numbers without stripping significant spaces.
+ */
+internal fun assembleValidatedFat32Lfn(parts: List<Fat32FileSystem.LfnPart>, expectedChecksum: Int): String? {
+    if (parts.isEmpty()) return null
+    if (parts.any { it.checksum != expectedChecksum }) return null
+    val sorted = parts.sortedBy { it.seq }
+    if (!sorted.last().isLast) return null
+    for (i in sorted.indices) {
+        if (sorted[i].seq != i + 1) return null
+    }
+    val joined = sorted.joinToString("") { it.text }
+    return joined.takeIf { it.isNotEmpty() }
 }

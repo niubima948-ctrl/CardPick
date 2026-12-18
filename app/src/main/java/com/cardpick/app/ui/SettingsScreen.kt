@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.BurstMode
 import androidx.compose.material.icons.rounded.CenterFocusWeak
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.HighQuality
@@ -48,11 +51,13 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,7 +68,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -73,6 +81,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,7 +106,11 @@ import com.cardpick.app.data.AppSettings
 import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.data.BurstDetectionMode
 import com.cardpick.app.data.FocusPointDisplayMode
+import com.cardpick.app.data.OtgHealthLevel
+import com.cardpick.app.data.OtgHealthMode
+import com.cardpick.app.data.OtgHealthRecord
 import com.cardpick.app.data.PortraitWeightPreset
+import com.cardpick.app.data.UsbDirectWriteMode
 import com.cardpick.app.data.UsbProbeMode
 import com.cardpick.app.data.VolumeKeyAction
 import java.util.Locale
@@ -114,6 +127,8 @@ fun SettingsScreen(
     isUsbDirectActive: Boolean = false,
     isSyncingXmp: Boolean = false,
     unsyncedXmpCount: Int = 0,
+    stagedDeleteCount: Int = 0,
+    pendingCommitSummary: String = "",
     hasAllFilesAccess: Boolean,
     cacheSizeBytes: Long,
     onRefreshCacheSize: () -> Unit,
@@ -128,6 +143,11 @@ fun SettingsScreen(
     onRunDiagnostics: () -> Unit = {},
     onRunUsbRawProbe: (UsbProbeMode) -> Unit = {},
     onCancelDiagnostics: () -> Unit = {},
+    otgHealthState: OtgHealthUiState = OtgHealthUiState.Idle,
+    lastOtgHealthRecord: OtgHealthRecord? = null,
+    onRunOtgHealthCheck: (OtgHealthMode) -> Unit = {},
+    onCancelOtgHealthCheck: () -> Unit = {},
+    onResetOtgHealthState: () -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     onClose: () -> Unit
 ) {
@@ -136,12 +156,14 @@ fun SettingsScreen(
     }
 
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showUsbWriteModeDialog by remember { mutableStateOf(false) }
     var showMirrorDialog by remember { mutableStateOf(false) }
     var showFocusPointDialog by remember { mutableStateOf(false) }
     var showBurstModeDialog by remember { mutableStateOf(false) }
     var showBurstWeightsDialog by remember { mutableStateOf(false) }
     var showDiagDialog by remember { mutableStateOf(false) }
     var showUsbProbeDialog by remember { mutableStateOf(false) }
+    var showOtgHealthSheet by remember { mutableStateOf(false) }
     var developerDiagUnlocked by remember { mutableStateOf(false) }
     var versionTapCount by remember { mutableIntStateOf(0) }
     var lastVersionTapMs by remember { mutableLongStateOf(0L) }
@@ -196,12 +218,35 @@ fun SettingsScreen(
                         subtitle = if (isUsbDirectActive) {
                             "已连接 · 正在直读"
                         } else {
-                            "直读读卡器与相机，防掉盘"
+                            "系统读卡异常时开启，防掉盘"
                         },
                         checked = settings.enableUsbDirectDrive,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(enableUsbDirectDrive = it))
                         }
+                    )
+                    AnimatedVisibility(
+                        visible = settings.enableUsbDirectDrive || developerDiagUnlocked,
+                        enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
+                        exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            SettingsCardDivider()
+                            SettingsActionRow(
+                                icon = Icons.Rounded.Tune,
+                                title = "直连写入模式",
+                                subtitle = settings.usbDirectWriteMode.label,
+                                onClick = { showUsbWriteModeDialog = true }
+                            )
+                        }
+                    }
+                    SettingsCardDivider()
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Speed,
+                        title = "检测读卡稳定性",
+                        subtitle = lastOtgHealthRecord?.formatSummary() ?: "检测系统读卡是否需要直连",
+                        isLoading = otgHealthState is OtgHealthUiState.Running,
+                        onClick = { showOtgHealthSheet = true }
                     )
                     SettingsCardDivider()
                     SettingsActionRow(
@@ -394,10 +439,13 @@ fun SettingsScreen(
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Description,
                         title = "写入 .xmp",
-                        subtitle = if (isUsbDirectActive) {
-                            "USB 直连暂存本地，可随时一键写回"
-                        } else {
-                            "兼容 Lightroom 与 Bridge"
+                        subtitle = when {
+                            isUsbDirectActive && settings.usbDirectWriteMode != UsbDirectWriteMode.HANDOFF_ONLY ->
+                                "USB 直连校验直写，评星自动落盘"
+                            isUsbDirectActive ->
+                                "USB 直连暂存本地，可随时一键写回"
+                            else ->
+                                "兼容 Lightroom 与 Bridge"
                         },
                         checked = settings.syncRatingToXmp,
                         enabled = settings.enableRatingTools,
@@ -406,7 +454,7 @@ fun SettingsScreen(
                         }
                     )
                     AnimatedVisibility(
-                        visible = isUsbDirectActive && settings.enableRatingTools,
+                        visible = isUsbDirectActive && (settings.enableRatingTools || stagedDeleteCount > 0),
                         enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
                         exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
                     ) {
@@ -414,9 +462,14 @@ fun SettingsScreen(
                             SettingsCardDivider()
                             SettingsActionRow(
                                 icon = Icons.Rounded.Sync,
-                                title = if (isSyncingXmp) "正在写回 .xmp…" else "立即写回 .xmp",
+                                title = when {
+                                    isSyncingXmp -> "正在提交到 SD 卡…"
+                                    stagedDeleteCount > 0 -> "提交待写回变更"
+                                    else -> "立即写回 .xmp"
+                                },
                                 subtitle = when {
                                     isSyncingXmp -> "正在切换存储通道写入，请勿拔卡"
+                                    pendingCommitSummary.isNotBlank() -> "$pendingCommitSummary，提交后恢复直连"
                                     unsyncedXmpCount > 0 -> "$unsyncedXmpCount 项待同步，写回后恢复直连"
                                     else -> "将已评价照片写入 SD 卡 .xmp"
                                 },
@@ -475,7 +528,7 @@ fun SettingsScreen(
                 SettingsSection(title = "关于") {
                     SettingsInfoRow(
                         icon = Icons.Rounded.Info,
-                        title = "CardPick v2.5.4",
+                        title = "CardPick v2.6.1",
                         subtitle = "极速选片 · 无损导入 · A7C 插件",
                         onClick = {
                             val now = System.currentTimeMillis()
@@ -538,6 +591,86 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showOtgHealthSheet) {
+        OtgHealthCheckBottomSheet(
+            state = otgHealthState,
+            directDriveEnabled = settings.enableUsbDirectDrive,
+            onStartCheck = { mode -> onRunOtgHealthCheck(mode) },
+            onCancelCheck = { onCancelOtgHealthCheck() },
+            onEnableDirectDrive = {
+                if (!settings.enableUsbDirectDrive) {
+                    onUpdateSettings(settings.copy(enableUsbDirectDrive = true))
+                }
+                showOtgHealthSheet = false
+                onResetOtgHealthState()
+            },
+            onRequestAllFilesAccess = {
+                showOtgHealthSheet = false
+                onResetOtgHealthState()
+                onRequestAllFilesAccess()
+            },
+            onDismiss = {
+                showOtgHealthSheet = false
+                onResetOtgHealthState()
+            }
+        )
+    }
+
+    if (showUsbWriteModeDialog) {
+        AlertDialog(
+            onDismissRequest = { showUsbWriteModeDialog = false },
+            title = { Text("直连写入模式", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    UsbDirectWriteMode.entries.forEach { option ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onUpdateSettings(settings.copy(usbDirectWriteMode = option))
+                                    showUsbWriteModeDialog = false
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            RadioButton(
+                                selected = settings.usbDirectWriteMode == option,
+                                onClick = {
+                                    onUpdateSettings(settings.copy(usbDirectWriteMode = option))
+                                    showUsbWriteModeDialog = false
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = option.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = option.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "提示：直连校验直写已通过全链路写后回读校验，免系统交接弹窗与全部文件权限；若遇冷门读卡器不兼容可切回「仅系统交接写入」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showUsbWriteModeDialog = false }) {
+                    Text("完成")
+                }
+            }
+        )
     }
 
     if (showThemeDialog) {
@@ -1360,3 +1493,379 @@ private fun WeightSliderRow(
         )
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OtgHealthCheckBottomSheet(
+    state: OtgHealthUiState,
+    directDriveEnabled: Boolean,
+    onStartCheck: (OtgHealthMode) -> Unit,
+    onCancelCheck: () -> Unit,
+    onEnableDirectDrive: () -> Unit,
+    onRequestAllFilesAccess: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = {
+            if (state is OtgHealthUiState.Running) {
+                onCancelCheck()
+            }
+            onDismiss()
+        },
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            when (state) {
+                OtgHealthUiState.Idle -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "检测读卡稳定性",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "测试系统默认读卡通道的挂载与读写稳定性，全程只读，不会改动卡内文件。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        onClick = { onStartCheck(OtgHealthMode.QUICK) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "快速检测（约 20 秒 · 推荐）",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "挂载耗时 + 120 MB 顺序/随机读取 + 数据完整校验",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        onClick = { onStartCheck(OtgHealthMode.DEEP) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "深度检测（约 4 分钟）",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "持续 4 分钟交叉校验，覆盖长时掉盘与静默坏块",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                is OtgHealthUiState.Running -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "正在${state.mode.label}…",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "请保持读卡器连接，全程只读不写卡。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LinearProgressIndicator(
+                            progress = { (state.percent / 100f).coerceIn(0f, 1f) },
+                            strokeCap = StrokeCap.Round,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = state.label,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = "${state.percent}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.End,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        TextButton(onClick = onCancelCheck) {
+                            Text("取消检测")
+                        }
+                    }
+                }
+
+                is OtgHealthUiState.Done -> {
+                    val verdict = state.verdict
+                    val (icon, tint, title, headline) = when (verdict.level) {
+                        OtgHealthLevel.SEVERE -> Quadruple(
+                            Icons.Rounded.ErrorOutline,
+                            MaterialTheme.colorScheme.error,
+                            "读卡存在异常",
+                            "系统读卡存在掉盘或数据异常，建议开启 USB 直连。"
+                        )
+                        OtgHealthLevel.MILD -> Quadruple(
+                            Icons.Rounded.WarningAmber,
+                            MaterialTheme.colorScheme.tertiary,
+                            "读卡有明显卡顿",
+                            "系统读卡基本可用，但有明显卡顿；如选片发卡，可开启 USB 直连。"
+                        )
+                        OtgHealthLevel.QUICK_PASS -> Quadruple(
+                            Icons.Rounded.CheckCircle,
+                            MaterialTheme.colorScheme.primary,
+                            "暂未发现问题",
+                            "暂未发现问题。长时间选片如遇掉盘，可运行深度检测。"
+                        )
+                        OtgHealthLevel.GOOD -> Quadruple(
+                            Icons.Rounded.CheckCircle,
+                            MaterialTheme.colorScheme.primary,
+                            "系统读卡稳定",
+                            "系统读卡稳定，保持关闭 USB 直连即可。"
+                        )
+                        OtgHealthLevel.NO_SAMPLE -> Quadruple(
+                            Icons.Rounded.Info,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            "未找到测试照片",
+                            "仅完成挂载检查，插入有照片的卡后可完整检测。"
+                        )
+                        OtgHealthLevel.NO_PERMISSION -> Quadruple(
+                            Icons.Rounded.Info,
+                            MaterialTheme.colorScheme.tertiary,
+                            "缺少存储权限",
+                            "请先授予全部文件访问权限，再检测系统读卡稳定性。"
+                        )
+                        OtgHealthLevel.NO_DEVICE -> Quadruple(
+                            Icons.Rounded.Usb,
+                            MaterialTheme.colorScheme.onSurfaceVariant,
+                            "未连接读卡器",
+                            "未检测到已连接的 USB 读卡器或相机，请插卡后重试。"
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = tint,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Text(
+                        text = headline,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    if (verdict.reasons.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                            ) {
+                                verdict.reasons.forEach { reason ->
+                                    Text(
+                                        text = "• $reason",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (state.switchedFromDirectNote) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = "注：刚从直连切换，建议重新插卡后再测一次以获得冷插卡结果。",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    } else if (state.switchedFromDirectNote) {
+                        Text(
+                            text = "刚从直连切换，建议重新插卡后再测一次以获得冷插卡结果。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        when (verdict.level) {
+                            OtgHealthLevel.SEVERE -> {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (directDriveEnabled) "关闭" else "暂不开启")
+                                }
+                                Button(
+                                    onClick = onEnableDirectDrive,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (directDriveEnabled) "保持开启" else "开启直连")
+                                }
+                            }
+                            OtgHealthLevel.MILD -> {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("保持关闭")
+                                }
+                                Button(
+                                    onClick = onEnableDirectDrive,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(if (directDriveEnabled) "保持开启" else "开启直连")
+                                }
+                            }
+                            OtgHealthLevel.QUICK_PASS -> {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("完成")
+                                }
+                                FilledTonalButton(
+                                    onClick = { onStartCheck(OtgHealthMode.DEEP) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("深度检测")
+                                }
+                            }
+                            OtgHealthLevel.NO_PERMISSION -> {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("取消")
+                                }
+                                Button(
+                                    onClick = onRequestAllFilesAccess,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("前往授权")
+                                }
+                            }
+                            OtgHealthLevel.NO_DEVICE -> {
+                                OutlinedButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("关闭")
+                                }
+                                FilledTonalButton(
+                                    onClick = { onStartCheck(OtgHealthMode.QUICK) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("重试")
+                                }
+                            }
+                            OtgHealthLevel.GOOD, OtgHealthLevel.NO_SAMPLE -> {
+                                Button(
+                                    onClick = onDismiss,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("完成")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

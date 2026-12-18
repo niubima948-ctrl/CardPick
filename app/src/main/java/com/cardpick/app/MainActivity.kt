@@ -43,10 +43,10 @@ class MainActivity : ComponentActivity() {
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> vm.onUsbAttached()
                 Intent.ACTION_MEDIA_MOUNTED -> vm.onMediaMounted()
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> vm.onUsbDeviceDetached()
+                Intent.ACTION_MEDIA_EJECT -> vm.onSystemMediaRemoved(isEject = true)
                 Intent.ACTION_MEDIA_UNMOUNTED,
-                Intent.ACTION_MEDIA_EJECT,
                 Intent.ACTION_MEDIA_REMOVED,
-                Intent.ACTION_MEDIA_BAD_REMOVAL -> vm.onSystemMediaRemoved()
+                Intent.ACTION_MEDIA_BAD_REMOVAL -> vm.onSystemMediaRemoved(isEject = false)
             }
         }
     }
@@ -117,10 +117,12 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         vm.checkAutoDetect(forceReload = false)
         vm.refreshImportedStatus()
+        vm.onAppResumed()
     }
 
     override fun onStop() {
         super.onStop()
+        vm.onAppBackgrounded()
         runCatching { unregisterReceiver(mediaReceiver) }
     }
 
