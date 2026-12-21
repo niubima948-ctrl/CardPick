@@ -48,10 +48,13 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp as lerpFloat
 import androidx.exifinterface.media.ExifInterface
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -66,6 +69,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -283,7 +287,8 @@ internal fun ZoomablePhotoPage(
     syncTransformVersion: Int = 0,
     animateExternalSync: Boolean = false,
     onLocalTransformChanged: ((NormalizedTransform) -> Unit)? = null,
-    onAspectRatioResolved: ((Float) -> Unit)? = null
+    onAspectRatioResolved: ((Float) -> Unit)? = null,
+    onFirstFrameReady: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -335,6 +340,22 @@ internal fun ZoomablePhotoPage(
     var originalBaseBitmap by remember(photo.key) { mutableStateOf<Bitmap?>(null) }
     var regionSession by remember(photo.key) { mutableStateOf<OriginalRegionDecoderSession?>(null) }
     var regionTile by remember(photo.key) { mutableStateOf<DecodedRegionTile?>(null) }
+    var lifecycleReloadToken by remember(photo.key) { mutableStateOf(0) }
+    var reportedFirstFrame by remember(photo.key) { mutableStateOf(false) }
+    val latestOnFirstFrameReady by rememberUpdatedState(onFirstFrameReady)
+
+    fun notifyFirstFrameReady() {
+        if (!reportedFirstFrame) {
+            reportedFirstFrame = true
+            latestOnFirstFrameReady?.invoke()
+        }
+    }
+
+    LaunchedEffect(photo.key, originalBaseBitmap, isInspection) {
+        if (isInspection || originalBaseBitmap != null) {
+            notifyFirstFrameReady()
+        }
+    }
 
     // Reusable Paint & RectF so draw phase allocates zero objects per frame
     val bitmapPaint = remember {
@@ -356,6 +377,12 @@ internal fun ZoomablePhotoPage(
             offset = Offset.Zero
             isPinching = false
             regionTile = null
+            // Release off-screen heavy original bitmap & native decoder after a short grace period
+            // so rapid back-and-forth swiping stays smooth without leaking dozens of MB off-screen.
+            delay(2_500L)
+            regionSession?.close()
+            regionSession = null
+            originalBaseBitmap = null
         } else if (scale > 1.01f) {
             animJob?.cancel()
             regionTile = null
@@ -394,7 +421,7 @@ internal fun ZoomablePhotoPage(
 
     // Single-path original loader: copies once over OTG (64KB buffer), opens BitmapRegionDecoder
     // immediately (~15ms), and decodes a fast 1/2-IDCT base bitmap (~80ms) with live progress & failure reporting.
-    LaunchedEffect(photo.key, wantOriginal, retryToken, isActivePage) {
+    LaunchedEffect(photo.key, wantOriginal, retryToken, isActivePage, lifecycleReloadToken) {
         if (isInspection || !wantOriginal || !isActivePage) return@LaunchedEffect
         if (regionSession != null && originalBaseBitmap != null) {
             onOriginalReady()
@@ -419,16 +446,30 @@ internal fun ZoomablePhotoPage(
 
         // Open BitmapRegionDecoder first (~15ms) so 1:1 zooming works immediately
         if (regionSession == null) {
-            val opened = withContext(Dispatchers.IO) {
-                OriginalRegionDecoderSession.open(cachedFile)
-            }
-            if (opened != null) {
-                regionSession = opened
-                if (opened.displayWidth > 0 && opened.displayHeight > 0) {
-                    imageAspectRatio = opened.displayWidth.toFloat() / opened.displayHeight.toFloat()
+            var pendingSession: OriginalRegionDecoderSession? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val session = OriginalRegionDecoderSession.open(cachedFile)
+                    if (session != null) {
+                        if (isActive) {
+                            pendingSession = session
+                        } else {
+                            session.close()
+                        }
+                    }
                 }
-                decodedAny = true
-                onOriginalReady()
+                val opened = pendingSession
+                if (opened != null && isActive && regionSession == null) {
+                    pendingSession = null
+                    regionSession = opened
+                    if (opened.displayWidth > 0 && opened.displayHeight > 0) {
+                        imageAspectRatio = opened.displayWidth.toFloat() / opened.displayHeight.toFloat()
+                    }
+                    decodedAny = true
+                    onOriginalReady()
+                }
+            } finally {
+                pendingSession?.close()
             }
         } else {
             decodedAny = true
@@ -455,12 +496,25 @@ internal fun ZoomablePhotoPage(
             if (cachedFile.absolutePath.startsWith(context.cacheDir.absolutePath)) {
                 runCatching { cachedFile.delete() }
             }
-            onOriginalFailed("原图解码失败")
+            onOriginalFailed(context.getString(com.cardpick.app.R.string.original_decode_failed))
         }
     }
 
-    DisposableEffect(photo.key) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(photo.key, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                regionSession?.close()
+                regionSession = null
+                regionTile = null
+                originalBaseBitmap = null
+            } else if (event == Lifecycle.Event.ON_START && regionSession == null && originalBaseBitmap == null) {
+                lifecycleReloadToken += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             regionSession?.close()
             regionSession = null
             regionTile = null
@@ -577,28 +631,42 @@ internal fun ZoomablePhotoPage(
         }
     }
 
-    var focusOverlayAlpha by remember(photo.key) { mutableFloatStateOf(0f) }
+    val focusAlphaRef = remember(photo.key) { FloatArray(1) }
     val minFocusBoxPx = with(density) { 18.dp.toPx() }
     val maxFocusBoxPx = with(density) { 44.dp.toPx() }
     val defaultFocusBoxPx = with(density) { 26.dp.toPx() }
     val minFocusTouchPx = with(density) { 48.dp.toPx() }
 
-    val projectedFocusBox = photoMetadata?.focusPoint?.let { fp ->
-        projectFocusPointToScreen(
-            focusPoint = fp,
-            containerSize = containerSize,
-            imageAspectRatio = imageAspectRatio,
-            rotT = rotationProgress.value,
-            scale = scale,
-            offset = offset,
-            minBoxPx = minFocusBoxPx,
-            maxBoxPx = maxFocusBoxPx,
-            defaultBoxPx = defaultFocusBoxPx
-        )
+    // Lazy provider evaluated ONLY in FocusPointOverlay draw phase or onTap event -> 0 recompositions on zoom/pan/rotate
+    val projectedFocusBoxProvider: () -> ProjectedFocusBox? = remember(
+        photoMetadata?.focusPoint,
+        containerSize,
+        imageAspectRatio,
+        minFocusBoxPx,
+        maxFocusBoxPx,
+        defaultFocusBoxPx
+    ) {
+        val fp = photoMetadata?.focusPoint
+        if (fp == null) {
+            { null }
+        } else {
+            {
+                projectFocusPointToScreen(
+                    focusPoint = fp,
+                    containerSize = containerSize,
+                    imageAspectRatio = imageAspectRatio,
+                    rotT = rotationProgress.value,
+                    scale = scale,
+                    offset = offset,
+                    minBoxPx = minFocusBoxPx,
+                    maxBoxPx = maxFocusBoxPx,
+                    defaultBoxPx = defaultFocusBoxPx
+                )
+            }
+        }
     }
 
-    val latestProjectedFocus by rememberUpdatedState(projectedFocusBox)
-    val latestFocusAlpha by rememberUpdatedState(focusOverlayAlpha)
+    val latestProjectedFocusProvider by rememberUpdatedState(projectedFocusBoxProvider)
     val latestFocusMode by rememberUpdatedState(focusPointDisplayMode)
     val latestMetadata by rememberUpdatedState(photoMetadata)
     val latestWantOriginal by rememberUpdatedState(wantOriginal)
@@ -724,11 +792,11 @@ internal fun ZoomablePhotoPage(
             .pointerInput(photo.key, effectiveAspect) {
                 detectTapGestures(
                     onTap = { tapPosition ->
-                        val box = latestProjectedFocus
+                        val box = latestProjectedFocusProvider()
                         val canTapFocus = latestFocusMode != FocusPointDisplayMode.OFF &&
                             !latestSuppressFocus &&
                             scale <= 1.05f &&
-                            latestFocusAlpha > 0.06f &&
+                            focusAlphaRef[0] > 0.06f &&
                             box != null &&
                             box.expandedHitRect(minFocusTouchPx).contains(tapPosition)
 
@@ -771,7 +839,7 @@ internal fun ZoomablePhotoPage(
                         } else {
                             Offset.Zero
                         }
-                        if (zoomingIn && !wantOriginal) {
+                        if (zoomingIn && !latestWantOriginal) {
                             onRequestOriginal()
                         }
 
@@ -822,7 +890,7 @@ internal fun ZoomablePhotoPage(
                                     animJob?.cancel()
                                     isAnimating = false
                                 }
-                                if (!wantOriginal) {
+                                if (!latestWantOriginal) {
                                     onRequestOriginal()
                                 }
                                 wasMultiTouch = true
@@ -891,9 +959,6 @@ internal fun ZoomablePhotoPage(
         } else {
             1f
         }
-        val rotT = rotationProgress.value.coerceIn(0f, 1f)
-        val currentRotateFillScale = lerpFloat(1f, targetRotateFillScale, rotT)
-        val currentRotDeg = 90f * rotT
 
         val previewBoxMod = if (containerSize.width > 0 && containerSize.height > 0 &&
             unrotatedFitted.width > 1f && unrotatedFitted.height > 1f
@@ -908,7 +973,11 @@ internal fun ZoomablePhotoPage(
             Modifier.fillMaxSize()
         }
 
+        // All frame-rate transform reads (rotationProgress, scale, offset) live strictly in graphicsLayer
         val transformMod = previewBoxMod.graphicsLayer {
+            val rotT = rotationProgress.value.coerceIn(0f, 1f)
+            val currentRotateFillScale = lerpFloat(1f, targetRotateFillScale, rotT)
+            val currentRotDeg = 90f * rotT
             scaleX = scale * currentRotateFillScale
             scaleY = scale * currentRotateFillScale
             rotationZ = currentRotDeg
@@ -938,12 +1007,22 @@ internal fun ZoomablePhotoPage(
             abs(previewIntrinsicAspect - imageAspectRatio) / imageAspectRatio < 0.03f
         ) ContentScale.FillBounds else ContentScale.Crop
 
-        // Layer 0: Instant already-cached GRID_THUMB fallback pinned to exact unrotatedFitted frame
-        AsyncImage(
-            model = ImageRequest.Builder(context)
+        val thumbRequest = remember(context, photo.key, photo.lastModified) {
+            ImageRequest.Builder(context)
                 .data(OtgThumbRequest(photo, OtgImageQuality.GRID_THUMB))
                 .crossfade(false)
-                .build(),
+                .build()
+        }
+        val previewRequest = remember(context, photo.key, photo.lastModified) {
+            ImageRequest.Builder(context)
+                .data(OtgThumbRequest(photo, OtgImageQuality.FULL_PREVIEW))
+                .crossfade(false)
+                .build()
+        }
+
+        // Layer 0: Instant already-cached GRID_THUMB fallback pinned to exact unrotatedFitted frame
+        AsyncImage(
+            model = thumbRequest,
             imageLoader = activeLoader,
             contentDescription = null,
             contentScale = thumbScale,
@@ -956,6 +1035,7 @@ internal fun ZoomablePhotoPage(
                         imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
                     }
                 }
+                notifyFirstFrameReady()
             },
             modifier = transformMod
         )
@@ -963,10 +1043,7 @@ internal fun ZoomablePhotoPage(
         // Layer 1: Urgent-priority 1616x1080 MPF HD preview pinned to exact unrotatedFitted frame
         // (FillBounds matches Canvas drawDestRect 1:1 -> 0.0px shift on both horizontal & vertical axes)
         AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(OtgThumbRequest(photo, OtgImageQuality.FULL_PREVIEW))
-                .crossfade(false)
-                .build(),
+            model = previewRequest,
             imageLoader = activeLoader,
             contentDescription = photo.name,
             contentScale = previewScale,
@@ -979,6 +1056,7 @@ internal fun ZoomablePhotoPage(
                         imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
                     }
                 }
+                notifyFirstFrameReady()
             },
             modifier = transformMod
         )
@@ -1047,8 +1125,8 @@ internal fun ZoomablePhotoPage(
             isZoomed = isZoomedForPager,
             suppressOverlay = suppressFocusOverlay,
             chromeRevealToken = chromeRevealToken,
-            projectedBox = projectedFocusBox,
-            onOverlayAlphaChanged = { a -> focusOverlayAlpha = a }
+            projectedBoxProvider = projectedFocusBoxProvider,
+            overlayAlphaRef = focusAlphaRef
         )
     }
 }

@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -16,8 +16,8 @@ android {
         applicationId = "com.cardpick.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 36
-        versionName = "2.6.1"
+        versionCode = 37
+        versionName = "2.7.0"
 
         ndk {
             abiFilters += "arm64-v8a"

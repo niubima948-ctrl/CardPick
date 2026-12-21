@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -224,7 +226,7 @@ object UsbDirectDriveManager {
             releaseSessionSafely("re-mount")
 
             val opened = UsbBotBlockDevice.open(usbManager, target)
-                ?: return UsbMountResult.Failed("无法接管 USB 读卡器或未检测到就绪存储卡")
+                ?: return UsbMountResult.Failed(AppStrings.get(R.string.usb_err_mount_failed, "无法接管 USB 读卡器或未检测到存储卡"))
 
             var activeDev = opened.first
             val lunCandidates = opened.second
@@ -251,14 +253,14 @@ object UsbDirectDriveManager {
 
             if (bestDev == null || bestFs == null) {
                 activeDev.close()
-                return UsbMountResult.Failed("暂不支持该存储卡文件系统（需 exFAT 或 FAT32）")
+                return UsbMountResult.Failed(AppStrings.get(R.string.usb_err_unsupported_fs, "暂不支持该存储卡格式（需 exFAT 或 FAT32）"))
             }
 
             activeDev = bestDev
             val volLabel = runCatching { bestFs.volumeLabel }.getOrNull()
                 ?.takeIf { it.isNotBlank() && !it.equals("disk", ignoreCase = true) && !it.equals("NO NAME", ignoreCase = true) }
             val devLabel = target.displayName
-            val finalLabel = "${volLabel ?: devLabel} · USB 直连"
+            val finalLabel = AppStrings.get(R.string.usb_label_direct_suffix, "%1\$s · USB 直连", volLabel ?: devLabel)
 
             val newVolumeId = bestFs.volumeSerialNumber.ifBlank { finalLabel }
             val preserveSessionId = shouldPreserveSessionIdOnReclaim(

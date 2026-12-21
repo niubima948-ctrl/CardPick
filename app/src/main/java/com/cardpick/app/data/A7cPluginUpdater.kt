@@ -1,5 +1,6 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -49,11 +50,27 @@ data class A7cModVersionComparison(
     val isUpToDate: Boolean
 )
 
+data class A7cOptionalModEntry(
+    val fileName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val isSoftSkin: Boolean = A7cPluginProtocol.isSoftSkinMod(fileName)
+)
+
+data class ExtractedOptionalMod(
+    val fileName: String,
+    val bytes: ByteArray,
+    val sha256: String,
+    val isSoftSkin: Boolean = A7cPluginProtocol.isSoftSkinMod(fileName)
+)
+
 data class A7cRemoteRelease(
     val tagName: String,
     val title: String,
     val coreModsAsset: A7cRemoteAsset,
-    val optionalSoftSkinAsset: A7cRemoteAsset? = null,
+    val optionalModsAsset: A7cRemoteAsset? = null,
+    val optionalModEntries: List<A7cOptionalModEntry> = emptyList(),
+    val preferEnglishPackage: Boolean = false,
     val zvcPackAssets: List<A7cRemoteAsset> = emptyList(),
     val sourceLabel: String = "",
     val checksumSourceLabel: String = "",
@@ -63,6 +80,8 @@ data class A7cRemoteRelease(
     val isSdBootPreloaded: Boolean = false,
     val sdBootDownloadSourceLabel: String = ""
 ) {
+    val optionalSoftSkinAsset: A7cRemoteAsset?
+        get() = optionalModsAsset
     /**
      * Combined list of online ZVC look packs:
      * 1. Official built-in ZVC packs inside `sd-boot.zip` (e.g. `a7c_extra_11.bin`), when preloaded
@@ -75,7 +94,7 @@ data class A7cRemoteRelease(
                 A7cOnlineZvcPack(
                     id = "builtin:${entry.fileName}",
                     displayName = entry.fileName.removeSuffix(".bin"),
-                    description = "官方随包扩展滤镜（$tagName 内置）",
+                    description = AppStrings.get(R.string.updater_builtin_pack_desc, "官方随包扩展滤镜（%1\$s 内置）", tagName),
                     isBuiltinFromSdBoot = true,
                     remoteAsset = coreModsAsset,
                     knownFileNames = listOf(entry.fileName),
@@ -92,7 +111,7 @@ data class A7cRemoteRelease(
                 A7cOnlineZvcPack(
                     id = "asset:${asset.name}",
                     displayName = cleanTitle,
-                    description = "官方在线滤镜包（${asset.name}）",
+                    description = AppStrings.get(R.string.updater_online_pack_desc, "官方在线滤镜包（%1\$s）", asset.name),
                     isBuiltinFromSdBoot = false,
                     remoteAsset = asset,
                     knownFileNames = emptyList(),
@@ -146,8 +165,12 @@ object A7cPluginUpdateParser {
         return "https://github.com/$REPO_OWNER/$REPO_NAME/releases/download/$tag/$fileName"
     }
 
+    fun officialGithubSourceLabel(): String {
+        return AppStrings.get(R.string.updater_source_official, OFFICIAL_GITHUB_SOURCE_LABEL)
+    }
+
     fun isOfficialGithubSource(sourceLabel: String): Boolean {
-        return sourceLabel == OFFICIAL_GITHUB_SOURCE_LABEL
+        return sourceLabel == OFFICIAL_GITHUB_SOURCE_LABEL || sourceLabel == officialGithubSourceLabel()
     }
 
     fun normalizeMirrorPrefix(raw: String?): String? {
@@ -172,13 +195,13 @@ object A7cPluginUpdateParser {
     fun buildCandidateUrls(rawGithubUrl: String, customMirrorPrefix: String = ""): List<Pair<String, String>> {
         val result = LinkedHashMap<String, String>()
         normalizeMirrorPrefix(customMirrorPrefix)?.let { prefix ->
-            result["$prefix$rawGithubUrl"] = "自定义加速源"
+            result["$prefix$rawGithubUrl"] = AppStrings.get(R.string.updater_source_custom, "自定义加速源")
         }
         for (prefix in DEFAULT_MIRROR_PREFIXES) {
             val host = prefix.removePrefix("https://").removePrefix("http://").trimEnd('/')
-            result.putIfAbsent("$prefix$rawGithubUrl", "国内加速 ($host)")
+            result.putIfAbsent("$prefix$rawGithubUrl", AppStrings.get(R.string.updater_source_mirror, "国内加速 (%1\$s)", host))
         }
-        result.putIfAbsent(rawGithubUrl, OFFICIAL_GITHUB_SOURCE_LABEL)
+        result.putIfAbsent(rawGithubUrl, officialGithubSourceLabel())
         return result.entries.map { it.key to it.value }
     }
 
@@ -190,13 +213,13 @@ object A7cPluginUpdateParser {
      */
     fun buildOfficialFirstUrls(rawGithubUrl: String, customMirrorPrefix: String = ""): List<Pair<String, String>> {
         val result = LinkedHashMap<String, String>()
-        result[rawGithubUrl] = OFFICIAL_GITHUB_SOURCE_LABEL
+        result[rawGithubUrl] = officialGithubSourceLabel()
         normalizeMirrorPrefix(customMirrorPrefix)?.let { prefix ->
-            result.putIfAbsent("$prefix$rawGithubUrl", "自定义加速源")
+            result.putIfAbsent("$prefix$rawGithubUrl", AppStrings.get(R.string.updater_source_custom, "自定义加速源"))
         }
         for (prefix in DEFAULT_MIRROR_PREFIXES) {
             val host = prefix.removePrefix("https://").removePrefix("http://").trimEnd('/')
-            result.putIfAbsent("$prefix$rawGithubUrl", "国内加速 ($host)")
+            result.putIfAbsent("$prefix$rawGithubUrl", AppStrings.get(R.string.updater_source_mirror, "国内加速 (%1\$s)", host))
         }
         return result.entries.map { it.key to it.value }
     }
@@ -265,27 +288,64 @@ object A7cPluginUpdateParser {
     }
 
     /**
-     * Prioritizes full `sd-boot.zip` (only ~263 KiB, includes `MenuTouchFull.mod` + `LookPicker.mod`
-     * + `MANIFEST.sha256` + built-in `ZVC/` `.bin` packs), falling back to legacy `new-mods-only.zip`.
+     * Prioritizes full `sd-boot.zip` (or `sd-boot-en.zip` when [preferEnglish] is true),
+     * falling back to legacy `new-mods-only.zip` and non-optional `mods` archives.
      */
-    fun selectCoreModsAssetName(assetNames: Collection<String>): String? {
-        return assetNames.firstOrNull { name ->
+    fun selectCoreModsAssetName(
+        assetNames: Collection<String>,
+        preferEnglish: Boolean = false
+    ): String? {
+        fun isEnglishAsset(name: String): Boolean {
+            val lower = name.lowercase()
+            return lower.endsWith("-en.zip") || lower.endsWith("_en.zip") || lower.contains("-en.")
+        }
+
+        fun pickByLanguage(candidates: List<String>): String? {
+            if (candidates.isEmpty()) return null
+            val preferred = candidates.firstOrNull {
+                if (preferEnglish) isEnglishAsset(it) else !isEnglishAsset(it)
+            }
+            return preferred ?: candidates.first()
+        }
+
+        val sdBootCandidates = assetNames.filter { name ->
             val lower = name.lowercase()
             lower.endsWith(".zip") && lower.contains("sd-boot")
-        } ?: assetNames.firstOrNull { name ->
+        }
+        pickByLanguage(sdBootCandidates)?.let { return it }
+
+        val newModsCandidates = assetNames.filter { name ->
             val lower = name.lowercase()
             lower.endsWith(".zip") && lower.contains("new-mods-only")
-        } ?: assetNames.firstOrNull { name ->
+        }
+        pickByLanguage(newModsCandidates)?.let { return it }
+
+        val genericModsCandidates = assetNames.filter { name ->
             val lower = name.lowercase()
             lower.endsWith(".zip") && lower.contains("mods") && !lower.contains("optional")
+        }
+        return pickByLanguage(genericModsCandidates)
+    }
+
+    /**
+     * Discovers unified optional mod packs (`*-optional-mods.zip` introduced in v1.0+),
+     * with fallback to legacy `*-optional-soft-skin.zip`.
+     */
+    fun selectOptionalModsAssetName(assetNames: Collection<String>): String? {
+        return assetNames.firstOrNull { name ->
+            val lower = name.lowercase()
+            lower.endsWith(".zip") && lower.contains("optional-mods")
+        } ?: assetNames.firstOrNull { name ->
+            val lower = name.lowercase()
+            lower.endsWith(".zip") && lower.contains("optional") && !lower.contains("zvc")
+        } ?: assetNames.firstOrNull { name ->
+            val lower = name.lowercase()
+            lower.endsWith(".zip") && lower.contains("soft-skin")
         }
     }
 
     fun selectOptionalSoftSkinAssetName(assetNames: Collection<String>): String? {
-        return assetNames.firstOrNull { name ->
-            val lower = name.lowercase()
-            lower.endsWith(".zip") && lower.contains("soft-skin")
-        }
+        return selectOptionalModsAssetName(assetNames)
     }
 
     /**
@@ -397,6 +457,81 @@ object A7cPluginUpdateParser {
     }
 
     /**
+     * Safely extracts `.mod` files from a unified optional-mods zip archive (e.g.
+     * `a7c-open-plugin-v1.0-optional-mods.zip` or legacy `optional-soft-skin.zip`) in memory.
+     *
+     * Resolves duplicate filenames across language directories (`zh/` vs `en/` vs neutral)
+     * according to [preferEnglish], while enforcing Zip-Slip blocking and SMOD v1/v2 validation.
+     */
+    fun extractOptionalModsPackage(
+        zipBytes: ByteArray,
+        preferEnglish: Boolean = false
+    ): Result<List<ExtractedOptionalMod>> {
+        return runCatching {
+            val bestByLower = LinkedHashMap<String, Pair<Int, ExtractedOptionalMod>>()
+            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    try {
+                        if (entry.isDirectory) continue
+                        val rawEntryName = entry.name.replace('\\', '/')
+                        val segments = rawEntryName.split('/').filter { it.isNotEmpty() }
+                        if (segments.any { it == ".." }) {
+                            throw IOException("检测到非法压缩包路径：$rawEntryName")
+                        }
+                        val baseName = segments.lastOrNull().orEmpty()
+                        if (baseName.isEmpty() || baseName.startsWith(".") || !baseName.lowercase().endsWith(".mod")) {
+                            continue
+                        }
+                        val validName = A7cPluginProtocol.validateModFileName(baseName).getOrElse {
+                            throw IOException("无效的插件文件名：$baseName")
+                        }
+                        val modBytes = readZipEntryBounded(zis, MAX_SINGLE_MOD_BYTES, validName)
+                        A7cPluginProtocol.validateSmodContent(modBytes, validName).getOrThrow()
+
+                        val dirSegments = segments.dropLast(1).map { it.lowercase() }
+                        val langBucket = when {
+                            dirSegments.any { it == "zh" || it == "zh-cn" || it == "zh_cn" || it == "cn" } -> "zh"
+                            dirSegments.any { it == "en" || it == "en-us" || it == "en_us" } -> "en"
+                            else -> null
+                        }
+                        val priority = if (preferEnglish) {
+                            when (langBucket) {
+                                "en" -> 3
+                                null -> 2
+                                else -> 1
+                            }
+                        } else {
+                            when (langBucket) {
+                                "zh" -> 3
+                                null -> 2
+                                else -> 1
+                            }
+                        }
+                        val key = validName.lowercase()
+                        val existing = bestByLower[key]
+                        if (existing == null || priority > existing.first) {
+                            bestByLower[key] = priority to ExtractedOptionalMod(
+                                fileName = validName,
+                                bytes = modBytes,
+                                sha256 = sha256Hex(modBytes)
+                            )
+                        }
+                    } finally {
+                        zis.closeEntry()
+                    }
+                }
+            }
+            if (bestByLower.isEmpty()) {
+                throw IOException("可选插件包内未找到任何有效的 .mod 插件文件")
+            }
+            bestByLower.values
+                .map { it.second }
+                .sortedBy { it.fileName.lowercase() }
+        }
+    }
+
+    /**
      * Safely extracts `.mod` files from a standalone/optional mod zip archive (e.g. `optional-soft-skin.zip`
      * or legacy `new-mods-only.zip`) in memory, enforcing Zip-Slip and SMOD v1/v2 validation.
      */
@@ -474,27 +609,59 @@ object A7cPluginUpdateParser {
     /**
      * Compares installed SD card `mods/` `.mod` SHA-256 digests against the latest release manifest.
      * Separately identifies optional `SoftSkinMenu.mod` when present on card but not selected in this update,
-     * avoiding misleading users into deleting it accidentally.
+     * and avoids flagging known optional modules (such as `OpenGate32.mod`) as obsolete legacy files.
      */
     fun compareInstalledMods(
         cardMods: List<PluginFileEntry>,
         remoteModSha256: Map<String, String>,
         includeOptionalSoftSkin: Boolean = false,
-        optionalSoftSkinSha256: String? = null
+        optionalSoftSkinSha256: String? = null,
+        selectedOptionalModNames: Set<String> = emptySet(),
+        remoteOptionalModSha256: Map<String, String> = emptyMap(),
+        knownOptionalModNames: Set<String> = emptySet()
     ): A7cModVersionComparison {
         val cardByLower = cardMods.associateBy { it.name.lowercase() }
         val targetMap = LinkedHashMap<String, String?>()
         for ((name, sha) in remoteModSha256) {
             targetMap[name] = sha.lowercase()
         }
+
+        val optionalShaByLower = LinkedHashMap<String, Pair<String, String>>()
+        for ((name, sha) in remoteOptionalModSha256) {
+            optionalShaByLower[name.lowercase()] = name to sha.lowercase()
+        }
+
+        val effectiveSelectedLower = LinkedHashSet<String>()
+        selectedOptionalModNames.forEach { effectiveSelectedLower.add(it.trim().lowercase()) }
         if (includeOptionalSoftSkin) {
-            val existingSoftKey = targetMap.keys.firstOrNull { A7cPluginProtocol.isSoftSkinMod(it) }
-            if (existingSoftKey == null) {
-                targetMap[A7cPluginProtocol.SOFT_SKIN_MOD_NAME] = optionalSoftSkinSha256?.lowercase()
-            }
+            effectiveSelectedLower.add(A7cPluginProtocol.SOFT_SKIN_MOD_NAME.lowercase())
+        }
+
+        for (selLower in effectiveSelectedLower) {
+            val alreadyTargeted = targetMap.keys.any { it.lowercase() == selLower }
+            if (alreadyTargeted) continue
+            val optEntry = optionalShaByLower[selLower]
+            val targetName = optEntry?.first
+                ?: selectedOptionalModNames.firstOrNull { it.trim().lowercase() == selLower }
+                ?: if (selLower == A7cPluginProtocol.SOFT_SKIN_MOD_NAME.lowercase()) {
+                    A7cPluginProtocol.SOFT_SKIN_MOD_NAME
+                } else {
+                    selLower
+                }
+            val expectedSha = optEntry?.second
+                ?: if (selLower == A7cPluginProtocol.SOFT_SKIN_MOD_NAME.lowercase()) {
+                    optionalSoftSkinSha256?.lowercase()
+                } else {
+                    null
+                }
+            targetMap[targetName] = expectedSha
         }
 
         val targetLowerSet = targetMap.keys.map { it.lowercase() }.toSet()
+        val knownOptionalLower = (knownOptionalModNames + remoteOptionalModSha256.keys)
+            .map { it.trim().lowercase() }
+            .toSet()
+
         val updatesNeeded = mutableListOf<String>()
         val upToDate = mutableListOf<String>()
 
@@ -517,6 +684,9 @@ object A7cPluginUpdateParser {
             if (A7cPluginProtocol.isProtectedCoreMod(cardMod.name)) continue
             if (A7cPluginProtocol.isSoftSkinMod(cardMod.name)) {
                 optionalSoftSkinOnCard = true
+            } else if (lower in knownOptionalLower) {
+                // Keep known optional add-on modules (e.g. OpenGate32.mod) out of obsolete cleanup list
+                continue
             } else {
                 obsoleteExtra.add(cardMod.name)
             }
@@ -585,11 +755,22 @@ object A7cPluginUpdater {
         val downloadSourceLabel: String
     )
 
+    private data class CachedOptionalMods(
+        val tagName: String,
+        val assetSha256: String,
+        val preferEnglish: Boolean,
+        val mods: List<ExtractedOptionalMod>,
+        val downloadSourceLabel: String
+    )
+
     @Volatile
     private var lastWorkingMirrorLabel: String? = null
 
     @Volatile
     private var cachedSdBoot: CachedSdBoot? = null
+
+    @Volatile
+    private var cachedOptionalMods: CachedOptionalMods? = null
 
     private fun prioritizeWorkingCandidate(candidates: List<Pair<String, String>>): List<Pair<String, String>> {
         val preferred = lastWorkingMirrorLabel ?: return candidates
@@ -601,7 +782,10 @@ object A7cPluginUpdater {
         }
     }
 
-    suspend fun fetchLatestRelease(customMirrorPrefix: String = ""): Result<A7cRemoteRelease> =
+    suspend fun fetchLatestRelease(
+        customMirrorPrefix: String = "",
+        preferEnglish: Boolean = !AppStrings.isZh()
+    ): Result<A7cRemoteRelease> =
         withContext(Dispatchers.IO) {
             runCatching {
                 // Step 1: releases.atom (official first, fallback mirrors if blocked/timeout)
@@ -609,8 +793,8 @@ object A7cPluginUpdater {
                     rawGithubUrl = A7cPluginUpdateParser.RELEASES_ATOM_URL,
                     customMirrorPrefix = customMirrorPrefix
                 )
-                val (atomBytes, atomSource) = fetchFirstInStrictOrder(atomCandidates)
-                    ?: throw IOException("无法连接 GitHub 及国内加速节点，请检查网络或在设置中自定义加速源")
+                val (atomBytes, atomSource, _) = fetchFirstInStrictOrder(atomCandidates)
+                    ?: throw IOException(AppStrings.get(R.string.updater_err_network, "无法连接 GitHub 及加速节点，请检查网络或在设置中自定义加速源"))
 
                 val (tag, title) = A7cPluginUpdateParser.parseLatestTagFromReleasesAtom(
                     atomBytes.toString(Charsets.UTF_8)
@@ -622,16 +806,16 @@ object A7cPluginUpdater {
                     rawGithubUrl = shaUrl,
                     customMirrorPrefix = customMirrorPrefix
                 )
-                val (shaBytes, shaSource) = fetchFirstInStrictOrder(shaCandidates)
+                val (shaBytes, shaSource, shaMatchedUrl) = fetchFirstInStrictOrder(shaCandidates)
                     ?: throw IOException("无法获取 $tag 的 SHA256SUMS.txt 校验清单")
 
                 val sums = A7cPluginUpdateParser.parseSha256Sums(shaBytes.toString(Charsets.UTF_8))
-                val coreName = A7cPluginUpdateParser.selectCoreModsAssetName(sums.keys)
+                val coreName = A7cPluginUpdateParser.selectCoreModsAssetName(sums.keys, preferEnglish = preferEnglish)
                     ?: throw IOException("版本 $tag 中未找到 sd-boot.zip 升级包")
                 val coreSha = sums[coreName]
                     ?: throw IOException("缺少 $coreName 的 SHA-256 校验值")
 
-                val optionalName = A7cPluginUpdateParser.selectOptionalSoftSkinAssetName(sums.keys)
+                val optionalName = A7cPluginUpdateParser.selectOptionalModsAssetName(sums.keys)
                 val optionalAsset = optionalName?.let { opt ->
                     sums[opt]?.let { optSha ->
                         A7cRemoteAsset(
@@ -652,7 +836,7 @@ object A7cPluginUpdater {
                     }
                 }
 
-                val isOfficial = A7cPluginUpdateParser.isOfficialGithubSource(shaSource)
+                val isOfficial = shaMatchedUrl == shaUrl
                 val baseRelease = A7cRemoteRelease(
                     tagName = tag,
                     title = title,
@@ -661,27 +845,39 @@ object A7cPluginUpdater {
                         downloadUrl = A7cPluginUpdateParser.releaseDownloadUrl(tag, coreName),
                         sha256 = coreSha
                     ),
-                    optionalSoftSkinAsset = optionalAsset,
+                    optionalModsAsset = optionalAsset,
+                    preferEnglishPackage = preferEnglish,
                     zvcPackAssets = zvcPackAssets,
                     sourceLabel = shaSource.ifBlank { atomSource },
                     checksumSourceLabel = shaSource,
                     isChecksumFromOfficialGitHub = isOfficial
                 )
 
-                // Reuse in-memory preloaded cache if same tag & sha256
+                // Reuse in-memory preloaded caches if same tag, sha256 & language preference
                 val cached = cachedSdBoot
-                if (cached != null && cached.tagName == tag && cached.assetSha256 == coreSha) {
+                val withCore = if (cached != null && cached.tagName == tag && cached.assetSha256 == coreSha) {
                     applyPreloadedSdBoot(baseRelease, cached.extracted, cached.downloadSourceLabel)
                 } else {
                     baseRelease
+                }
+                val optCached = cachedOptionalMods
+                if (optionalAsset != null &&
+                    optCached != null &&
+                    optCached.tagName == tag &&
+                    optCached.assetSha256 == optionalAsset.sha256 &&
+                    optCached.preferEnglish == preferEnglish
+                ) {
+                    applyPreloadedOptionalMods(withCore, optCached.mods)
+                } else {
+                    withCore
                 }
             }
         }
 
     /**
-     * Downloads, verifies SHA-256, and extracts `*-sd-boot.zip` (~263 KiB) into memory cache so
-     * CardPick can immediately compare per-file SHA-256 against SD card `mods/` and surface built-in
-     * ZVC packs without re-downloading when the user taps Update.
+     * Downloads, verifies SHA-256, and extracts `*-sd-boot.zip` (and best-effort `*-optional-mods.zip`,
+     * ~15 KiB) into memory cache so CardPick can immediately compare per-file SHA-256 against SD card
+     * `mods/`, list optional add-ons, and surface built-in ZVC packs without re-downloading.
      */
     suspend fun preloadAndVerifySdBootPackage(
         release: A7cRemoteRelease,
@@ -690,51 +886,88 @@ object A7cPluginUpdater {
     ): Result<A7cRemoteRelease> = withContext(Dispatchers.IO) {
         runCatching {
             val cached = cachedSdBoot
-            if (cached != null &&
+            val withCore = if (cached != null &&
                 cached.tagName == release.tagName &&
                 cached.assetSha256 == release.coreModsAsset.sha256
             ) {
-                return@runCatching applyPreloadedSdBoot(
+                applyPreloadedSdBoot(
                     release,
                     cached.extracted,
                     cached.downloadSourceLabel
                 )
-            }
-
-            val asset = release.coreModsAsset
-            onProgress("正在拉取并校验 ${asset.name}…")
-            val candidates = A7cPluginUpdateParser.buildCandidateUrls(
-                rawGithubUrl = asset.downloadUrl,
-                customMirrorPrefix = customMirrorPrefix
-            )
-            val (zipBytes, source) = fetchFirstVerified(candidates, asset.sha256)
-                ?: throw IOException("下载或校验 ${asset.name} 失败，所有节点均未通过 SHA-256 校验")
-
-            val extracted = if (asset.name.lowercase().contains("sd-boot")) {
-                A7cPluginUpdateParser.extractSdBootPackage(zipBytes).getOrThrow()
             } else {
-                val legacyMods = A7cPluginUpdateParser.extractModEntriesFromZip(zipBytes).getOrThrow()
-                val shaMap = legacyMods.associate { (name, bytes) -> name to A7cPluginUpdateParser.sha256Hex(bytes) }
-                ExtractedSdBootPackage(
-                    modFiles = legacyMods,
-                    manifestModSha256 = shaMap,
-                    builtinZvcFiles = emptyList()
+                val asset = release.coreModsAsset
+                onProgress(AppStrings.get(R.string.updater_prog_fetching, "正在拉取并校验 %1\$s…", asset.name))
+                val candidates = A7cPluginUpdateParser.buildCandidateUrls(
+                    rawGithubUrl = asset.downloadUrl,
+                    customMirrorPrefix = customMirrorPrefix
                 )
+                val (zipBytes, source) = fetchFirstVerified(candidates, asset.sha256)
+                    ?: throw IOException(AppStrings.get(R.string.updater_err_sha_failed, "下载或校验 %1\$s 失败，所有节点均未通过校验", asset.name))
+
+                val extracted = if (asset.name.lowercase().contains("sd-boot")) {
+                    A7cPluginUpdateParser.extractSdBootPackage(zipBytes).getOrThrow()
+                } else {
+                    val legacyMods = A7cPluginUpdateParser.extractModEntriesFromZip(zipBytes).getOrThrow()
+                    val shaMap = legacyMods.associate { (name, bytes) -> name to A7cPluginUpdateParser.sha256Hex(bytes) }
+                    ExtractedSdBootPackage(
+                        modFiles = legacyMods,
+                        manifestModSha256 = shaMap,
+                        builtinZvcFiles = emptyList()
+                    )
+                }
+
+                cachedSdBoot = CachedSdBoot(
+                    tagName = release.tagName,
+                    assetSha256 = asset.sha256,
+                    extracted = extracted,
+                    downloadSourceLabel = source
+                )
+                applyPreloadedSdBoot(release, extracted, source)
             }
 
-            cachedSdBoot = CachedSdBoot(
-                tagName = release.tagName,
-                assetSha256 = asset.sha256,
-                extracted = extracted,
-                downloadSourceLabel = source
-            )
-            applyPreloadedSdBoot(release, extracted, source)
+            // Best-effort preload unified optional-mods.zip (~15 KiB) so checkboxes show every available add-on
+            val optAsset = withCore.optionalModsAsset ?: return@runCatching withCore
+            val optCached = cachedOptionalMods
+            if (optCached != null &&
+                optCached.tagName == withCore.tagName &&
+                optCached.assetSha256 == optAsset.sha256 &&
+                optCached.preferEnglish == withCore.preferEnglishPackage
+            ) {
+                return@runCatching applyPreloadedOptionalMods(withCore, optCached.mods)
+            }
+
+            val loadedOpt = runCatching {
+                val optCandidates = A7cPluginUpdateParser.buildCandidateUrls(
+                    rawGithubUrl = optAsset.downloadUrl,
+                    customMirrorPrefix = customMirrorPrefix
+                )
+                val (optBytes, optSource) = fetchFirstVerified(optCandidates, optAsset.sha256) ?: return@runCatching null
+                val optMods = A7cPluginUpdateParser.extractOptionalModsPackage(
+                    zipBytes = optBytes,
+                    preferEnglish = withCore.preferEnglishPackage
+                ).getOrNull() ?: return@runCatching null
+                cachedOptionalMods = CachedOptionalMods(
+                    tagName = withCore.tagName,
+                    assetSha256 = optAsset.sha256,
+                    preferEnglish = withCore.preferEnglishPackage,
+                    mods = optMods,
+                    downloadSourceLabel = optSource
+                )
+                optMods
+            }.getOrNull()
+
+            if (loadedOpt != null) {
+                applyPreloadedOptionalMods(withCore, loadedOpt)
+            } else {
+                withCore
+            }
         }
     }
 
     suspend fun downloadAndVerifyModPackages(
         release: A7cRemoteRelease,
-        includeOptionalSoftSkin: Boolean,
+        selectedOptionalModNames: Set<String> = emptySet(),
         customMirrorPrefix: String = "",
         onProgress: (String) -> Unit = {}
     ): Result<DownloadedModBundle> = withContext(Dispatchers.IO) {
@@ -755,21 +988,53 @@ object A7cPluginUpdater {
             }
             var lastSource = coreBundle.downloadSourceLabel
 
-            // 2. Optionally fetch & verify SoftSkinMenu.mod
-            if (includeOptionalSoftSkin && release.optionalSoftSkinAsset != null) {
-                val optAsset = release.optionalSoftSkinAsset
-                onProgress("正在下载 ${optAsset.name}…")
-                val candidates = A7cPluginUpdateParser.buildCandidateUrls(
-                    rawGithubUrl = optAsset.downloadUrl,
-                    customMirrorPrefix = customMirrorPrefix
-                )
-                val (zipBytes, source) = fetchFirstVerified(candidates, optAsset.sha256)
-                    ?: throw IOException("下载或校验 ${optAsset.name} 失败，所有节点均未通过 SHA-256 校验")
-                lastSource = source
-                onProgress("校验通过，正在解压 ${optAsset.name}…")
-                val extracted = A7cPluginUpdateParser.extractModEntriesFromZip(zipBytes).getOrThrow()
-                for ((modName, modBytes) in extracted) {
-                    allMods[modName] = modBytes
+            // 2. Optionally fetch, verify, and merge ONLY the user-selected optional modules
+            val wantedLower = selectedOptionalModNames
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val optAsset = release.optionalModsAsset
+            if (wantedLower.isNotEmpty() && optAsset != null) {
+                val cachedOpt = cachedOptionalMods?.takeIf {
+                    it.tagName == release.tagName &&
+                        it.assetSha256 == optAsset.sha256 &&
+                        it.preferEnglish == release.preferEnglishPackage
+                }
+                val optMods = if (cachedOpt != null) {
+                    lastSource = cachedOpt.downloadSourceLabel
+                    cachedOpt.mods
+                } else {
+                    onProgress(AppStrings.get(R.string.updater_prog_downloading, "正在下载 %1\$s…", optAsset.name))
+                    val candidates = A7cPluginUpdateParser.buildCandidateUrls(
+                        rawGithubUrl = optAsset.downloadUrl,
+                        customMirrorPrefix = customMirrorPrefix
+                    )
+                    val (zipBytes, source) = fetchFirstVerified(candidates, optAsset.sha256)
+                        ?: throw IOException(AppStrings.get(R.string.updater_err_sha_failed, "下载或校验 %1\$s 失败，所有节点均未通过校验", optAsset.name))
+                    lastSource = source
+                    onProgress(AppStrings.get(R.string.updater_prog_extracting, "校验通过，正在解压 %1\$s…", optAsset.name))
+                    val extracted = A7cPluginUpdateParser.extractOptionalModsPackage(
+                        zipBytes = zipBytes,
+                        preferEnglish = release.preferEnglishPackage
+                    ).getOrThrow()
+                    cachedOptionalMods = CachedOptionalMods(
+                        tagName = release.tagName,
+                        assetSha256 = optAsset.sha256,
+                        preferEnglish = release.preferEnglishPackage,
+                        mods = extracted,
+                        downloadSourceLabel = source
+                    )
+                    extracted
+                }
+
+                val matched = optMods.filter { it.fileName.lowercase() in wantedLower }
+                val matchedLower = matched.map { it.fileName.lowercase() }.toSet()
+                val missing = selectedOptionalModNames.filter { it.trim().lowercase() !in matchedLower }
+                if (missing.isNotEmpty()) {
+                    throw IOException("可选插件包中未找到：${missing.joinToString("、")}")
+                }
+                for (optMod in matched) {
+                    allMods[optMod.fileName] = optMod.bytes
                 }
             }
 
@@ -808,14 +1073,14 @@ object A7cPluginUpdater {
             }
 
             val asset = pack.remoteAsset ?: throw IOException("缺少在线滤镜包资产信息")
-            onProgress("正在下载 ${asset.name}…")
+            onProgress(AppStrings.get(R.string.updater_prog_downloading, "正在下载 %1\$s…", asset.name))
             val candidates = A7cPluginUpdateParser.buildCandidateUrls(
                 rawGithubUrl = asset.downloadUrl,
                 customMirrorPrefix = customMirrorPrefix
             )
             val (zipBytes, source) = fetchFirstVerified(candidates, asset.sha256)
-                ?: throw IOException("下载或校验 ${asset.name} 失败，所有节点均未通过 SHA-256 校验")
-            onProgress("校验通过，正在解压 ${asset.name}…")
+                ?: throw IOException(AppStrings.get(R.string.updater_err_sha_failed, "下载或校验 %1\$s 失败，所有节点均未通过校验", asset.name))
+            onProgress(AppStrings.get(R.string.updater_prog_extracting, "校验通过，正在解压 %1\$s…", asset.name))
             val bins = A7cPluginUpdateParser.extractZvcBinEntriesFromZip(zipBytes).getOrThrow()
             bins to source
         }
@@ -841,14 +1106,30 @@ object A7cPluginUpdater {
         )
     }
 
+    private fun applyPreloadedOptionalMods(
+        release: A7cRemoteRelease,
+        mods: List<ExtractedOptionalMod>
+    ): A7cRemoteRelease {
+        return release.copy(
+            optionalModEntries = mods.map {
+                A7cOptionalModEntry(
+                    fileName = it.fileName,
+                    sizeBytes = it.bytes.size.toLong(),
+                    sha256 = it.sha256,
+                    isSoftSkin = it.isSoftSkin
+                )
+            }
+        )
+    }
+
     private fun fetchFirstInStrictOrder(
         candidates: List<Pair<String, String>>,
         maxBytes: Int = MAX_MANIFEST_BYTES
-    ): Pair<ByteArray, String>? {
+    ): Triple<ByteArray, String, String>? {
         for ((url, label) in candidates) {
             val data = runCatching { httpGetBytes(url, maxBytes) }.getOrNull()
             if (data != null && data.isNotEmpty()) {
-                return data to label
+                return Triple(data, label, url)
             }
         }
         return null

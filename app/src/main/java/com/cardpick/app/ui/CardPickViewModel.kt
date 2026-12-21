@@ -5,7 +5,15 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.cardpick.app.R
 import com.cardpick.app.data.A7cAssetLibraryStore
+import com.cardpick.app.data.A7cAssetLibraryWriter
+import com.cardpick.app.data.AssetLibraryWriteResult
+import com.cardpick.app.data.AppStrings
+import com.cardpick.app.data.A7cLookLogParser
+import com.cardpick.app.data.A7cLookLogSnapshot
+import com.cardpick.app.data.A7cLookLogStore
+import com.cardpick.app.data.A7cLookMatch
 import com.cardpick.app.data.A7cModVersionComparison
 import com.cardpick.app.data.A7cModsBackupMeta
 import com.cardpick.app.data.A7cModsBackupStore
@@ -16,8 +24,15 @@ import com.cardpick.app.data.A7cPluginRepository
 import com.cardpick.app.data.A7cPluginUpdateParser
 import com.cardpick.app.data.A7cPluginUpdater
 import com.cardpick.app.data.A7cRemoteRelease
+import com.cardpick.app.data.ApkVerifyStatus
+import com.cardpick.app.data.AppApkDownloadResult
+import com.cardpick.app.data.AppReleaseInfo
 import com.cardpick.app.data.AppSettings
 import com.cardpick.app.data.AppSettingsStore
+import com.cardpick.app.data.AppUpdateCheckResult
+import com.cardpick.app.data.AppUpdateFileHelper
+import com.cardpick.app.data.AppUpdatePolicy
+import com.cardpick.app.data.AppUpdater
 import com.cardpick.app.data.AssetLibraryItem
 import com.cardpick.app.data.AssetLibraryScanResult
 import com.cardpick.app.data.FlagFilter
@@ -33,7 +48,10 @@ import com.cardpick.app.data.OtgThumbnailLoader
 import com.cardpick.app.data.PhotoDateGroup
 import com.cardpick.app.data.PhotoEvaluation
 import com.cardpick.app.data.PhotoFlag
+import com.cardpick.app.data.PhotoMetadata
 import com.cardpick.app.data.PhotoRepository
+import com.cardpick.app.data.PhotoWatermarkRenderer
+import com.cardpick.app.data.PortraitQualityScorer
 import com.cardpick.app.data.SdPhoto
 import com.cardpick.app.data.SystemOtgHealthChecker
 import com.cardpick.app.data.UsbDirectDriveManager
@@ -43,18 +61,24 @@ import com.cardpick.app.data.UsbMountResult
 import com.cardpick.app.data.UsbProbeMode
 import com.cardpick.app.data.UsbRawProbe
 import com.cardpick.app.data.VolumeKeyAction
+import com.cardpick.app.data.WatermarkExportMode
+import com.cardpick.app.data.WatermarkStyle
 import com.cardpick.app.data.extractVolumeIdFromMountPath
 import com.cardpick.app.data.extractVolumeIdFromSafDocId
 import com.cardpick.app.data.groupPhotosByDate
 import com.cardpick.app.data.restoreUnsyncedKeys
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
@@ -84,7 +108,7 @@ sealed interface CompareModeState {
 
 data class PendingPluginUpdatePlan(
     val tagName: String,
-    val includeOptionalSoftSkin: Boolean,
+    val selectedOptionalModNames: Set<String>,
     val modulesToUpdate: List<String>,
     val obsoleteExtraMods: List<String>,
     val optionalSoftSkinOnCard: Boolean,
@@ -105,6 +129,63 @@ sealed interface OtgHealthUiState {
     ) : OtgHealthUiState
 }
 
+enum class DiagReportKind {
+    NONE,
+    OTG_BENCHMARK,
+    USB_RAW_PROBE
+}
+
+enum class AppUpdateSecurityReason {
+    MISSING_CHECKSUM,
+    CHECKSUM_MISMATCH
+}
+
+sealed interface AppUpdateStage {
+    data object Idle : AppUpdateStage
+    data object Checking : AppUpdateStage
+    data class Available(val release: AppReleaseInfo) : AppUpdateStage
+    data class Downloading(
+        val release: AppReleaseInfo,
+        val downloadedBytes: Long,
+        val totalBytes: Long,
+        val sourceLabel: String
+    ) : AppUpdateStage
+    data class Verifying(val release: AppReleaseInfo) : AppUpdateStage
+    data class ReadyToInstall(
+        val release: AppReleaseInfo,
+        val apkFilePath: String,
+        val sourceLabel: String,
+        val justGrantedPermission: Boolean = false
+    ) : AppUpdateStage
+    data class AwaitingInstallPermission(
+        val release: AppReleaseInfo,
+        val apkFilePath: String,
+        val sourceLabel: String
+    ) : AppUpdateStage
+    data class SecurityBlocked(
+        val release: AppReleaseInfo,
+        val reason: AppUpdateSecurityReason,
+        val detail: String = ""
+    ) : AppUpdateStage
+    data class Error(
+        val message: String,
+        val release: AppReleaseInfo? = null,
+        val isRateLimited: Boolean = false
+    ) : AppUpdateStage
+}
+
+data class AppUpdateUiState(
+    val stage: AppUpdateStage = AppUpdateStage.Idle,
+    val showDialog: Boolean = false,
+    val isSilentTrigger: Boolean = false,
+    val availableRelease: AppReleaseInfo? = null
+) {
+    val isChecking: Boolean get() = stage is AppUpdateStage.Checking
+    val isDownloading: Boolean
+        get() = stage is AppUpdateStage.Downloading || stage is AppUpdateStage.Verifying
+    val hasAvailableUpdate: Boolean get() = availableRelease != null
+}
+
 data class CardPickUiState(
     val hasAllFilesAccess: Boolean = false,
     val isUsbDirectActive: Boolean = false,
@@ -118,9 +199,10 @@ data class CardPickUiState(
     val importFilter: ImportFilter = ImportFilter.ALL,
     val flagFilter: FlagFilter = FlagFilter.ALL,
     val selectedStarFilters: Set<Int> = emptySet(),
+    val lookLogSnapshot: A7cLookLogSnapshot? = null,
+    val selectedLookFilter: String? = null,
     val previewPhotoKey: String? = null,
     val compareMode: CompareModeState = CompareModeState.Inactive,
-    val showSettings: Boolean = false,
     val settings: AppSettings = AppSettings(),
     val cacheSizeBytes: Long = 0L,
     val isImporting: Boolean = false,
@@ -137,6 +219,7 @@ data class CardPickUiState(
     val isRunningDiagnostics: Boolean = false,
     val diagProgress: String = "",
     val diagReport: String = "",
+    val diagReportKind: DiagReportKind = DiagReportKind.NONE,
     val otgHealthState: OtgHealthUiState = OtgHealthUiState.Idle,
     val lastOtgHealthRecord: OtgHealthRecord? = null,
     val pluginSnapshot: A7cPluginCardSnapshot = A7cPluginCardSnapshot.NoCard,
@@ -153,6 +236,7 @@ data class CardPickUiState(
     val pluginPendingUpdatePlan: PendingPluginUpdatePlan? = null,
     val assetLibraryScan: AssetLibraryScanResult? = null,
     val isLoadingAssetLibrary: Boolean = false,
+    val appUpdateState: AppUpdateUiState = AppUpdateUiState(),
     val message: String? = null
 ) {
     val hasSource: Boolean get() = isUsbDirectActive || autoDir != null || treeUri != null
@@ -183,39 +267,78 @@ data class CardPickUiState(
     val pendingCommitSummary: String
         get() = when {
             effectivePendingXmpCount > 0 && stagedDeleteCount > 0 ->
-                "$effectivePendingXmpCount 项评价 · $stagedDeleteCount 张待删"
+                AppStrings.get(
+                    R.string.summary_pending_both,
+                    "$effectivePendingXmpCount 项评价 · $stagedDeleteCount 张待删",
+                    effectivePendingXmpCount,
+                    stagedDeleteCount
+                )
             effectivePendingXmpCount > 0 ->
-                "$effectivePendingXmpCount 项评价"
+                AppStrings.get(R.string.summary_pending_xmp, "$effectivePendingXmpCount 项评价", effectivePendingXmpCount)
             stagedDeleteCount > 0 ->
-                "$stagedDeleteCount 张待删"
+                AppStrings.get(R.string.summary_pending_del, "$stagedDeleteCount 张待删", stagedDeleteCount)
             else -> ""
         }
 
+    val availableLooks: List<String>
+        get() = lookLogSnapshot?.distinctActiveLookNames.orEmpty()
+
     val hasActiveFilters: Boolean
         get() = importFilter != ImportFilter.ALL ||
+            selectedLookFilter != null ||
             (settings.enableRatingTools && (flagFilter != FlagFilter.ALL || selectedStarFilters.isNotEmpty()))
 
-    val visiblePhotos: List<SdPhoto>
-        get() = allPhotos.filter { photo ->
-            when (importFilter) {
-                ImportFilter.ALL -> Unit
-                ImportFilter.NOT_IMPORTED -> if (photo.imported) return@filter false
-                ImportFilter.IMPORTED -> if (!photo.imported) return@filter false
-            }
-            if (!settings.enableRatingTools) return@filter true
-            when (flagFilter) {
-                FlagFilter.ALL -> Unit
-                FlagFilter.PICKED -> if (photo.flag != PhotoFlag.PICKED) return@filter false
-                FlagFilter.REJECTED -> if (photo.flag != PhotoFlag.REJECTED) return@filter false
-            }
-            if (selectedStarFilters.isNotEmpty() && photo.rating !in selectedStarFilters) {
+    val visiblePhotos: List<SdPhoto> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        computeVisiblePhotos(
+            allPhotos = allPhotos,
+            importFilter = importFilter,
+            flagFilter = flagFilter,
+            selectedStarFilters = selectedStarFilters,
+            selectedLookFilter = selectedLookFilter,
+            lookLogSnapshot = lookLogSnapshot,
+            enableRatingTools = settings.enableRatingTools
+        )
+    }
+
+    val groupedPhotos: List<PhotoDateGroup> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        groupPhotosByDate(visiblePhotos)
+    }
+}
+
+internal fun computeVisiblePhotos(
+    allPhotos: List<SdPhoto>,
+    importFilter: ImportFilter,
+    flagFilter: FlagFilter,
+    selectedStarFilters: Set<Int>,
+    selectedLookFilter: String?,
+    lookLogSnapshot: A7cLookLogSnapshot?,
+    enableRatingTools: Boolean
+): List<SdPhoto> {
+    val lookEntries = lookLogSnapshot?.entries.orEmpty()
+    val activeLook = selectedLookFilter
+    return allPhotos.filter { photo ->
+        when (importFilter) {
+            ImportFilter.ALL -> Unit
+            ImportFilter.NOT_IMPORTED -> if (photo.imported) return@filter false
+            ImportFilter.IMPORTED -> if (!photo.imported) return@filter false
+        }
+        if (activeLook != null) {
+            val matched = A7cLookLogParser.matchByLastModifiedMillis(lookEntries, photo.lastModified)
+            if (matched == null || !matched.lookName.equals(activeLook, ignoreCase = true)) {
                 return@filter false
             }
-            true
         }
-
-    val groupedPhotos: List<PhotoDateGroup>
-        get() = groupPhotosByDate(visiblePhotos)
+        if (!enableRatingTools) return@filter true
+        when (flagFilter) {
+            FlagFilter.ALL -> Unit
+            FlagFilter.PICKED -> if (photo.flag != PhotoFlag.PICKED) return@filter false
+            FlagFilter.REJECTED -> if (photo.flag != PhotoFlag.REJECTED) return@filter false
+        }
+        if (selectedStarFilters.isNotEmpty() && photo.rating !in selectedStarFilters) {
+            return@filter false
+        }
+        true
+    }
 }
 
 class CardPickViewModel(application: Application) : AndroidViewModel(application) {
@@ -224,6 +347,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     private val pluginRepo = A7cPluginRepository(application.applicationContext, repo)
     private val pluginBackupStore = A7cModsBackupStore(application.applicationContext)
     private val assetLibraryStore = A7cAssetLibraryStore(application.applicationContext)
+    private val assetLibraryWriter = A7cAssetLibraryWriter(application.applicationContext, assetLibraryStore)
     private val settingsStore = AppSettingsStore(application.applicationContext)
 
     private val _uiState = MutableStateFlow(CardPickUiState(settings = settingsStore.load()))
@@ -239,10 +363,14 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     private var detectJob: Job? = null
     private var usbMountJob: Job? = null
+    private var loadSourceJob: Job? = null
+    private var loadGeneration: Long = 0L
     private var fallbackTimeoutJob: Job? = null
     private var diagJob: Job? = null
     private var otgHealthJob: Job? = null
     private var pluginRefreshJob: Job? = null
+    private var pluginRefreshGeneration: Long = 0L
+    private var lookLogJob: Job? = null
     private val directXmpBatchLock = Any()
     private val pendingDirectXmpKeys = LinkedHashSet<String>()
     private val directXmpEvalRevisions = HashMap<String, Long>()
@@ -255,9 +383,22 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     private var activeUsbDeviceKey: String? = null
     private var lastObservedUsbDeviceKey: String? = null
     private var hadPendingCommitOnBackground: Boolean = false
+    private var appUpdateCheckJob: Job? = null
+    private var appUpdateDownloadJob: Job? = null
+    private var hasAttemptedSilentUpdateCheck: Boolean = false
 
     init {
+        AppStrings.init(application.applicationContext)
         refreshLastOtgHealthRecord()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    AppUpdater.cleanupStaleApksOnStartup(getApplication(), currentAppVersionName())
+                }
+            }
+            delay(1_500L)
+            maybeRunSilentAppUpdateCheck()
+        }
         viewModelScope.launch {
             OtgThumbnailLoader.anomalyEvents.collect { event ->
                 val state = _uiState.value
@@ -326,6 +467,30 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     fun onAppResumed() {
         val state = _uiState.value
+        val updateStage = state.appUpdateState.stage
+        if (updateStage is AppUpdateStage.AwaitingInstallPermission &&
+            AppUpdater.canRequestPackageInstalls(getApplication())
+        ) {
+            val cached = File(updateStage.apkFilePath)
+            val nextStage = if (cached.exists() && cached.isFile && cached.length() > 0L) {
+                AppUpdateStage.ReadyToInstall(
+                    release = updateStage.release,
+                    apkFilePath = updateStage.apkFilePath,
+                    sourceLabel = updateStage.sourceLabel,
+                    justGrantedPermission = true
+                )
+            } else {
+                AppUpdateStage.Available(updateStage.release)
+            }
+            _uiState.update { cur ->
+                cur.copy(
+                    appUpdateState = cur.appUpdateState.copy(
+                        stage = nextStage,
+                        showDialog = true
+                    )
+                )
+            }
+        }
         if (state.isUsbDirectActive && !state.isBusy) {
             val expectedSessionId = UsbDirectDriveManager.getActiveSession()?.sessionId
             if (expectedSessionId != null) {
@@ -345,7 +510,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         if (state.hasPendingDirectCommit && !state.isBusy) {
             val summary = state.pendingCommitSummary
             if (summary.isNotBlank()) {
-                showMessage("还有 $summary 尚未提交到 SD 卡")
+                showMessage(AppStrings.get(R.string.snack_uncommitted_changes, "还有 $summary 尚未提交到 SD 卡", summary))
             }
         }
     }
@@ -495,7 +660,10 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             )
         } else {
             items.associate { (p, _) ->
-                p.key to com.cardpick.app.data.XmpWriteResult(false, error = "USB 直连会话已变更")
+                p.key to com.cardpick.app.data.XmpWriteResult(
+                    false,
+                    error = AppStrings.get(R.string.usb_err_session_closed, "USB 直连会话已变更")
+                )
             }
         }
 
@@ -521,7 +689,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             val updatedPhotos = mergeXmpFilesIntoPhotos(state.allPhotos, succeededXmpByKey)
             val msg = if (failedKeys.isNotEmpty() && !warnedXmpWriteFailure) {
                 warnedXmpWriteFailure = true
-                "评价已暂存本地，直连写回 .xmp 失败：${firstError ?: "请检查写保护"}"
+                val detail = firstError ?: AppStrings.get(R.string.snack_check_write_protect, "请检查写保护")
+                AppStrings.get(R.string.snack_xmp_direct_failed, "评价已暂存本地，直连写回 .xmp 失败：$detail", detail)
             } else {
                 state.message
             }
@@ -536,25 +705,16 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         super.onCleared()
         cancelDirectXmpDebounceJobs()
+        PortraitQualityScorer.release()
         UsbDirectDriveManager.releaseSession("viewmodel-cleared")
     }
 
     fun handleVolumeKey(direction: Int): Boolean {
         val state = _uiState.value
-        if (state.previewPhotoKey == null || state.showSettings || state.compareMode != CompareModeState.Inactive) return false
+        if (state.previewPhotoKey == null || state.compareMode != CompareModeState.Inactive) return false
         if (state.settings.volumeKeyAction != VolumeKeyAction.NAVIGATE) return false
         _volumeNavigateEvents.tryEmit(direction)
         return true
-    }
-
-    fun openSettings() {
-        _uiState.update { it.copy(showSettings = true) }
-        refreshCacheSize()
-        refreshLastOtgHealthRecord()
-    }
-
-    fun closeSettings() {
-        _uiState.update { it.copy(showSettings = false) }
     }
 
     fun updateSettings(newSettings: AppSettings) {
@@ -577,16 +737,26 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 }
             }
         }
+        if (oldSettings.enableBurstAutoScoring && !newSettings.enableBurstAutoScoring) {
+            PortraitQualityScorer.release()
+        }
         if (oldUsbDirect != newSettings.enableUsbDirectDrive) {
             if (!newSettings.enableUsbDirectDrive) {
                 cancelDirectXmpDebounceJobs()
                 usbMountJob?.cancel()
+                loadSourceJob?.cancel()
+                loadGeneration++
                 activeUsbDeviceKey = null
-                _uiState.update {
+                val prev = _uiState.getAndUpdate {
                     val clearedStaged = it.stagedDeleteKeys.size
-                    val baseMsg = "已切换为系统挂载模式，正在等待系统挂载…"
+                    val baseMsg = AppStrings.get(R.string.snack_switched_system_mount, "已切换为系统挂载模式，正在等待系统挂载…")
                     val fullMsg = if (clearedStaged > 0) {
-                        "已清空 $clearedStaged 张未提交的待删记录；$baseMsg"
+                        AppStrings.get(
+                            R.string.snack_cleared_staged_and_switched,
+                            "已清空 $clearedStaged 张未提交的待删记录；$baseMsg",
+                            clearedStaged,
+                            baseMsg
+                        )
                     } else {
                         baseMsg
                     }
@@ -597,13 +767,34 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         nextMessage = fullMsg
                     )
                 }
+                if (prev.isUsbDirectActive) {
+                    lookLogJob?.cancel()
+                    A7cLookLogStore.invalidate()
+                }
                 detectJob?.cancel()
                 detectJob = viewModelScope.launch {
+                    if (shouldAbortSystemDetectLoop(_uiState.value.settings.enableUsbDirectDrive, false)) {
+                        return@launch
+                    }
                     UsbDirectDriveManager.releaseSessionSafely("user-disabled")
                     for (waitMs in listOf(1200L, 1200L, 1200L)) {
                         delay(waitMs)
-                        val card = repo.detectRemovableCard()
+                        if (shouldAbortSystemDetectLoop(
+                                enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                                isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                            )
+                        ) {
+                            return@launch
+                        }
+                        val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
                         if (card != null) {
+                            if (shouldAbortSystemDetectLoop(
+                                    enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                                    isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                                )
+                            ) {
+                                return@launch
+                            }
                             loadAutoDirectory(card.scanDir, card.label)
                             return@launch
                         }
@@ -611,6 +802,11 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 }
             } else {
                 declinedUsbDeviceKey = null
+                detectJob?.cancel()
+                fallbackTimeoutJob?.cancel()
+                loadSourceJob?.cancel()
+                loadGeneration++
+                _uiState.update { cur -> if (cur.isScanning) cur.copy(isScanning = false) else cur }
                 checkAutoDetect(forceReload = true)
             }
         }
@@ -640,7 +836,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 stagedDeleteKeys = merged,
                 selectedKeys = cur.selectedKeys - newKeys,
                 unsyncedXmpKeys = cur.unsyncedXmpKeys + preservedUnsynced,
-                message = "已加入待提交队列（共 ${merged.size} 张待删）"
+                message = AppStrings.get(R.string.snack_added_to_delete_queue, "已加入待提交队列（共 ${merged.size} 张待删）", merged.size)
             )
         }
     }
@@ -652,7 +848,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             .filter { it.flag == PhotoFlag.REJECTED && it.key !in state.stagedDeleteKeys }
             .map { it.key }
         if (rejectedKeys.isEmpty()) {
-            showMessage("当前没有未加入的弃用照片")
+            showMessage(AppStrings.get(R.string.snack_no_unstaged_rejected, "当前没有未加入的弃用照片"))
             return
         }
         val cancelledDirectXmpKeys = cancelDirectXmpDebounceJobs(rejectedKeys)
@@ -661,7 +857,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             cur.copy(
                 stagedDeleteKeys = cur.stagedDeleteKeys + rejectedKeys,
                 unsyncedXmpKeys = cur.unsyncedXmpKeys + preservedUnsynced,
-                message = "已将 ${rejectedKeys.size} 张弃用照片加入待删"
+                message = AppStrings.get(R.string.snack_staged_rejected, "已将 ${rejectedKeys.size} 张弃用照片加入待删", rejectedKeys.size)
             )
         }
     }
@@ -696,7 +892,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         }
         if (xmpPhotos.isEmpty() && deletePhotos.isEmpty()) {
             _uiState.update { it.copy(showDirectCommitSheet = false) }
-            showMessage("当前没有待提交的变更")
+            showMessage(AppStrings.get(R.string.snack_no_pending_changes, "当前没有待提交的变更"))
             return
         }
         val deleteRelated = state.settings.linkedDeleteRelated
@@ -708,61 +904,65 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     unsyncedXmpKeys = it.unsyncedXmpKeys + extraUnsynced
                 )
             }
-            val commitRes = repo.commitPendingChangesViaHandoff(
-                xmpPhotos = xmpPhotos,
-                deletePhotos = deletePhotos,
-                deleteRelated = deleteRelated,
-                writeMode = state.settings.usbDirectWriteMode
-            )
-            val xmpRes = commitRes.xmpResult
-            val delRes = commitRes.deleteResult
-            _uiState.update { current ->
-                val oldVisible = current.visiblePhotos
-                val oldPreviewKey = current.previewPhotoKey
-                val oldPreviewIndex = if (oldPreviewKey != null) {
-                    oldVisible.indexOfFirst { it.key == oldPreviewKey }
-                } else {
-                    -1
-                }
-                val remainingAll = if (delRes.deletedKeys.isNotEmpty()) {
-                    current.allPhotos.filterNot { it.key in delRes.deletedKeys }
-                } else {
-                    current.allPhotos
-                }
-                val updatedState = current.copy(
-                    isSyncingXmp = false,
-                    allPhotos = remainingAll,
-                    selectedKeys = current.selectedKeys - delRes.deletedKeys,
-                    unsyncedXmpKeys = current.unsyncedXmpKeys - xmpRes.succeededKeys - delRes.deletedKeys,
-                    stagedDeleteKeys = current.stagedDeleteKeys - delRes.deletedKeys
+            try {
+                val commitRes = repo.commitPendingChangesViaHandoff(
+                    xmpPhotos = xmpPhotos,
+                    deletePhotos = deletePhotos,
+                    deleteRelated = deleteRelated,
+                    writeMode = state.settings.usbDirectWriteMode
                 )
-                val remainingVisible = updatedState.visiblePhotos
-                val (nextCompareMode, nextPreviewKey) = settleFocusAfterDeletion(
-                    currentCompareMode = current.compareMode,
-                    deletedKeys = delRes.deletedKeys,
-                    oldPreviewKey = oldPreviewKey,
-                    oldPreviewIndex = oldPreviewIndex,
-                    remainingVisible = remainingVisible
-                )
+                val xmpRes = commitRes.xmpResult
+                val delRes = commitRes.deleteResult
+                _uiState.update { current ->
+                    val oldVisible = current.visiblePhotos
+                    val oldPreviewKey = current.previewPhotoKey
+                    val oldPreviewIndex = if (oldPreviewKey != null) {
+                        oldVisible.indexOfFirst { it.key == oldPreviewKey }
+                    } else {
+                        -1
+                    }
+                    val remainingAll = if (delRes.deletedKeys.isNotEmpty()) {
+                        current.allPhotos.filterNot { it.key in delRes.deletedKeys }
+                    } else {
+                        current.allPhotos
+                    }
+                    val updatedState = current.copy(
+                        isSyncingXmp = false,
+                        allPhotos = remainingAll,
+                        selectedKeys = current.selectedKeys - delRes.deletedKeys,
+                        unsyncedXmpKeys = current.unsyncedXmpKeys - xmpRes.succeededKeys - delRes.deletedKeys,
+                        stagedDeleteKeys = current.stagedDeleteKeys - delRes.deletedKeys
+                    )
+                    val remainingVisible = updatedState.visiblePhotos
+                    val (nextCompareMode, nextPreviewKey) = settleFocusAfterDeletion(
+                        currentCompareMode = current.compareMode,
+                        deletedKeys = delRes.deletedKeys,
+                        oldPreviewKey = oldPreviewKey,
+                        oldPreviewIndex = oldPreviewIndex,
+                        remainingVisible = remainingVisible
+                    )
 
-                val parts = buildList {
-                    if (xmpRes.okCount > 0) add("已写回 ${xmpRes.okCount} 项评价")
-                    if (delRes.deletedPhotos > 0) add("已删除 ${delRes.deletedPhotos} 张照片")
-                    if (delRes.skippedProtectedPhotos > 0) add("已跳过 ${delRes.skippedProtectedPhotos} 张相机内加锁保护的照片")
-                    if (xmpRes.failedCount > 0) add("评价失败 ${xmpRes.failedCount} 项")
-                    if (delRes.failedPhotos > 0) add("删除失败 ${delRes.failedPhotos} 张")
-                }
-                val msg = if (parts.isNotEmpty()) {
-                    parts.joinToString("，")
-                } else {
-                    "提交失败，请检查全部文件权限"
-                }
+                    val parts = buildList {
+                        if (xmpRes.okCount > 0) add(AppStrings.get(R.string.commit_res_xmp_ok, "已写回 ${xmpRes.okCount} 项评价", xmpRes.okCount))
+                        if (delRes.deletedPhotos > 0) add(AppStrings.get(R.string.commit_res_del_ok, "已删除 ${delRes.deletedPhotos} 张照片", delRes.deletedPhotos))
+                        if (delRes.skippedProtectedPhotos > 0) add(AppStrings.get(R.string.commit_res_del_protected, "已跳过 ${delRes.skippedProtectedPhotos} 张相机内加锁保护的照片", delRes.skippedProtectedPhotos))
+                        if (xmpRes.failedCount > 0) add(AppStrings.get(R.string.commit_res_xmp_fail, "评价失败 ${xmpRes.failedCount} 项", xmpRes.failedCount))
+                        if (delRes.failedPhotos > 0) add(AppStrings.get(R.string.commit_res_del_fail, "删除失败 ${delRes.failedPhotos} 张", delRes.failedPhotos))
+                    }
+                    val msg = if (parts.isNotEmpty()) {
+                        parts.joinToString(AppStrings.get(R.string.common_list_separator, "，"))
+                    } else {
+                        AppStrings.get(R.string.snack_commit_failed_perm, "提交失败，请检查全部文件权限")
+                    }
 
-                updatedState.copy(
-                    previewPhotoKey = nextPreviewKey,
-                    compareMode = nextCompareMode,
-                    message = msg
-                )
+                    updatedState.copy(
+                        previewPhotoKey = nextPreviewKey,
+                        compareMode = nextCompareMode,
+                        message = msg
+                    )
+                }
+            } finally {
+                _uiState.update { cur -> if (cur.isSyncingXmp) cur.copy(isSyncingXmp = false) else cur }
             }
         }
     }
@@ -781,7 +981,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             it.rating > 0 || it.flag != PhotoFlag.NONE || it.key in mergedUnsynced
         }
         if (ratedCount == 0) {
-            showMessage("当前没有已评价的照片需要同步")
+            showMessage(AppStrings.get(R.string.snack_no_rated_to_sync, "当前没有已评价的照片需要同步"))
             return
         }
         viewModelScope.launch {
@@ -791,24 +991,28 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     unsyncedXmpKeys = it.unsyncedXmpKeys + extraUnsynced
                 )
             }
-            val syncRes = repo.syncRatingsToCardViaHandoff(
-                photos = state.allPhotos,
-                extraSyncKeys = mergedUnsynced,
-                writeMode = state.settings.usbDirectWriteMode
-            )
-            val ok = syncRes.okCount
-            val fail = syncRes.failedCount
-            _uiState.update {
-                val msg = when {
-                    ok > 0 && fail == 0 -> "已写回 $ok 项评价 (.xmp)"
-                    ok > 0 -> "已写回 $ok 项，失败 $fail 项"
-                    else -> "写回失败，请检查全部文件权限"
-                }
-                it.copy(
-                    isSyncingXmp = false,
-                    unsyncedXmpKeys = it.unsyncedXmpKeys - syncRes.succeededKeys,
-                    message = msg
+            try {
+                val syncRes = repo.syncRatingsToCardViaHandoff(
+                    photos = state.allPhotos,
+                    extraSyncKeys = mergedUnsynced,
+                    writeMode = state.settings.usbDirectWriteMode
                 )
+                val ok = syncRes.okCount
+                val fail = syncRes.failedCount
+                _uiState.update {
+                    val msg = when {
+                        ok > 0 && fail == 0 -> AppStrings.get(R.string.snack_xmp_synced_ok, "已写回 $ok 项评价 (.xmp)", ok)
+                        ok > 0 -> AppStrings.get(R.string.snack_xmp_synced_partial, "已写回 $ok 项，失败 $fail 项", ok, fail)
+                        else -> AppStrings.get(R.string.snack_xmp_sync_failed_perm, "写回失败，请检查全部文件权限")
+                    }
+                    it.copy(
+                        isSyncingXmp = false,
+                        unsyncedXmpKeys = it.unsyncedXmpKeys - syncRes.succeededKeys,
+                        message = msg
+                    )
+                }
+            } finally {
+                _uiState.update { cur -> if (cur.isSyncingXmp) cur.copy(isSyncingXmp = false) else cur }
             }
         }
     }
@@ -829,11 +1033,521 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun clearLocalCache() {
         viewModelScope.launch {
             OtgThumbnailLoader.clearAllCaches(getApplication())
+            val isDownloadingUpdate = _uiState.value.appUpdateState.isDownloading
+            if (!isDownloadingUpdate) {
+                withContext(Dispatchers.IO) {
+                    AppUpdater.cleanupAllCachedUpdates(getApplication())
+                }
+            }
+            _uiState.update { cur ->
+                val nextUpdateState = if (!isDownloadingUpdate) {
+                    when (val st = cur.appUpdateState.stage) {
+                        is AppUpdateStage.ReadyToInstall ->
+                            cur.appUpdateState.copy(stage = AppUpdateStage.Available(st.release))
+                        is AppUpdateStage.AwaitingInstallPermission ->
+                            cur.appUpdateState.copy(stage = AppUpdateStage.Available(st.release))
+                        else -> cur.appUpdateState
+                    }
+                } else {
+                    cur.appUpdateState
+                }
+                cur.copy(
+                    cacheSizeBytes = 0L,
+                    appUpdateState = nextUpdateState,
+                    message = AppStrings.get(R.string.snack_cache_cleared, "已清空本地缓存")
+                )
+            }
+        }
+    }
+
+    private fun currentAppVersionName(): String {
+        val app = getApplication<Application>()
+        return runCatching {
+            app.packageManager.getPackageInfo(app.packageName, 0).versionName
+        }.getOrNull().orEmpty().ifBlank { "2.6.1" }
+    }
+
+    private fun maybeRunSilentAppUpdateCheck() {
+        if (hasAttemptedSilentUpdateCheck) return
+        hasAttemptedSilentUpdateCheck = true
+        val settings = _uiState.value.settings
+        val shouldCheck = AppUpdatePolicy.shouldPerformSilentCheck(
+            autoCheckEnabled = settings.autoCheckAppUpdates,
+            lastCheckTimeMs = settingsStore.getLastAppUpdateCheckMs(),
+            nowMs = System.currentTimeMillis()
+        )
+        if (!shouldCheck) return
+        checkForAppUpdate(manual = false)
+    }
+
+    fun checkForAppUpdate(manual: Boolean) {
+        val currentState = _uiState.value.appUpdateState
+        if (currentState.isChecking || currentState.isDownloading) {
+            if (manual && currentState.availableRelease != null) {
+                _uiState.update { it.copy(appUpdateState = it.appUpdateState.copy(showDialog = true)) }
+            }
+            return
+        }
+        val currentVersion = currentAppVersionName()
+        val mirrorPrefix = _uiState.value.settings.githubMirrorPrefix
+
+        appUpdateCheckJob?.cancel()
+        if (manual) {
             _uiState.update {
                 it.copy(
-                    cacheSizeBytes = 0L,
-                    message = "已清空本地缓存"
+                    appUpdateState = it.appUpdateState.copy(
+                        stage = AppUpdateStage.Checking,
+                        isSilentTrigger = false
+                    )
                 )
+            }
+        }
+
+        appUpdateCheckJob = viewModelScope.launch {
+            val result = AppUpdater.checkForUpdate(
+                currentVersion = currentVersion,
+                customMirrorPrefix = mirrorPrefix
+            )
+            val nowMs = System.currentTimeMillis()
+            when (result) {
+                is AppUpdateCheckResult.UpToDate -> {
+                    settingsStore.setLastAppUpdateCheckMs(nowMs)
+                    if (manual) {
+                        _uiState.update {
+                            it.copy(
+                                appUpdateState = AppUpdateUiState(
+                                    stage = AppUpdateStage.Idle,
+                                    showDialog = false,
+                                    isSilentTrigger = false,
+                                    availableRelease = null
+                                ),
+                                message = AppStrings.get(
+                                    R.string.app_update_up_to_date,
+                                    "当前已是最新版本（暂无可用更新）"
+                                )
+                            )
+                        }
+                    }
+                }
+                is AppUpdateCheckResult.RateLimited -> {
+                    settingsStore.setLastAppUpdateCheckMs(nowMs)
+                    if (manual) {
+                        val msg = AppStrings.get(
+                            R.string.app_update_err_rate_limited,
+                            "GitHub 接口请求过于频繁（HTTP %1\$d），请稍后再试或在高级设置中配置加速源。",
+                            result.httpCode
+                        )
+                        _uiState.update {
+                            it.copy(
+                                appUpdateState = it.appUpdateState.copy(
+                                    stage = AppUpdateStage.Error(
+                                        message = msg,
+                                        release = null,
+                                        isRateLimited = true
+                                    ),
+                                    showDialog = true,
+                                    isSilentTrigger = false
+                                )
+                            )
+                        }
+                    }
+                }
+                is AppUpdateCheckResult.NetworkError -> {
+                    if (manual) {
+                        val msg = AppStrings.get(
+                            R.string.app_update_err_network,
+                            "检查更新失败，请检查网络连接或稍后重试。"
+                        )
+                        _uiState.update {
+                            it.copy(
+                                appUpdateState = it.appUpdateState.copy(
+                                    stage = AppUpdateStage.Error(
+                                        message = msg,
+                                        release = null,
+                                        isRateLimited = false
+                                    ),
+                                    showDialog = true,
+                                    isSilentTrigger = false
+                                )
+                            )
+                        }
+                    }
+                }
+                is AppUpdateCheckResult.UpdateAvailable -> {
+                    settingsStore.setLastAppUpdateCheckMs(nowMs)
+                    val release = result.release
+                    val ignoredTag = settingsStore.getIgnoredAppUpdateTag()
+                    val shouldPrompt = AppUpdatePolicy.shouldPromptUpdate(
+                        remoteTag = release.tagName,
+                        currentVersion = currentVersion,
+                        ignoredVersionTag = ignoredTag,
+                        isManual = manual
+                    )
+                    if (!shouldPrompt) {
+                        if (!manual) {
+                            _uiState.update {
+                                it.copy(appUpdateState = AppUpdateUiState())
+                            }
+                        }
+                        return@launch
+                    }
+
+                    if (release.resolvedSha256.isNullOrBlank()) {
+                        if (!manual) {
+                            // Never interrupt users silently for a release missing SHA-256
+                            return@launch
+                        }
+                        _uiState.update {
+                            it.copy(
+                                appUpdateState = AppUpdateUiState(
+                                    stage = AppUpdateStage.SecurityBlocked(
+                                        release = release,
+                                        reason = AppUpdateSecurityReason.MISSING_CHECKSUM
+                                    ),
+                                    showDialog = true,
+                                    isSilentTrigger = false,
+                                    availableRelease = release
+                                )
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val cachedApk = withContext(Dispatchers.IO) {
+                        AppUpdater.findVerifiedCachedApk(getApplication(), release)
+                    }
+                    val nextStage = if (cachedApk != null) {
+                        AppUpdateStage.ReadyToInstall(
+                            release = release,
+                            apkFilePath = cachedApk.absolutePath,
+                            sourceLabel = release.metadataSourceLabel
+                        )
+                    } else {
+                        AppUpdateStage.Available(release)
+                    }
+                    val latestUi = _uiState.value
+                    val canPopDialog = manual || (
+                        latestUi.previewPhotoKey == null &&
+                            latestUi.compareMode is CompareModeState.Inactive &&
+                            !latestUi.isBusy &&
+                            latestUi.pendingDeletePhotos.isEmpty()
+                        )
+                    _uiState.update {
+                        it.copy(
+                            appUpdateState = AppUpdateUiState(
+                                stage = nextStage,
+                                showDialog = canPopDialog,
+                                isSilentTrigger = !manual,
+                                availableRelease = release
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun openAppUpdateDialog() {
+        val current = _uiState.value.appUpdateState
+        val release = current.availableRelease
+        if (release == null) {
+            checkForAppUpdate(manual = true)
+            return
+        }
+        if (current.isDownloading) {
+            _uiState.update { it.copy(appUpdateState = current.copy(showDialog = true)) }
+            return
+        }
+        viewModelScope.launch {
+            val nextStage = when {
+                release.resolvedSha256.isNullOrBlank() -> AppUpdateStage.SecurityBlocked(
+                    release = release,
+                    reason = AppUpdateSecurityReason.MISSING_CHECKSUM
+                )
+                else -> {
+                    val cached = withContext(Dispatchers.IO) {
+                        AppUpdater.findVerifiedCachedApk(getApplication(), release)
+                    }
+                    if (cached != null) {
+                        AppUpdateStage.ReadyToInstall(
+                            release = release,
+                            apkFilePath = cached.absolutePath,
+                            sourceLabel = release.metadataSourceLabel
+                        )
+                    } else {
+                        AppUpdateStage.Available(release)
+                    }
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    appUpdateState = it.appUpdateState.copy(
+                        stage = nextStage,
+                        showDialog = true,
+                        isSilentTrigger = false
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissAppUpdateDialog() {
+        val current = _uiState.value.appUpdateState
+        if (current.isDownloading) return
+        _uiState.update {
+            it.copy(appUpdateState = current.copy(showDialog = false))
+        }
+    }
+
+    fun ignoreCurrentAppUpdate() {
+        val release = _uiState.value.appUpdateState.availableRelease ?: return
+        settingsStore.setIgnoredAppUpdateTag(release.tagName)
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        _uiState.update {
+            it.copy(
+                appUpdateState = AppUpdateUiState(
+                    stage = AppUpdateStage.Idle,
+                    showDialog = false,
+                    isSilentTrigger = false,
+                    availableRelease = null
+                )
+            )
+        }
+    }
+
+    fun startAppUpdateDownload() {
+        val current = _uiState.value.appUpdateState
+        if (current.isDownloading) return
+        val release = current.availableRelease ?: when (val st = current.stage) {
+            is AppUpdateStage.Available -> st.release
+            is AppUpdateStage.Error -> st.release
+            else -> null
+        } ?: return
+
+        if (release.resolvedSha256.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    appUpdateState = current.copy(
+                        stage = AppUpdateStage.SecurityBlocked(
+                            release = release,
+                            reason = AppUpdateSecurityReason.MISSING_CHECKSUM
+                        ),
+                        showDialog = true
+                    )
+                )
+            }
+            return
+        }
+
+        val currentVersion = currentAppVersionName()
+        val mirrorPrefix = _uiState.value.settings.githubMirrorPrefix
+
+        _uiState.update {
+            it.copy(
+                appUpdateState = current.copy(
+                    stage = AppUpdateStage.Downloading(
+                        release = release,
+                        downloadedBytes = 0L,
+                        totalBytes = release.apkAsset.sizeBytes,
+                        sourceLabel = ""
+                    ),
+                    showDialog = true,
+                    availableRelease = release
+                )
+            )
+        }
+
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = viewModelScope.launch {
+            val result = AppUpdater.downloadAndVerifyApk(
+                context = getApplication(),
+                release = release,
+                currentVersion = currentVersion,
+                customMirrorPrefix = mirrorPrefix,
+                onProgress = { downloaded, total, sourceLabel ->
+                    _uiState.update { cur ->
+                        if (cur.appUpdateState.stage is AppUpdateStage.Downloading) {
+                            cur.copy(
+                                appUpdateState = cur.appUpdateState.copy(
+                                    stage = AppUpdateStage.Downloading(
+                                        release = release,
+                                        downloadedBytes = downloaded,
+                                        totalBytes = total,
+                                        sourceLabel = sourceLabel
+                                    )
+                                )
+                            )
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            )
+            when (result) {
+                is AppApkDownloadResult.Success -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.ReadyToInstall(
+                                    release = release,
+                                    apkFilePath = result.apkFile.absolutePath,
+                                    sourceLabel = result.sourceLabel
+                                ),
+                                showDialog = true,
+                                availableRelease = release
+                            )
+                        )
+                    }
+                }
+                is AppApkDownloadResult.MissingChecksum -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.SecurityBlocked(
+                                    release = release,
+                                    reason = AppUpdateSecurityReason.MISSING_CHECKSUM
+                                ),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
+                is AppApkDownloadResult.ChecksumMismatch -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.SecurityBlocked(
+                                    release = release,
+                                    reason = AppUpdateSecurityReason.CHECKSUM_MISMATCH,
+                                    detail = result.detail
+                                ),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
+                is AppApkDownloadResult.Failed -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.Error(
+                                    message = AppStrings.get(
+                                        R.string.app_update_err_download,
+                                        "下载失败，请检查网络后重试。"
+                                    ),
+                                    release = release
+                                ),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelAppUpdateDownload() {
+        appUpdateDownloadJob?.cancel()
+        appUpdateDownloadJob = null
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                AppUpdater.cleanupAllCachedUpdates(getApplication())
+            }
+            _uiState.update { cur ->
+                val release = cur.appUpdateState.availableRelease
+                val nextStage = if (release != null) {
+                    AppUpdateStage.Available(release)
+                } else {
+                    AppUpdateStage.Idle
+                }
+                cur.copy(
+                    appUpdateState = cur.appUpdateState.copy(
+                        stage = nextStage,
+                        showDialog = release != null
+                    )
+                )
+            }
+        }
+    }
+
+    fun requestInstallAppUpdate(
+        onOpenUnknownSourcesSettings: () -> Unit,
+        onLaunchApkInstaller: (File) -> Unit
+    ) {
+        val stage = _uiState.value.appUpdateState.stage
+        val (release, apkPath, sourceLabel) = when (stage) {
+            is AppUpdateStage.ReadyToInstall -> Triple(stage.release, stage.apkFilePath, stage.sourceLabel)
+            is AppUpdateStage.AwaitingInstallPermission -> {
+                if (!AppUpdater.canRequestPackageInstalls(getApplication())) {
+                    onOpenUnknownSourcesSettings()
+                    return
+                }
+                Triple(stage.release, stage.apkFilePath, stage.sourceLabel)
+            }
+            else -> return
+        }
+
+        val apkFile = File(apkPath)
+        viewModelScope.launch {
+            val verifyStatus = withContext(Dispatchers.IO) {
+                AppUpdateFileHelper.verifyOrDeleteApk(apkFile, release.resolvedSha256)
+            }
+            when (verifyStatus) {
+                ApkVerifyStatus.VALID -> {
+                    if (!AppUpdater.canRequestPackageInstalls(getApplication())) {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                appUpdateState = cur.appUpdateState.copy(
+                                    stage = AppUpdateStage.AwaitingInstallPermission(
+                                        release = release,
+                                        apkFilePath = apkFile.absolutePath,
+                                        sourceLabel = sourceLabel
+                                    ),
+                                    showDialog = true
+                                )
+                            )
+                        }
+                    } else {
+                        onLaunchApkInstaller(apkFile)
+                    }
+                }
+                ApkVerifyStatus.MISSING_CHECKSUM -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.SecurityBlocked(
+                                    release = release,
+                                    reason = AppUpdateSecurityReason.MISSING_CHECKSUM
+                                ),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
+                ApkVerifyStatus.CHECKSUM_MISMATCH -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.SecurityBlocked(
+                                    release = release,
+                                    reason = AppUpdateSecurityReason.CHECKSUM_MISMATCH
+                                ),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
+                ApkVerifyStatus.FILE_MISSING -> {
+                    _uiState.update { cur ->
+                        cur.copy(
+                            appUpdateState = cur.appUpdateState.copy(
+                                stage = AppUpdateStage.Available(release),
+                                showDialog = true
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -950,8 +1664,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 }
             } else if (!result.success && syncToXmp && !warnedXmpWriteFailure) {
                 warnedXmpWriteFailure = true
+                val errDetail = result.error ?: AppStrings.get(R.string.snack_check_write_perm, "请检查写入权限")
                 _uiState.update {
-                    it.copy(message = "评价已保存在本地，写入 SD 卡 .xmp 失败：${result.error ?: "请检查写入权限"}")
+                    it.copy(message = AppStrings.get(R.string.snack_xmp_local_write_failed, "评价已保存在本地，写入 SD 卡 .xmp 失败：$errDetail", errDetail))
                 }
             }
         }
@@ -970,7 +1685,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             if (usbTarget != null) {
                 val active = UsbDirectDriveManager.getActiveSession()
                 if (active != null && active.target.deviceKey == usbTarget.deviceKey && state.isUsbDirectActive) {
-                    if (forceReload || state.allPhotos.isEmpty()) {
+                    if (forceReload || (state.allPhotos.isEmpty() && !state.isScanning && loadSourceJob?.isActive != true)) {
                         loadUsbDirectSession(active)
                     }
                     return
@@ -986,13 +1701,21 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 }
             } else if (state.isUsbDirectActive) {
                 cancelDirectXmpDebounceJobs()
+                loadSourceJob?.cancel()
+                loadGeneration++
+                lookLogJob?.cancel()
+                A7cLookLogStore.invalidate()
                 UsbDirectDriveManager.releaseSession("device-absent")
                 activeUsbDeviceKey = null
                 _uiState.update {
                     val clearedStaged = it.stagedDeleteKeys.size
                     resetDirectDriveState(
                         state = it,
-                        nextMessage = if (clearedStaged > 0) "已拔卡，清空 $clearedStaged 张未提交的待删记录" else it.message
+                        nextMessage = if (clearedStaged > 0) {
+                            AppStrings.get(R.string.snack_card_removed_cleared, "已拔卡，清空 $clearedStaged 张未提交的待删记录", clearedStaged)
+                        } else {
+                            it.message
+                        }
                     )
                 }
             }
@@ -1000,31 +1723,58 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
         // Priority 2: OS file:// removable storage (fallback when direct-drive is off / MTP / internal SD)
         if (granted) {
-            val card = repo.detectRemovableCard()
-            if (card != null) {
-                val currentDir = _uiState.value.autoDir
-                if (forceReload || currentDir?.absolutePath != card.scanDir.absolutePath || _uiState.value.allPhotos.isEmpty()) {
-                    loadAutoDirectory(card.scanDir, card.label)
+            detectJob?.cancel()
+            detectJob = viewModelScope.launch {
+                val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
+                if (shouldAbortSystemDetectLoop(
+                        enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                        isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                    ) && UsbDirectDriveManager.findConnectedDevice(getApplication()) != null
+                ) {
+                    return@launch
                 }
-                return
-            } else {
-                if (_uiState.value.autoDir != null) {
-                    _uiState.update {
-                        it.copy(
-                            autoDir = null,
-                            hasSonyAvfInfo = false,
-                            folderName = "",
-                            allPhotos = emptyList(),
-                            selectedKeys = emptySet(),
-                            previewPhotoKey = null,
-                            compareMode = CompareModeState.Inactive,
-                            pendingDeletePhotos = emptyList(),
-                            pluginPendingUpdatePlan = null,
-                            pluginSnapshot = A7cPluginCardSnapshot.NoCard
-                        )
+                if (card != null) {
+                    val currentDir = _uiState.value.autoDir
+                    if (forceReload ||
+                        currentDir?.absolutePath != card.scanDir.absolutePath ||
+                        (_uiState.value.allPhotos.isEmpty() && !_uiState.value.isScanning && loadSourceJob?.isActive != true)
+                    ) {
+                        loadAutoDirectory(card.scanDir, card.label)
+                    }
+                    return@launch
+                } else {
+                    if (_uiState.value.autoDir != null) {
+                        loadSourceJob?.cancel()
+                        loadGeneration++
+                        lookLogJob?.cancel()
+                        A7cLookLogStore.invalidate()
+                        _uiState.update {
+                            it.copy(
+                                autoDir = null,
+                                hasSonyAvfInfo = false,
+                                folderName = "",
+                                allPhotos = emptyList(),
+                                selectedKeys = emptySet(),
+                                lookLogSnapshot = null,
+                                selectedLookFilter = null,
+                                previewPhotoKey = null,
+                                compareMode = CompareModeState.Inactive,
+                                pendingDeletePhotos = emptyList(),
+                                pluginPendingUpdatePlan = null,
+                                pluginSnapshot = A7cPluginCardSnapshot.NoCard
+                            )
+                        }
+                    }
+                    // Priority 3: Persisted SAF tree URI
+                    if (_uiState.value.treeUri == null && _uiState.value.autoDir == null && !_uiState.value.isUsbDirectActive) {
+                        val lastUri = repo.getLastTreeUri()
+                        if (lastUri != null && forceReload) {
+                            loadTreeDirectory(lastUri)
+                        }
                     }
                 }
             }
+            return
         }
 
         // Priority 3: Persisted SAF tree URI
@@ -1038,79 +1788,107 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     private fun mountAndLoadUsbDirect(requestPermission: Boolean) {
         if (usbMountJob?.isActive == true) return
+        detectJob?.cancel()
+        fallbackTimeoutJob?.cancel()
+        loadSourceJob?.cancel()
+        loadGeneration++
         usbMountJob = viewModelScope.launch {
+            var handedOffToLoad = false
             _uiState.update {
                 it.copy(
                     isScanning = true,
-                    folderName = if (it.folderName.isBlank()) "连接 USB 直连…" else it.folderName
+                    folderName = if (it.folderName.isBlank()) AppStrings.get(R.string.status_connecting_usb_direct, "连接 USB 直连…") else it.folderName
                 )
             }
-            when (val res = UsbDirectDriveManager.mountOrReuse(getApplication(), requestPermissionIfNeeded = requestPermission)) {
-                is UsbMountResult.Mounted -> {
-                    declinedUsbDeviceKey = null
-                    activeUsbDeviceKey = res.session.target.deviceKey
-                    loadUsbDirectSession(res.session)
-                }
-                is UsbMountResult.PermissionDenied -> {
-                    // Only record user decline when explicitly rejected; timeouts stay retryable on next resume
-                    if (!res.timedOut) {
-                        declinedUsbDeviceKey = res.target.deviceKey
+            try {
+                when (val res = UsbDirectDriveManager.mountOrReuse(getApplication(), requestPermissionIfNeeded = requestPermission)) {
+                    is UsbMountResult.Mounted -> {
+                        declinedUsbDeviceKey = null
+                        activeUsbDeviceKey = res.session.target.deviceKey
+                        handedOffToLoad = true
+                        loadUsbDirectSession(res.session)
                     }
-                    val deniedMsg = if (res.timedOut) "USB 授权超时，已切至系统挂载" else "未授 USB 权限，已切至系统挂载"
-                    _uiState.update {
-                        val hasStaleDirect = it.isUsbDirectActive ||
-                            it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
-                        if (hasStaleDirect) {
-                            resetDirectDriveState(
-                                state = it,
-                                clearOnlyIfDirect = false,
-                                nextMessage = deniedMsg
-                            ).copy(isScanning = false)
+                    is UsbMountResult.PermissionDenied -> {
+                        // Only record user decline when explicitly rejected; timeouts stay retryable on next resume
+                        if (!res.timedOut) {
+                            declinedUsbDeviceKey = res.target.deviceKey
+                        }
+                        val deniedMsg = if (res.timedOut) {
+                            AppStrings.get(R.string.snack_usb_timeout, "USB 授权超时，已切至系统挂载")
                         } else {
-                            it.copy(
-                                isScanning = false,
-                                isUsbDirectActive = false,
-                                message = deniedMsg
-                            )
+                            AppStrings.get(R.string.snack_usb_denied, "未授 USB 权限，已切至系统挂载")
+                        }
+                        val prev = _uiState.getAndUpdate {
+                            val hasStaleDirect = it.isUsbDirectActive ||
+                                it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
+                            if (hasStaleDirect) {
+                                resetDirectDriveState(
+                                    state = it,
+                                    clearOnlyIfDirect = false,
+                                    nextMessage = deniedMsg
+                                ).copy(isScanning = false)
+                            } else {
+                                it.copy(
+                                    isScanning = false,
+                                    isUsbDirectActive = false,
+                                    message = deniedMsg
+                                )
+                            }
+                        }
+                        if (prev.isUsbDirectActive || prev.allPhotos.any { UsbDirectDriveManager.isDirectUri(it.uri) }) {
+                            lookLogJob?.cancel()
+                            A7cLookLogStore.invalidate()
+                        }
+                        fallbackToSystemMountAfterUsbDecline()
+                    }
+                    is UsbMountResult.Failed -> {
+                        val failMsg = AppStrings.get(R.string.snack_usb_direct_failed, "USB 直连失败：${res.reason}", res.reason)
+                        val prev = _uiState.getAndUpdate {
+                            val hasStaleDirect = it.isUsbDirectActive ||
+                                it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
+                            if (hasStaleDirect) {
+                                resetDirectDriveState(
+                                    state = it,
+                                    clearOnlyIfDirect = false,
+                                    nextMessage = failMsg
+                                ).copy(isScanning = false)
+                            } else {
+                                it.copy(
+                                    isScanning = false,
+                                    isUsbDirectActive = false,
+                                    message = failMsg
+                                )
+                            }
+                        }
+                        if (prev.isUsbDirectActive || prev.allPhotos.any { UsbDirectDriveManager.isDirectUri(it.uri) }) {
+                            lookLogJob?.cancel()
+                            A7cLookLogStore.invalidate()
+                        }
+                        fallbackToSystemMountAfterUsbDecline()
+                    }
+                    UsbMountResult.NoDevice -> {
+                        val prev = _uiState.getAndUpdate {
+                            val hasStaleDirect = it.isUsbDirectActive ||
+                                it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
+                            if (hasStaleDirect) {
+                                resetDirectDriveState(
+                                    state = it,
+                                    clearOnlyIfDirect = false,
+                                    nextMessage = it.message
+                                ).copy(isScanning = false)
+                            } else {
+                                it.copy(isScanning = false, isUsbDirectActive = false)
+                            }
+                        }
+                        if (prev.isUsbDirectActive || prev.allPhotos.any { UsbDirectDriveManager.isDirectUri(it.uri) }) {
+                            lookLogJob?.cancel()
+                            A7cLookLogStore.invalidate()
                         }
                     }
-                    fallbackToSystemMountAfterUsbDecline()
                 }
-                is UsbMountResult.Failed -> {
-                    val failMsg = "USB 直连失败：${res.reason}"
-                    _uiState.update {
-                        val hasStaleDirect = it.isUsbDirectActive ||
-                            it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
-                        if (hasStaleDirect) {
-                            resetDirectDriveState(
-                                state = it,
-                                clearOnlyIfDirect = false,
-                                nextMessage = failMsg
-                            ).copy(isScanning = false)
-                        } else {
-                            it.copy(
-                                isScanning = false,
-                                isUsbDirectActive = false,
-                                message = failMsg
-                            )
-                        }
-                    }
-                    fallbackToSystemMountAfterUsbDecline()
-                }
-                UsbMountResult.NoDevice -> {
-                    _uiState.update {
-                        val hasStaleDirect = it.isUsbDirectActive ||
-                            it.allPhotos.any { p -> UsbDirectDriveManager.isDirectUri(p.uri) }
-                        if (hasStaleDirect) {
-                            resetDirectDriveState(
-                                state = it,
-                                clearOnlyIfDirect = false,
-                                nextMessage = it.message
-                            ).copy(isScanning = false)
-                        } else {
-                            it.copy(isScanning = false, isUsbDirectActive = false)
-                        }
-                    }
+            } finally {
+                if (!handedOffToLoad) {
+                    _uiState.update { cur -> if (cur.isScanning) cur.copy(isScanning = false) else cur }
                 }
             }
         }
@@ -1122,8 +1900,10 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         detectJob?.cancel()
         detectJob = viewModelScope.launch {
             for (waitMs in listOf(300L, 1000L, 1200L)) {
-                val card = repo.detectRemovableCard()
+                if (UsbDirectDriveManager.isClaimingOrActive()) return@launch
+                val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
                 if (card != null) {
+                    if (UsbDirectDriveManager.isClaimingOrActive()) return@launch
                     loadAutoDirectory(card.scanDir, card.label)
                     return@launch
                 }
@@ -1134,8 +1914,12 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     private fun loadUsbDirectSession(session: UsbDirectSession) {
         cancelDirectXmpDebounceJobs()
+        loadSourceJob?.cancel()
+        val myGen = ++loadGeneration
+        lookLogJob?.cancel()
+        A7cLookLogStore.invalidate()
         warnedXmpWriteFailure = false
-        viewModelScope.launch {
+        loadSourceJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isUsbDirectActive = true,
@@ -1143,35 +1927,47 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     treeUri = null,
                     folderName = session.displayLabel,
                     isScanning = true,
+                    allPhotos = if (it.isUsbDirectActive) it.allPhotos else emptyList(),
                     selectedKeys = emptySet(),
                     unsyncedXmpKeys = emptySet(),
+                    lookLogSnapshot = null,
+                    selectedLookFilter = null,
                     previewPhotoKey = null,
-                        compareMode = CompareModeState.Inactive,
+                    compareMode = CompareModeState.Inactive,
                     pendingDeletePhotos = emptyList(),
                     pluginPendingUpdatePlan = null
                 )
             }
-            val photos = repo.scanUsbDirectSession(session)
-            val scannedKeys = photos.mapTo(HashSet(photos.size)) { it.key }
-            val restoredUnsynced = restoreUnsyncedKeys(
-                persisted = repo.getPendingCardSyncKeys(),
-                scannedKeys = scannedKeys,
-                volumeId = session.volumeId
-            )
-            val hasAvfInfo = session.nodesByRelPath.keys.any {
-                it.equals("AVF_INFO", ignoreCase = true) || it.startsWith("AVF_INFO/", ignoreCase = true)
-            }
-            _uiState.update {
-                it.copy(
-                    isScanning = false,
-                    hasSonyAvfInfo = hasAvfInfo,
-                    allPhotos = photos,
-                    unsyncedXmpKeys = restoredUnsynced,
-                    stagedDeleteKeys = it.stagedDeleteKeys.intersect(scannedKeys),
-                    message = if (photos.isEmpty()) "未找到 JPG" else null
+            try {
+                val photos = repo.scanUsbDirectSession(session)
+                if (loadGeneration != myGen) return@launch
+                val scannedKeys = photos.mapTo(HashSet(photos.size)) { it.key }
+                val restoredUnsynced = restoreUnsyncedKeys(
+                    persisted = repo.getPendingCardSyncKeys(),
+                    scannedKeys = scannedKeys,
+                    volumeId = session.volumeId
                 )
+                val hasAvfInfo = session.nodesByRelPath.keys.any {
+                    it.equals("AVF_INFO", ignoreCase = true) || it.startsWith("AVF_INFO/", ignoreCase = true)
+                }
+                if (loadGeneration != myGen) return@launch
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        hasSonyAvfInfo = hasAvfInfo,
+                        allPhotos = photos,
+                        unsyncedXmpKeys = restoredUnsynced,
+                        stagedDeleteKeys = it.stagedDeleteKeys.intersect(scannedKeys),
+                        message = if (photos.isEmpty()) AppStrings.get(R.string.snack_no_jpg_found, "未找到 JPG") else null
+                    )
+                }
+                refreshLookLogSilently()
+                refreshPluginCard()
+            } finally {
+                if (loadGeneration == myGen) {
+                    _uiState.update { cur -> if (cur.isScanning) cur.copy(isScanning = false) else cur }
+                }
             }
-            refreshPluginCard()
         }
     }
 
@@ -1207,7 +2003,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                             isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive(),
                             isDirectDriveEnabled = false
                         )
-                    } else if (repo.detectRemovableCard() == null) {
+                    } else if (withContext(Dispatchers.IO) { repo.detectRemovableCard() } == null) {
                         fallbackAdvisor.onMountTimeoutCheck(
                             deviceKey = devKey,
                             hasAllFilesAccess = repo.hasAllFilesAccess(),
@@ -1233,7 +2029,14 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             }
             for (waitMs in listOf(400L, 1000L, 1600L)) {
                 delay(waitMs)
-                val card = repo.detectRemovableCard()
+                if (shouldAbortSystemDetectLoop(
+                        enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                        isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                    ) && UsbDirectDriveManager.findConnectedDevice(getApplication()) != null
+                ) {
+                    return@launch
+                }
+                val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
                 if (card != null) {
                     fallbackAdvisor.onVolumeMounted(devKey)
                     fallbackTimeoutJob?.cancel()
@@ -1261,7 +2064,14 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 mountAndLoadUsbDirect(requestPermission = true)
                 return@launch
             }
-            val card = repo.detectRemovableCard()
+            if (shouldAbortSystemDetectLoop(
+                    enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                    isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                ) && UsbDirectDriveManager.findConnectedDevice(getApplication()) != null
+            ) {
+                return@launch
+            }
+            val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
             if (card != null) {
                 loadAutoDirectory(card.scanDir, card.label)
             }
@@ -1272,6 +2082,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         OtgDiagnostics.log("USB", if (forceResetDirectSession) "直驱探活失联，强制清理直驱状态" else "收到 USB 物理拔出广播")
         detectJob?.cancel()
         usbMountJob?.cancel()
+        loadSourceJob?.cancel()
+        loadGeneration++
         fallbackTimeoutJob?.cancel()
         declinedUsbDeviceKey = null
         val prevKey = activeUsbDeviceKey ?: lastObservedUsbDeviceKey
@@ -1286,6 +2098,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         refreshLastOtgHealthRecord()
         if (forceResetDirectSession || stillConnected == null || stillConnected.deviceKey != activeUsbDeviceKey) {
             cancelDirectXmpDebounceJobs()
+            lookLogJob?.cancel()
+            A7cLookLogStore.invalidate()
             UsbDirectDriveManager.releaseSession("usb-detached")
             activeUsbDeviceKey = null
             if (_uiState.value.isUsbDirectActive || forceResetDirectSession) {
@@ -1294,7 +2108,11 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     resetDirectDriveState(
                         state = it,
                         clearOnlyIfDirect = false,
-                        nextMessage = if (clearedStaged > 0) "已拔卡，清空 $clearedStaged 张未提交的待删记录" else it.message
+                        nextMessage = if (clearedStaged > 0) {
+                            AppStrings.get(R.string.snack_card_removed_cleared, "已拔卡，清空 $clearedStaged 张未提交的待删记录", clearedStaged)
+                        } else {
+                            it.message
+                        }
                     )
                 }
             }
@@ -1352,11 +2170,28 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         }
         val granted = repo.hasAllFilesAccess()
         if (granted) {
-            val card = repo.detectRemovableCard()
-            if (card != null) {
-                loadAutoDirectory(card.scanDir, card.label)
-                return
+            detectJob?.cancel()
+            detectJob = viewModelScope.launch {
+                val card = withContext(Dispatchers.IO) { repo.detectRemovableCard() }
+                if (shouldAbortSystemDetectLoop(
+                        enableUsbDirectDrive = _uiState.value.settings.enableUsbDirectDrive,
+                        isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                    ) && UsbDirectDriveManager.findConnectedDevice(getApplication()) != null
+                ) {
+                    return@launch
+                }
+                if (card != null) {
+                    loadAutoDirectory(card.scanDir, card.label)
+                    return@launch
+                }
+                val uri = _uiState.value.treeUri
+                if (uri != null) {
+                    loadTreeDirectory(uri)
+                } else {
+                    checkAutoDetect(forceReload = true)
+                }
             }
+            return
         }
         val uri = state.treeUri
         if (uri != null) {
@@ -1367,8 +2202,12 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun loadAutoDirectory(scanDir: File, label: String) {
+        loadSourceJob?.cancel()
+        val myGen = ++loadGeneration
+        lookLogJob?.cancel()
+        A7cLookLogStore.invalidate()
         warnedXmpWriteFailure = false
-        viewModelScope.launch {
+        loadSourceJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isUsbDirectActive = false,
@@ -1377,91 +2216,126 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     treeUri = null,
                     folderName = label,
                     isScanning = true,
+                    allPhotos = if (it.isUsbDirectActive) emptyList() else it.allPhotos,
                     selectedKeys = emptySet(),
                     unsyncedXmpKeys = emptySet(),
                     stagedDeleteKeys = emptySet(),
                     showDirectCommitSheet = false,
+                    lookLogSnapshot = null,
+                    selectedLookFilter = null,
                     previewPhotoKey = null,
-                        compareMode = CompareModeState.Inactive,
+                    compareMode = CompareModeState.Inactive,
                     pendingDeletePhotos = emptyList(),
                     pluginPendingUpdatePlan = null
                 )
             }
-            val photos = repo.scanJpgFiles(scanDir)
-            val hasAvfInfo = repo.hasSonyAvfInfoInDir(scanDir)
-            if (!_uiState.value.settings.enableUsbDirectDrive) {
-                val devKey = currentUsbDeviceKeyOrFallback()
-                val stillMounted = repo.detectRemovableCard() != null
-                fallbackAdvisor.onDirectoryScanned(
-                    deviceKey = devKey,
-                    volumePath = scanDir.absolutePath,
-                    photoCount = photos.size,
-                    isVolumeStillMounted = stillMounted,
-                    isDirectDriveEnabled = false,
-                    isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
-                )?.let { emitFallbackRecommendation(it) }
-            }
-            _uiState.update {
-                it.copy(
-                    isScanning = false,
-                    hasSonyAvfInfo = hasAvfInfo,
-                    allPhotos = photos,
-                    message = if (photos.isEmpty()) "未找到 JPG" else null
-                )
-            }
-            if (photos.isNotEmpty() && _uiState.value.settings.syncRatingToXmp) {
-                val scannedKeys = photos.mapTo(HashSet(photos.size)) { it.key }
-                val currentVolId = extractVolumeIdFromMountPath(scanDir.absolutePath)
-                val pendingToFlush = restoreUnsyncedKeys(repo.getPendingCardSyncKeys(), scannedKeys, volumeId = currentVolId)
-                if (pendingToFlush.isNotEmpty()) {
-                    val flushRes = repo.flushPendingXmpInSystemMode(photos, pendingToFlush)
-                    if (flushRes.succeededKeys.isNotEmpty()) {
-                        _uiState.update { cur ->
-                            val updatedPhotos = mergeXmpFilesIntoPhotos(cur.allPhotos, flushRes.updatedXmpFiles)
-                            cur.copy(
-                                allPhotos = updatedPhotos,
-                                message = "已自动补写 ${flushRes.succeededKeys.size} 项评价 (.xmp)"
-                            )
+            try {
+                val photos = repo.scanJpgFiles(scanDir)
+                if (loadGeneration != myGen) return@launch
+                val hasAvfInfo = repo.hasSonyAvfInfoInDir(scanDir)
+                if (!_uiState.value.settings.enableUsbDirectDrive) {
+                    val devKey = currentUsbDeviceKeyOrFallback()
+                    val stillMounted = withContext(Dispatchers.IO) { repo.detectRemovableCard() != null }
+                    fallbackAdvisor.onDirectoryScanned(
+                        deviceKey = devKey,
+                        volumePath = scanDir.absolutePath,
+                        photoCount = photos.size,
+                        isVolumeStillMounted = stillMounted,
+                        isDirectDriveEnabled = false,
+                        isClaimingOrActive = UsbDirectDriveManager.isClaimingOrActive()
+                    )?.let { emitFallbackRecommendation(it) }
+                }
+                if (loadGeneration != myGen) return@launch
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        hasSonyAvfInfo = hasAvfInfo,
+                        allPhotos = photos,
+                        message = if (photos.isEmpty()) AppStrings.get(R.string.snack_no_jpg_found, "未找到 JPG") else null
+                    )
+                }
+                if (photos.isNotEmpty() && _uiState.value.settings.syncRatingToXmp) {
+                    val scannedKeys = photos.mapTo(HashSet(photos.size)) { it.key }
+                    val currentVolId = extractVolumeIdFromMountPath(scanDir.absolutePath)
+                    val pendingToFlush = restoreUnsyncedKeys(repo.getPendingCardSyncKeys(), scannedKeys, volumeId = currentVolId)
+                    if (pendingToFlush.isNotEmpty()) {
+                        val flushRes = repo.flushPendingXmpInSystemMode(photos, pendingToFlush)
+                        if (loadGeneration != myGen) return@launch
+                        if (flushRes.succeededKeys.isNotEmpty()) {
+                            _uiState.update { cur ->
+                                val updatedPhotos = mergeXmpFilesIntoPhotos(cur.allPhotos, flushRes.updatedXmpFiles)
+                                cur.copy(
+                                    allPhotos = updatedPhotos,
+                                    message = AppStrings.get(
+                                        R.string.snack_auto_flushed_xmp,
+                                        "已自动补写 ${flushRes.succeededKeys.size} 项评价 (.xmp)",
+                                        flushRes.succeededKeys.size
+                                    )
+                                )
+                            }
                         }
                     }
                 }
+                if (loadGeneration != myGen) return@launch
+                refreshLookLogSilently()
+                refreshPluginCard()
+            } finally {
+                if (loadGeneration == myGen) {
+                    _uiState.update { cur -> if (cur.isScanning) cur.copy(isScanning = false) else cur }
+                }
             }
-            refreshPluginCard()
         }
     }
 
     private fun loadTreeDirectory(uri: Uri) {
+        loadSourceJob?.cancel()
+        val myGen = ++loadGeneration
+        lookLogJob?.cancel()
+        A7cLookLogStore.invalidate()
         warnedXmpWriteFailure = false
-        viewModelScope.launch {
+        loadSourceJob = viewModelScope.launch {
+            val resolvedFolderName = withContext(Dispatchers.IO) { repo.getFolderDisplayName(uri) }
+            if (loadGeneration != myGen) return@launch
             _uiState.update {
                 it.copy(
                     isUsbDirectActive = false,
                     hasSonyAvfInfo = false,
                     autoDir = null,
                     treeUri = uri,
-                    folderName = repo.getFolderDisplayName(uri),
+                    folderName = resolvedFolderName,
                     isScanning = true,
                     selectedKeys = emptySet(),
                     unsyncedXmpKeys = emptySet(),
                     stagedDeleteKeys = emptySet(),
                     showDirectCommitSheet = false,
+                    lookLogSnapshot = null,
+                    selectedLookFilter = null,
                     previewPhotoKey = null,
-                        compareMode = CompareModeState.Inactive,
+                    compareMode = CompareModeState.Inactive,
                     pendingDeletePhotos = emptyList(),
                     pluginPendingUpdatePlan = null
                 )
             }
-            val photos = repo.scanJpgPhotos(uri)
-            val hasAvfInfo = repo.hasSonyAvfInfoInTree(uri)
-            _uiState.update {
-                it.copy(
-                    isScanning = false,
-                    hasSonyAvfInfo = hasAvfInfo,
-                    allPhotos = photos,
-                    message = if (photos.isEmpty()) "未找到 JPG" else null
-                )
+            try {
+                val photos = repo.scanJpgPhotos(uri)
+                if (loadGeneration != myGen) return@launch
+                val hasAvfInfo = repo.hasSonyAvfInfoInTree(uri)
+                if (loadGeneration != myGen) return@launch
+                _uiState.update {
+                    it.copy(
+                        isScanning = false,
+                        hasSonyAvfInfo = hasAvfInfo,
+                        allPhotos = photos,
+                        message = if (photos.isEmpty()) AppStrings.get(R.string.snack_no_jpg_found, "未找到 JPG") else null
+                    )
+                }
+                refreshLookLogSilently()
+                refreshPluginCard()
+            } finally {
+                if (loadGeneration == myGen) {
+                    _uiState.update { cur -> if (cur.isScanning) cur.copy(isScanning = false) else cur }
+                }
             }
-            refreshPluginCard()
         }
     }
 
@@ -1520,14 +2394,66 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(importFilter = filter) }
     }
 
+    fun setLookFilter(lookName: String?) {
+        _uiState.update { current ->
+            val next = if (current.selectedLookFilter == lookName) null else lookName
+            current.copy(selectedLookFilter = next)
+        }
+    }
+
     fun resetFilters() {
         _uiState.update {
             it.copy(
                 importFilter = ImportFilter.ALL,
                 flagFilter = FlagFilter.ALL,
-                selectedStarFilters = emptySet()
+                selectedStarFilters = emptySet(),
+                selectedLookFilter = null
             )
         }
+    }
+
+    fun refreshLookLogSilently(forceRefresh: Boolean = false) {
+        lookLogJob?.cancel()
+        lookLogJob = viewModelScope.launch {
+            val state = _uiState.value
+            val expectedUsbSessionId = if (state.isUsbDirectActive) UsbDirectDriveManager.getActiveSession()?.sessionId else null
+            val expectedAutoDir = state.autoDir
+            val expectedTreeUri = state.treeUri
+            val rootDir = expectedAutoDir?.let { dir ->
+                if (dir.name.equals("DCIM", ignoreCase = true)) dir.parentFile ?: dir else dir
+            }
+            val snapshot = A7cLookLogStore.loadForActiveCard(
+                context = getApplication<Application>(),
+                cardRootDir = rootDir,
+                safTreeUri = expectedTreeUri,
+                forceRefresh = forceRefresh
+            ) ?: return@launch
+            _uiState.update { cur ->
+                val sameSource = if (expectedUsbSessionId != null) {
+                    cur.isUsbDirectActive && UsbDirectDriveManager.getActiveSession()?.sessionId == expectedUsbSessionId
+                } else {
+                    !cur.isUsbDirectActive && cur.autoDir == expectedAutoDir && cur.treeUri == expectedTreeUri
+                }
+                if (!sameSource) return@update cur
+                val keepLook = cur.selectedLookFilter?.takeIf { sel ->
+                    snapshot.distinctActiveLookNames.any { it.equals(sel, ignoreCase = true) }
+                }
+                cur.copy(
+                    lookLogSnapshot = snapshot,
+                    selectedLookFilter = keepLook
+                )
+            }
+        }
+    }
+
+    fun resolveLookMatch(photo: SdPhoto, metadata: PhotoMetadata? = null): A7cLookMatch? {
+        val entries = _uiState.value.lookLogSnapshot?.entries.orEmpty()
+        if (entries.isEmpty()) return null
+        val exifDt = metadata?.dateTimeOriginal
+        if (!exifDt.isNullOrBlank()) {
+            return A7cLookLogParser.matchByExifDateTime(entries, exifDt)
+        }
+        return A7cLookLogParser.matchByLastModifiedMillis(entries, photo.lastModified)
     }
 
     fun refreshImportedStatus() {
@@ -1553,7 +2479,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun startCompareFromPreview(anchorPhotoKey: String) {
         val state = _uiState.value
         if (state.visiblePhotos.size < 2) {
-            showMessage("至少需要 2 张照片才能对比")
+            showMessage(AppStrings.get(R.string.snack_need_2_to_compare, "至少需要 2 张照片才能对比"))
             return
         }
         _uiState.update {
@@ -1733,22 +2659,27 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     importTotal = 1
                 )
             }
-            val result = repo.importSingleCropToGallery(photo) { done, total ->
-                _uiState.update { it.copy(importCompleted = done, importTotal = total) }
-            }
-            val importedKeys = repo.syncImportedKeysWithGallery()
-            _uiState.update { current ->
-                val refreshed = applyLiveImportedKeys(current.allPhotos, importedKeys)
-                val msg = if (result.failedCount == 0 && result.cropSuccessCount > 0) {
-                    "已导入裁切图 ${photo.croppedVariant?.exportDisplayName().orEmpty()}"
-                } else {
-                    "裁切图导入失败"
+            try {
+                val result = repo.importSingleCropToGallery(photo) { done, total ->
+                    _uiState.update { it.copy(importCompleted = done, importTotal = total) }
                 }
-                current.copy(
-                    isImporting = false,
-                    allPhotos = refreshed,
-                    message = msg
-                )
+                val importedKeys = repo.syncImportedKeysWithGallery()
+                _uiState.update { current ->
+                    val refreshed = applyLiveImportedKeys(current.allPhotos, importedKeys)
+                    val msg = if (result.failedCount == 0 && result.cropSuccessCount > 0) {
+                        val cropName = photo.croppedVariant?.exportDisplayName().orEmpty()
+                        AppStrings.get(R.string.snack_crop_imported, "已导入裁切图 $cropName", cropName)
+                    } else {
+                        AppStrings.get(R.string.snack_crop_import_failed, "裁切图导入失败")
+                    }
+                    current.copy(
+                        isImporting = false,
+                        allPhotos = refreshed,
+                        message = msg
+                    )
+                }
+            } finally {
+                _uiState.update { cur -> if (cur.isImporting) cur.copy(isImporting = false) else cur }
             }
         }
     }
@@ -1758,6 +2689,134 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val targets = state.allPhotos.filter { it.key in state.selectedKeys }
         if (targets.isEmpty()) return
         importList(targets, clearCurrentSelection = true, includeCroppedVariants = true)
+    }
+
+    fun exportSingleWithWatermark(photo: SdPhoto, style: WatermarkStyle, metadataHint: PhotoMetadata? = null) {
+        exportListWithWatermark(
+            targets = listOf(photo),
+            style = style,
+            metadataByKey = if (metadataHint != null) mapOf(photo.key to metadataHint) else emptyMap(),
+            clearCurrentSelection = false
+        )
+    }
+
+    fun exportSelectedWithWatermark(style: WatermarkStyle) {
+        val state = _uiState.value
+        val targets = state.allPhotos.filter { it.key in state.selectedKeys }
+        if (targets.isEmpty()) return
+        exportListWithWatermark(
+            targets = targets,
+            style = style,
+            metadataByKey = emptyMap(),
+            clearCurrentSelection = true
+        )
+    }
+
+    private fun exportListWithWatermark(
+        targets: List<SdPhoto>,
+        style: WatermarkStyle,
+        metadataByKey: Map<String, PhotoMetadata>,
+        clearCurrentSelection: Boolean
+    ) {
+        if (_uiState.value.isBusy || targets.isEmpty() || !style.isExportable) return
+        val settings = _uiState.value.settings
+        val exportMode = settings.watermarkExportMode
+        val resolution = settings.watermarkExportResolution
+        val lookNameLanguage = settings.watermarkLookNameLanguage
+        val alsoImportOriginal = exportMode == WatermarkExportMode.ORIGINAL_AND_WATERMARK
+        val totalSteps = targets.size * if (alsoImportOriginal) 2 else 1
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isImporting = true,
+                    importCompleted = 0,
+                    importTotal = totalSteps
+                )
+            }
+
+            var wmSuccess = 0
+            var wmFailed = 0
+            var origSuccess = 0
+            var completed = 0
+            var summaryMsg: String? = null
+            var refreshedImportedKeys: Set<String>? = null
+
+            try {
+                for (photo in targets) {
+                    val meta = metadataByKey[photo.key]
+                    val look = resolveLookMatch(photo, meta)
+                    val ok = OtgThumbnailLoader.withHighPriorityOtg {
+                        PhotoWatermarkRenderer.exportPhotoWithWatermark(
+                            context = getApplication<Application>(),
+                            photo = photo,
+                            style = style,
+                            lookMatch = look,
+                            metadataHint = meta,
+                            exportMode = exportMode,
+                            resolution = resolution,
+                            lookNameLanguage = lookNameLanguage
+                        )
+                    }
+                    if (ok) wmSuccess++ else wmFailed++
+                    completed++
+                    _uiState.update { it.copy(importCompleted = completed, importTotal = totalSteps) }
+
+                    if (alsoImportOriginal) {
+                        val origRes = repo.importPhotosToGallery(
+                            photos = listOf(photo),
+                            includeCroppedVariants = false,
+                            onProgress = { _, _ -> }
+                        )
+                        origSuccess += origRes.successCount
+                        completed++
+                        _uiState.update { it.copy(importCompleted = completed, importTotal = totalSteps) }
+                    }
+                }
+
+                if (alsoImportOriginal) {
+                    refreshedImportedKeys = repo.syncImportedKeysWithGallery()
+                }
+
+                summaryMsg = if (targets.size == 1) {
+                    if (wmSuccess > 0) {
+                        if (alsoImportOriginal && origSuccess > 0) {
+                            AppStrings.get(R.string.snack_wm_imported_single_with_orig, "已导入水印图（${style.label}）及原图", style.label)
+                        } else {
+                            AppStrings.get(R.string.snack_wm_imported_single, "已导入水印图（${style.label}）", style.label)
+                        }
+                    } else {
+                        AppStrings.get(R.string.snack_wm_export_failed, "水印图导出失败")
+                    }
+                } else {
+                    buildString {
+                        append(AppStrings.get(R.string.snack_wm_exported_multi, "已导出 $wmSuccess 张水印图（${style.label}）", wmSuccess, style.label))
+                        if (alsoImportOriginal && origSuccess > 0) {
+                            append(AppStrings.get(R.string.snack_wm_exported_orig_suffix, "，原图 $origSuccess 张", origSuccess))
+                        }
+                        if (wmFailed > 0) {
+                            append(AppStrings.get(R.string.snack_wm_exported_fail_suffix, "，失败 $wmFailed 张", wmFailed))
+                        }
+                    }
+                }
+            } finally {
+                val importedKeysSnapshot = refreshedImportedKeys
+                val msgSnapshot = summaryMsg
+                _uiState.update { cur ->
+                    val updatedPhotos = if (importedKeysSnapshot != null) {
+                        applyLiveImportedKeys(cur.allPhotos, importedKeysSnapshot)
+                    } else {
+                        cur.allPhotos
+                    }
+                    cur.copy(
+                        isImporting = false,
+                        allPhotos = updatedPhotos,
+                        selectedKeys = if (clearCurrentSelection && msgSnapshot != null) emptySet() else cur.selectedKeys,
+                        message = msgSnapshot ?: cur.message
+                    )
+                }
+            }
+        }
     }
 
     private fun importList(
@@ -1779,33 +2838,51 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     importTotal = estimatedTotal
                 )
             }
-            val result = repo.importPhotosToGallery(
-                photos = targets,
-                includeCroppedVariants = includeCroppedVariants
-            ) { done, total ->
-                _uiState.update { it.copy(importCompleted = done, importTotal = total) }
-            }
-            val importedKeys = repo.syncImportedKeysWithGallery()
-            _uiState.update { current ->
-                val refreshed = applyLiveImportedKeys(current.allPhotos, importedKeys)
-                val baseSuccess = if (result.successCount > 0 && result.cropSuccessCount > 0) {
-                    "已导入 ${result.successCount} 张照片（含 ${result.cropSuccessCount} 张裁切图）"
-                } else if (result.cropSuccessCount > 0 && result.successCount == 0) {
-                    "已导入 ${result.cropSuccessCount} 张裁切图"
-                } else {
-                    "已导入 ${result.successCount} 张"
+            try {
+                val result = repo.importPhotosToGallery(
+                    photos = targets,
+                    includeCroppedVariants = includeCroppedVariants
+                ) { done, total ->
+                    _uiState.update { it.copy(importCompleted = done, importTotal = total) }
                 }
-                val msg = if (result.failedCount == 0) {
-                    baseSuccess
-                } else {
-                    "$baseSuccess，失败 ${result.failedCount} 张"
+                val importedKeys = repo.syncImportedKeysWithGallery()
+                _uiState.update { current ->
+                    val refreshed = applyLiveImportedKeys(current.allPhotos, importedKeys)
+                    val baseSuccess = if (result.successCount > 0 && result.cropSuccessCount > 0) {
+                        AppStrings.get(
+                            R.string.snack_imported_with_crops,
+                            "已导入 ${result.successCount} 张照片（含 ${result.cropSuccessCount} 张裁切图）",
+                            result.successCount,
+                            result.cropSuccessCount
+                        )
+                    } else if (result.cropSuccessCount > 0 && result.successCount == 0) {
+                        AppStrings.get(
+                            R.string.snack_imported_crops_only,
+                            "已导入 ${result.cropSuccessCount} 张裁切图",
+                            result.cropSuccessCount
+                        )
+                    } else {
+                        AppStrings.get(R.string.snack_imported_photos, "已导入 ${result.successCount} 张", result.successCount)
+                    }
+                    val msg = if (result.failedCount == 0) {
+                        baseSuccess
+                    } else {
+                        AppStrings.get(
+                            R.string.snack_imported_partial_fail,
+                            "$baseSuccess，失败 ${result.failedCount} 张",
+                            baseSuccess,
+                            result.failedCount
+                        )
+                    }
+                    current.copy(
+                        isImporting = false,
+                        allPhotos = refreshed,
+                        selectedKeys = if (clearCurrentSelection) emptySet() else current.selectedKeys,
+                        message = msg
+                    )
                 }
-                current.copy(
-                    isImporting = false,
-                    allPhotos = refreshed,
-                    selectedKeys = if (clearCurrentSelection) emptySet() else current.selectedKeys,
-                    message = msg
-                )
+            } finally {
+                _uiState.update { cur -> if (cur.isImporting) cur.copy(isImporting = false) else cur }
             }
         }
     }
@@ -1852,6 +2929,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val shouldClear = !clearOnlyIfDirect || state.isUsbDirectActive
         return state.copy(
             isUsbDirectActive = false,
+            isScanning = false,
             hasSonyAvfInfo = if (shouldClear) false else state.hasSonyAvfInfo,
             folderName = if (shouldClear) "" else state.folderName,
             allPhotos = if (shouldClear) emptyList() else state.allPhotos,
@@ -1859,6 +2937,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             unsyncedXmpKeys = emptySet(),
             stagedDeleteKeys = emptySet(),
             showDirectCommitSheet = false,
+            lookLogSnapshot = if (shouldClear) null else state.lookLogSnapshot,
+            selectedLookFilter = if (shouldClear) null else state.selectedLookFilter,
             previewPhotoKey = null,
             compareMode = CompareModeState.Inactive,
             pendingDeletePhotos = if (clearPendingDelete) emptyList() else state.pendingDeletePhotos,
@@ -1946,61 +3026,65 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
-            val result = repo.deletePhotosFromCard(
-                photos = targets,
-                deleteRelatedFiles = deleteRelated,
-                writeMode = state.settings.usbDirectWriteMode
-            ) { done, total ->
-                _uiState.update { it.copy(deleteCompleted = done, deleteTotal = total) }
-            }
-
-            _uiState.update { current ->
-                val oldVisible = current.visiblePhotos
-                val oldPreviewKey = current.previewPhotoKey
-                val oldPreviewIndex = if (oldPreviewKey != null) {
-                    oldVisible.indexOfFirst { it.key == oldPreviewKey }
-                } else {
-                    -1
+            try {
+                val result = repo.deletePhotosFromCard(
+                    photos = targets,
+                    deleteRelatedFiles = deleteRelated,
+                    writeMode = state.settings.usbDirectWriteMode
+                ) { done, total ->
+                    _uiState.update { it.copy(deleteCompleted = done, deleteTotal = total) }
                 }
 
-                val remainingAll = current.allPhotos.filterNot { it.key in result.deletedKeys }
-                // Any in-flight direct XMP write cancelled for a photo that survived deletion
-                // (e.g. camera-locked AM_RDO or write failure) remains pending card sync.
-                val survivingCancelledXmp = filterKeysNeedingXmpSync(
-                    cancelledDirectXmpKeys - result.deletedKeys,
-                    remainingAll
-                )
-                val updatedState = current.copy(
-                    isDeleting = false,
-                    allPhotos = remainingAll,
-                    selectedKeys = current.selectedKeys - result.deletedKeys,
-                    unsyncedXmpKeys = (current.unsyncedXmpKeys - result.deletedKeys) + survivingCancelledXmp,
-                    stagedDeleteKeys = current.stagedDeleteKeys - result.deletedKeys
-                )
-                val remainingVisible = updatedState.visiblePhotos
-                val (nextCompareMode, nextPreviewKey) = settleFocusAfterDeletion(
-                    currentCompareMode = current.compareMode,
-                    deletedKeys = result.deletedKeys,
-                    oldPreviewKey = oldPreviewKey,
-                    oldPreviewIndex = oldPreviewIndex,
-                    remainingVisible = remainingVisible
-                )
+                _uiState.update { current ->
+                    val oldVisible = current.visiblePhotos
+                    val oldPreviewKey = current.previewPhotoKey
+                    val oldPreviewIndex = if (oldPreviewKey != null) {
+                        oldVisible.indexOfFirst { it.key == oldPreviewKey }
+                    } else {
+                        -1
+                    }
 
-                val msg = buildDeleteMessage(
-                    deletedPhotos = result.deletedPhotos,
-                    deletedRawFiles = result.deletedRawFiles,
-                    deletedSidecarFiles = result.deletedSidecarFiles,
-                    deletedCropFiles = result.deletedCropFiles,
-                    failedPhotos = result.failedPhotos,
-                    skippedProtectedPhotos = result.skippedProtectedPhotos,
-                    isAutoDirMode = current.autoDir != null || current.isUsbDirectActive
-                )
+                    val remainingAll = current.allPhotos.filterNot { it.key in result.deletedKeys }
+                    // Any in-flight direct XMP write cancelled for a photo that survived deletion
+                    // (e.g. camera-locked AM_RDO or write failure) remains pending card sync.
+                    val survivingCancelledXmp = filterKeysNeedingXmpSync(
+                        cancelledDirectXmpKeys - result.deletedKeys,
+                        remainingAll
+                    )
+                    val updatedState = current.copy(
+                        isDeleting = false,
+                        allPhotos = remainingAll,
+                        selectedKeys = current.selectedKeys - result.deletedKeys,
+                        unsyncedXmpKeys = (current.unsyncedXmpKeys - result.deletedKeys) + survivingCancelledXmp,
+                        stagedDeleteKeys = current.stagedDeleteKeys - result.deletedKeys
+                    )
+                    val remainingVisible = updatedState.visiblePhotos
+                    val (nextCompareMode, nextPreviewKey) = settleFocusAfterDeletion(
+                        currentCompareMode = current.compareMode,
+                        deletedKeys = result.deletedKeys,
+                        oldPreviewKey = oldPreviewKey,
+                        oldPreviewIndex = oldPreviewIndex,
+                        remainingVisible = remainingVisible
+                    )
 
-                updatedState.copy(
-                    previewPhotoKey = nextPreviewKey,
-                    compareMode = nextCompareMode,
-                    message = msg
-                )
+                    val msg = buildDeleteMessage(
+                        deletedPhotos = result.deletedPhotos,
+                        deletedRawFiles = result.deletedRawFiles,
+                        deletedSidecarFiles = result.deletedSidecarFiles,
+                        deletedCropFiles = result.deletedCropFiles,
+                        failedPhotos = result.failedPhotos,
+                        skippedProtectedPhotos = result.skippedProtectedPhotos,
+                        isAutoDirMode = current.autoDir != null || current.isUsbDirectActive
+                    )
+
+                    updatedState.copy(
+                        previewPhotoKey = nextPreviewKey,
+                        compareMode = nextCompareMode,
+                        message = msg
+                    )
+                }
+            } finally {
+                _uiState.update { cur -> if (cur.isDeleting) cur.copy(isDeleting = false) else cur }
             }
         }
     }
@@ -2015,35 +3099,58 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         isAutoDirMode: Boolean
     ): String {
         val protectedSuffix = if (skippedProtectedPhotos > 0) {
-            "，已跳过 $skippedProtectedPhotos 张相机内加锁保护的照片"
+            AppStrings.get(
+                R.string.delete_res_protected_suffix,
+                "，已跳过 $skippedProtectedPhotos 张相机内加锁保护的照片",
+                skippedProtectedPhotos
+            )
         } else {
             ""
         }
         if (deletedPhotos == 0 && skippedProtectedPhotos > 0 && failedPhotos == 0) {
-            return "已跳过 $skippedProtectedPhotos 张相机内加锁保护的照片"
+            return AppStrings.get(
+                R.string.delete_res_protected_only,
+                "已跳过 $skippedProtectedPhotos 张相机内加锁保护的照片",
+                skippedProtectedPhotos
+            )
         }
         if (deletedPhotos == 0 && failedPhotos > 0) {
             return if (isAutoDirMode) {
-                "删除失败，请检查 SD 卡写保护或改用「手动选目录」授权$protectedSuffix"
+                AppStrings.get(
+                    R.string.delete_res_fail_direct,
+                    "删除失败，请检查 SD 卡写保护或改用「手动选目录」授权$protectedSuffix",
+                    protectedSuffix
+                )
             } else {
-                "删除失败，请重新选择目录并授予写入权限$protectedSuffix"
+                AppStrings.get(
+                    R.string.delete_res_fail_saf,
+                    "删除失败，请重新选择目录并授予写入权限$protectedSuffix",
+                    protectedSuffix
+                )
             }
         }
 
         val extras = buildList {
-            if (deletedRawFiles > 0) add("$deletedRawFiles 个 RAW")
-            if (deletedCropFiles > 0) add("$deletedCropFiles 张裁切图")
-            if (deletedSidecarFiles > 0) add("$deletedSidecarFiles 个关联文件")
+            if (deletedRawFiles > 0) add(AppStrings.get(R.string.delete_extra_raw, "$deletedRawFiles 个 RAW", deletedRawFiles))
+            if (deletedCropFiles > 0) add(AppStrings.get(R.string.delete_extra_crop, "$deletedCropFiles 张裁切图", deletedCropFiles))
+            if (deletedSidecarFiles > 0) add(AppStrings.get(R.string.delete_extra_sidecar, "$deletedSidecarFiles 个关联文件", deletedSidecarFiles))
         }
 
         val successPart = if (extras.isEmpty()) {
-            "已删除 $deletedPhotos 张照片"
+            AppStrings.get(R.string.delete_res_ok, "已删除 $deletedPhotos 张照片", deletedPhotos)
         } else {
-            "已删除 $deletedPhotos 张照片及 ${extras.joinToString("、")}"
+            val extraText = extras.joinToString(AppStrings.get(R.string.common_list_separator, "、"))
+            AppStrings.get(R.string.delete_res_ok_with_extras, "已删除 $deletedPhotos 张照片及 $extraText", deletedPhotos, extraText)
         }
 
         return if (failedPhotos > 0) {
-            "$successPart，失败 $failedPhotos 张$protectedSuffix"
+            AppStrings.get(
+                R.string.delete_res_partial_fail,
+                "$successPart，失败 $failedPhotos 张$protectedSuffix",
+                successPart,
+                failedPhotos,
+                protectedSuffix
+            )
         } else {
             "$successPart$protectedSuffix"
         }
@@ -2058,25 +3165,44 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isRunningDiagnostics = true,
-                    diagProgress = "正在准备诊断测试…",
+                    diagReportKind = DiagReportKind.OTG_BENCHMARK,
+                    diagProgress = AppStrings.get(R.string.diag_preparing, "正在准备诊断测试…"),
                     diagReport = ""
                 )
             }
-            val report = OtgDiagnostics.runDiagnosticSuite(
-                context = getApplication(),
-                photos = state.allPhotos,
-                autoDir = state.autoDir,
-                treeUri = state.treeUri,
-                onProgress = { msg ->
-                    _uiState.update { it.copy(diagProgress = msg) }
-                }
-            )
-            _uiState.update {
-                it.copy(
-                    isRunningDiagnostics = false,
-                    diagProgress = "诊断完成",
-                    diagReport = report
+            try {
+                val report = OtgDiagnostics.runDiagnosticSuite(
+                    context = getApplication(),
+                    photos = state.allPhotos,
+                    autoDir = state.autoDir,
+                    treeUri = state.treeUri,
+                    onProgress = { msg ->
+                        _uiState.update { it.copy(diagProgress = msg) }
+                    }
                 )
+                _uiState.update {
+                    it.copy(
+                        isRunningDiagnostics = false,
+                        diagReportKind = DiagReportKind.OTG_BENCHMARK,
+                        diagProgress = AppStrings.get(R.string.diag_done, "诊断完成"),
+                        diagReport = report
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isRunningDiagnostics = false,
+                        diagReportKind = DiagReportKind.OTG_BENCHMARK,
+                        diagProgress = AppStrings.get(R.string.diag_stopped, "已停止"),
+                        diagReport = if (it.diagReport.isBlank()) {
+                            AppStrings.get(R.string.diag_otg_stopped_report, "已手动停止 OTG 读写诊断。")
+                        } else {
+                            it.diagReport
+                        }
+                    )
+                }
+            } finally {
+                _uiState.update { cur -> if (cur.isRunningDiagnostics) cur.copy(isRunningDiagnostics = false) else cur }
             }
         }
     }
@@ -2088,17 +3214,19 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         // Release active direct-drive session safely so probe gets exclusive USB access
         val hadDirectSession = _uiState.value.isUsbDirectActive
         diagJob = viewModelScope.launch {
-            if (hadDirectSession) {
-                UsbDirectDriveManager.releaseSessionSafely("probe-run")
-            }
             _uiState.update {
                 it.copy(
                     isRunningDiagnostics = true,
-                    diagProgress = "正在扫描 USB 设备…",
+                    diagReportKind = DiagReportKind.USB_RAW_PROBE,
+                    diagProgress = AppStrings.get(R.string.diag_scanning_usb, "正在扫描 USB 设备…"),
                     diagReport = ""
                 )
             }
             try {
+                UsbDirectDriveManager.setInternalTransition(true)
+                if (hadDirectSession) {
+                    UsbDirectDriveManager.releaseSessionSafely("probe-run")
+                }
                 val report = UsbRawProbe.runDirectUsbProbe(
                     context = getApplication(),
                     mode = mode,
@@ -2109,7 +3237,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isRunningDiagnostics = false,
-                        diagProgress = "压测完成",
+                        diagProgress = AppStrings.get(R.string.diag_stress_done, "压测完成"),
                         diagReport = report
                     )
                 }
@@ -2117,14 +3245,22 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isRunningDiagnostics = false,
-                        diagProgress = "已停止",
-                        diagReport = if (it.diagReport.isBlank()) "已手动停止 USB 直驱压测。" else it.diagReport
+                        diagProgress = AppStrings.get(R.string.diag_stopped, "已停止"),
+                        diagReport = if (it.diagReport.isBlank()) AppStrings.get(R.string.diag_stress_stopped_report, "已手动停止 USB 直驱压测。") else it.diagReport
                     )
                 }
             } finally {
-                if (hadDirectSession && _uiState.value.settings.enableUsbDirectDrive) {
-                    delay(300L)
-                    mountAndLoadUsbDirect(requestPermission = false)
+                withContext(NonCancellable) {
+                    try {
+                        if (hadDirectSession && _uiState.value.settings.enableUsbDirectDrive) {
+                            delay(300L)
+                            UsbDirectDriveManager.setInternalTransition(false)
+                            mountAndLoadUsbDirect(requestPermission = false)
+                        }
+                    } finally {
+                        UsbDirectDriveManager.setInternalTransition(false)
+                    }
+                    _uiState.update { cur -> if (cur.isRunningDiagnostics) cur.copy(isRunningDiagnostics = false) else cur }
                 }
             }
         }
@@ -2136,7 +3272,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 isRunningDiagnostics = false,
-                diagProgress = "已停止"
+                diagProgress = AppStrings.get(R.string.diag_stopped, "已停止")
             )
         }
     }
@@ -2156,21 +3292,25 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         otgHealthJob?.cancel()
         val hadDirectSession = _uiState.value.isUsbDirectActive || UsbDirectDriveManager.getActiveSession() != null
         otgHealthJob = viewModelScope.launch {
-            UsbDirectDriveManager.setInternalTransition(true)
-            if (hadDirectSession) {
-                UsbDirectDriveManager.releaseSessionSafely("otg-health-check")
-            }
-            _uiState.update {
-                it.copy(
-                    otgHealthState = OtgHealthUiState.Running(
-                        mode = mode,
-                        stage = "mount",
-                        percent = 0,
-                        label = if (hadDirectSession) "正在释放直连并等待系统挂载…" else "正在准备检测…"
-                    )
-                )
-            }
             try {
+                UsbDirectDriveManager.setInternalTransition(true)
+                if (hadDirectSession) {
+                    UsbDirectDriveManager.releaseSessionSafely("otg-health-check")
+                }
+                _uiState.update {
+                    it.copy(
+                        otgHealthState = OtgHealthUiState.Running(
+                            mode = mode,
+                            stage = "mount",
+                            percent = 0,
+                            label = if (hadDirectSession) {
+                                AppStrings.get(R.string.otg_health_releasing_direct, "正在释放直连并等待系统挂载…")
+                            } else {
+                                AppStrings.get(R.string.otg_health_preparing, "正在准备检测…")
+                            }
+                        )
+                    )
+                }
                 val verdict = SystemOtgHealthChecker.runCheck(
                     context = getApplication(),
                     repo = repo,
@@ -2216,12 +3356,23 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             } catch (_: kotlinx.coroutines.CancellationException) {
                 _uiState.update { it.copy(otgHealthState = OtgHealthUiState.Idle) }
             } finally {
-                if (hadDirectSession && _uiState.value.settings.enableUsbDirectDrive) {
-                    delay(300L)
-                    UsbDirectDriveManager.setInternalTransition(false)
-                    mountAndLoadUsbDirect(requestPermission = false)
-                } else {
-                    UsbDirectDriveManager.setInternalTransition(false)
+                withContext(NonCancellable) {
+                    try {
+                        if (hadDirectSession && _uiState.value.settings.enableUsbDirectDrive) {
+                            delay(300L)
+                            UsbDirectDriveManager.setInternalTransition(false)
+                            mountAndLoadUsbDirect(requestPermission = false)
+                        }
+                    } finally {
+                        UsbDirectDriveManager.setInternalTransition(false)
+                    }
+                    _uiState.update { cur ->
+                        if (cur.otgHealthState is OtgHealthUiState.Running) {
+                            cur.copy(otgHealthState = OtgHealthUiState.Idle)
+                        } else {
+                            cur
+                        }
+                    }
                 }
             }
         }
@@ -2247,27 +3398,40 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         if (state.isRunningDiagnostics || state.otgHealthState is OtgHealthUiState.Running) return
         pluginRefreshJob?.cancel()
+        val myGen = ++pluginRefreshGeneration
         pluginRefreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingPluginCard = true) }
-            val snapshot = pluginRepo.inspectCard(
-                isUsbDirectActive = state.isUsbDirectActive,
-                autoDir = state.autoDir,
-                treeUri = state.treeUri,
-                folderName = state.folderName
-            )
-            val volLabel = snapshot.volumeLabel
-            val volId = snapshot.volumeId
-            val localTag = if (volLabel.isNotBlank()) pluginBackupStore.getLastInstalledTag(volLabel, volumeId = volId) else null
-            val backupMeta = if (volLabel.isNotBlank()) pluginBackupStore.loadBackupMeta(volLabel, volumeId = volId) else null
-            _uiState.update { current ->
-                val comp = recomputePluginComparison(snapshot, current.remotePluginRelease)
-                current.copy(
-                    pluginSnapshot = snapshot,
-                    pluginLocalRecordedTag = localTag,
-                    pluginBackupMeta = backupMeta,
-                    pluginModComparison = comp,
-                    isLoadingPluginCard = false
+            try {
+                val snapshot = pluginRepo.inspectCard(
+                    isUsbDirectActive = state.isUsbDirectActive,
+                    autoDir = state.autoDir,
+                    treeUri = state.treeUri,
+                    folderName = state.folderName
                 )
+                if (pluginRefreshGeneration != myGen) return@launch
+                val volLabel = snapshot.volumeLabel
+                val volId = snapshot.volumeId
+                val localTag = if (volLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) { pluginBackupStore.getLastInstalledTag(volLabel, volumeId = volId) }
+                } else null
+                val backupMeta = if (volLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) { pluginBackupStore.loadBackupMeta(volLabel, volumeId = volId) }
+                } else null
+                if (pluginRefreshGeneration != myGen) return@launch
+                _uiState.update { current ->
+                    val comp = recomputePluginComparison(snapshot, current.remotePluginRelease)
+                    current.copy(
+                        pluginSnapshot = snapshot,
+                        pluginLocalRecordedTag = localTag,
+                        pluginBackupMeta = backupMeta,
+                        pluginModComparison = comp,
+                        isLoadingPluginCard = false
+                    )
+                }
+            } finally {
+                if (pluginRefreshGeneration == myGen) {
+                    _uiState.update { cur -> if (cur.isLoadingPluginCard) cur.copy(isLoadingPluginCard = false) else cur }
+                }
             }
         }
     }
@@ -2282,14 +3446,20 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         return A7cPluginUpdateParser.compareInstalledMods(
             cardMods = snapshot.modFiles,
             remoteModSha256 = release.manifestModSha256,
-            includeOptionalSoftSkin = false
+            includeOptionalSoftSkin = false,
+            remoteOptionalModSha256 = release.optionalModEntries.associate { it.fileName to it.sha256 },
+            knownOptionalModNames = release.optionalModEntries.map { it.fileName }.toSet()
         )
     }
 
     fun toggleA7cSafeMode(enableSafeMode: Boolean) {
         val state = _uiState.value
         if (state.isBusy) return
-        val label = if (enableSafeMode) "正在写入 A7C_OFF…" else "正在移除 A7C_OFF…"
+        val label = if (enableSafeMode) {
+            AppStrings.get(R.string.plugin_busy_enable_safe, "正在写入 A7C_OFF…")
+        } else {
+            AppStrings.get(R.string.plugin_busy_disable_safe, "正在移除 A7C_OFF…")
+        }
         runPluginWriteOperation(label) {
             pluginRepo.setSafeMode(
                 enableSafeMode = enableSafeMode,
@@ -2305,7 +3475,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun createMissingPluginDirs() {
         val state = _uiState.value
         if (state.isBusy) return
-        runPluginWriteOperation("正在创建缺失目录…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_create_dirs, "正在创建缺失目录…")) {
             pluginRepo.createMissingDirectories(
                 isUsbDirectActive = state.isUsbDirectActive,
                 autoDir = state.autoDir,
@@ -2319,7 +3489,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun importPluginMod(sourceUri: Uri, rawFileName: String, overwrite: Boolean) {
         val state = _uiState.value
         if (state.isBusy) return
-        runPluginWriteOperation("正在校验并写入 $rawFileName…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_write_file, "正在校验并写入 $rawFileName…", rawFileName)) {
             pluginRepo.importModFile(
                 sourceUri = sourceUri,
                 rawFileName = rawFileName,
@@ -2336,7 +3506,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun deletePluginMod(fileName: String) {
         val state = _uiState.value
         if (state.isBusy) return
-        runPluginWriteOperation("正在删除 $fileName…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_delete_file, "正在删除 $fileName…", fileName)) {
             pluginRepo.deleteModFile(
                 fileName = fileName,
                 isUsbDirectActive = state.isUsbDirectActive,
@@ -2351,7 +3521,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun importPluginBin(targetDirName: String, sourceUri: Uri, rawFileName: String, overwrite: Boolean) {
         val state = _uiState.value
         if (state.isBusy) return
-        runPluginWriteOperation("正在校验并写入 $targetDirName/$rawFileName…") {
+        runPluginWriteOperation(
+            AppStrings.get(R.string.plugin_busy_write_asset, "正在校验并写入 $targetDirName/$rawFileName…", targetDirName, rawFileName)
+        ) {
             pluginRepo.importBinFile(
                 targetDirName = targetDirName,
                 sourceUri = sourceUri,
@@ -2373,7 +3545,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     ) {
         val state = _uiState.value
         if (state.isBusy || sourceEntries.isEmpty()) return
-        runPluginWriteOperation("正在批量校验并写入 ${sourceEntries.size} 个 .bin…") {
+        runPluginWriteOperation(
+            AppStrings.get(R.string.plugin_busy_batch_write, "正在批量校验并写入 ${sourceEntries.size} 个 .bin…", sourceEntries.size)
+        ) {
             pluginRepo.importBinUrisBatch(
                 targetDirName = targetDirName,
                 sourceEntries = sourceEntries,
@@ -2418,16 +3592,64 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     ) {
         val state = _uiState.value
         if (state.isBusy || items.isEmpty()) return
-        runPluginWriteOperation("正在从素材库写入 ${items.size} 个 .bin…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_lib_write, "正在从素材库写入 ${items.size} 个 .bin…", items.size)) {
             val loaded = assetLibraryStore.readItemsBytes(items).getOrElse { err ->
                 return@runPluginWriteOperation com.cardpick.app.data.PluginOperationResult(
                     success = false,
-                    message = err.message ?: "读取素材库文件失败"
+                    message = err.message ?: AppStrings.get(R.string.plugin_err_read_lib, "读取素材库文件失败")
                 )
             }
             pluginRepo.importBinBytesBatch(
                 targetDirName = targetDirName,
                 binFiles = loaded,
+                overwrite = overwrite,
+                isUsbDirectActive = state.isUsbDirectActive,
+                autoDir = state.autoDir,
+                treeUri = state.treeUri,
+                folderName = state.folderName,
+                writeMode = state.settings.usbDirectWriteMode
+            )
+        }
+    }
+
+    suspend fun saveConvertedSoundToLibrary(
+        rawFileName: String,
+        binBytes: ByteArray
+    ): Result<AssetLibraryWriteResult> {
+        val result = assetLibraryWriter.writeSoundBin(rawFileName, binBytes)
+        if (result.isSuccess) {
+            loadAssetLibrary(A7cPluginProtocol.SOUNDS_DIR)
+        }
+        return result
+    }
+
+    fun writeConvertedSoundToSdCard(
+        rawFileName: String,
+        binBytes: ByteArray,
+        overwrite: Boolean
+    ) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        if (state.pluginSnapshot.connectionStatus != com.cardpick.app.data.PluginCardConnectionStatus.PLUGIN_CARD) {
+            showMessage(
+                AppStrings.get(
+                    R.string.sound_studio_sd_unavailable_no_card,
+                    "Connect an α7C SD card to write directly to SOUNDS/"
+                )
+            )
+            return
+        }
+        runPluginWriteOperation(
+            AppStrings.get(
+                R.string.plugin_busy_write_asset,
+                "Writing %1\$s/%2\$s…",
+                A7cPluginProtocol.SOUNDS_DIR,
+                rawFileName
+            )
+        ) {
+            pluginRepo.importBinBytesBatch(
+                targetDirName = A7cPluginProtocol.SOUNDS_DIR,
+                binFiles = listOf(rawFileName to binBytes),
                 overwrite = overwrite,
                 isUsbDirectActive = state.isUsbDirectActive,
                 autoDir = state.autoDir,
@@ -2446,7 +3668,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         } else {
             state.pluginSnapshot.soundFiles.map { it.name }
         }
-        runPluginWriteOperation("正在重命名…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_rename, "正在重命名…")) {
             pluginRepo.renameBinFile(
                 targetDirName = targetDirName,
                 oldName = oldName,
@@ -2464,7 +3686,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun deletePluginBin(targetDirName: String, fileName: String) {
         val state = _uiState.value
         if (state.isBusy) return
-        runPluginWriteOperation("正在删除 $fileName…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_delete_file, "正在删除 $fileName…", fileName)) {
             pluginRepo.deleteBinFile(
                 targetDirName = targetDirName,
                 fileName = fileName,
@@ -2489,13 +3711,14 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 )
             }
             val res = A7cPluginUpdater.fetchLatestRelease(
-                customMirrorPrefix = state.settings.githubMirrorPrefix
+                customMirrorPrefix = state.settings.githubMirrorPrefix,
+                preferEnglish = !AppStrings.isZh()
             )
             val baseRelease = res.getOrElse { err ->
                 _uiState.update {
                     it.copy(
                         isCheckingPluginUpdate = false,
-                        pluginUpdateError = err.message ?: "检查更新失败，请检查网络"
+                        pluginUpdateError = err.message ?: AppStrings.get(R.string.plugin_err_check_update, "检查更新失败，请检查网络")
                     )
                 }
                 return@launch
@@ -2510,7 +3733,11 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         pluginChecksumMirrorConfirmed = false,
                         pluginModComparison = null,
                         pluginUpdateError = null,
-                        message = "发现 ${baseRelease.tagName}（校验清单来自镜像，请先确认来源）"
+                        message = AppStrings.get(
+                            R.string.plugin_msg_found_mirror,
+                            "发现 ${baseRelease.tagName}（校验清单来自镜像，请先确认来源）",
+                            baseRelease.tagName
+                        )
                     )
                 }
                 return@launch
@@ -2525,9 +3752,14 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { current ->
                 val comp = recomputePluginComparison(current.pluginSnapshot, preloaded)
                 val statusMsg = when {
-                    comp?.isUpToDate == true -> "当前 SD 卡已是最新 ${preloaded.tagName}"
-                    comp != null -> "发现 ${preloaded.tagName}（可更新 ${comp.modulesToUpdate.size} 个模块）"
-                    else -> "发现 ${preloaded.tagName} · 官方直连校验"
+                    comp?.isUpToDate == true -> AppStrings.get(R.string.plugin_msg_uptodate, "当前 SD 卡已是最新 ${preloaded.tagName}", preloaded.tagName)
+                    comp != null -> AppStrings.get(
+                        R.string.plugin_msg_updates_found,
+                        "发现 ${preloaded.tagName}（可更新 ${comp.modulesToUpdate.size} 个模块）",
+                        preloaded.tagName,
+                        comp.modulesToUpdate.size
+                    )
+                    else -> AppStrings.get(R.string.plugin_msg_found_official, "发现 ${preloaded.tagName} · 官方直连校验", preloaded.tagName)
                 }
                 current.copy(
                     isCheckingPluginUpdate = false,
@@ -2561,9 +3793,17 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update { current ->
                     val comp = recomputePluginComparison(current.pluginSnapshot, preloaded)
                     val msg = when {
-                        comp?.isUpToDate == true -> "校验完成：当前 SD 卡已是最新 ${preloaded.tagName}"
-                        comp != null -> "校验完成：可更新 ${comp.modulesToUpdate.size} 个模块"
-                        else -> "已确认镜像来源并完成预校验"
+                        comp?.isUpToDate == true -> AppStrings.get(
+                            R.string.plugin_msg_verified_uptodate,
+                            "校验完成：当前 SD 卡已是最新 ${preloaded.tagName}",
+                            preloaded.tagName
+                        )
+                        comp != null -> AppStrings.get(
+                            R.string.plugin_msg_verified_updates,
+                            "校验完成：可更新 ${comp.modulesToUpdate.size} 个模块",
+                            comp.modulesToUpdate.size
+                        )
+                        else -> AppStrings.get(R.string.plugin_msg_mirror_trusted, "已确认镜像来源并完成预校验")
                     }
                     current.copy(
                         isCheckingPluginUpdate = false,
@@ -2577,19 +3817,19 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 _uiState.update {
                     it.copy(
                         isCheckingPluginUpdate = false,
-                        pluginUpdateError = err.message ?: "拉取并校验升级包失败"
+                        pluginUpdateError = err.message ?: AppStrings.get(R.string.plugin_err_fetch_verify, "拉取并校验升级包失败")
                     )
                 }
             }
         }
     }
 
-    fun requestInstallA7cPluginUpdate(includeOptionalSoftSkin: Boolean) {
+    fun requestInstallA7cPluginUpdate(selectedOptionalModNames: Set<String>) {
         val state = _uiState.value
         val release = state.remotePluginRelease ?: return
         if (state.isBusy) return
         if (!release.isChecksumFromOfficialGitHub && !state.pluginChecksumMirrorConfirmed) {
-            showMessage("校验清单来自第三方镜像，请先确认信任该镜像后再更新")
+            showMessage(AppStrings.get(R.string.plugin_msg_trust_mirror_first, "校验清单来自第三方镜像，请先确认信任该镜像后再更新"))
             return
         }
 
@@ -2597,7 +3837,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             A7cPluginUpdateParser.compareInstalledMods(
                 cardMods = state.pluginSnapshot.modFiles,
                 remoteModSha256 = release.manifestModSha256,
-                includeOptionalSoftSkin = includeOptionalSoftSkin
+                selectedOptionalModNames = selectedOptionalModNames,
+                remoteOptionalModSha256 = release.optionalModEntries.associate { it.fileName to it.sha256 },
+                knownOptionalModNames = release.optionalModEntries.map { it.fileName }.toSet()
             )
         } else {
             null
@@ -2609,7 +3851,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 it.copy(
                     pluginPendingUpdatePlan = PendingPluginUpdatePlan(
                         tagName = release.tagName,
-                        includeOptionalSoftSkin = includeOptionalSoftSkin,
+                        selectedOptionalModNames = selectedOptionalModNames,
                         modulesToUpdate = comp.modulesToUpdate.ifEmpty { comp.targetModNames },
                         obsoleteExtraMods = comp.obsoleteExtraMods,
                         optionalSoftSkinOnCard = comp.optionalSoftSkinOnCard,
@@ -2621,7 +3863,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         }
 
         executeInstallA7cPluginUpdate(
-            includeOptionalSoftSkin = includeOptionalSoftSkin,
+            selectedOptionalModNames = selectedOptionalModNames,
             deleteObsoleteNames = emptySet()
         )
     }
@@ -2634,13 +3876,13 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val plan = _uiState.value.pluginPendingUpdatePlan ?: return
         _uiState.update { it.copy(pluginPendingUpdatePlan = null) }
         executeInstallA7cPluginUpdate(
-            includeOptionalSoftSkin = plan.includeOptionalSoftSkin,
+            selectedOptionalModNames = plan.selectedOptionalModNames,
             deleteObsoleteNames = deleteObsoleteNames
         )
     }
 
     private fun executeInstallA7cPluginUpdate(
-        includeOptionalSoftSkin: Boolean,
+        selectedOptionalModNames: Set<String>,
         deleteObsoleteNames: Set<String>
     ) {
         val state = _uiState.value
@@ -2651,85 +3893,103 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isPluginBusy = true,
-                    pluginBusyLabel = "准备 ${release.tagName}…",
+                    pluginBusyLabel = AppStrings.get(R.string.plugin_busy_prepare_release, "准备 ${release.tagName}…", release.tagName),
                     pluginUpdateError = null
                 )
             }
-            val downloadRes = A7cPluginUpdater.downloadAndVerifyModPackages(
-                release = release,
-                includeOptionalSoftSkin = includeOptionalSoftSkin,
-                customMirrorPrefix = state.settings.githubMirrorPrefix,
-                onProgress = { progressMsg ->
-                    _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
-                }
-            )
-            val bundle = downloadRes.getOrElse { err ->
-                _uiState.update {
-                    it.copy(
-                        isPluginBusy = false,
-                        pluginBusyLabel = "",
-                        pluginUpdateError = err.message ?: "下载或校验失败",
-                        message = err.message ?: "下载或校验失败"
-                    )
-                }
-                return@launch
-            }
-
-            val latestState = _uiState.value
-            if (!isCardWriteAnchorStillValid(cardAnchor, latestState)) {
-                _uiState.update {
-                    it.copy(
-                        isPluginBusy = false,
-                        pluginBusyLabel = "",
-                        pluginUpdateError = "存储卡已更换，已取消写入",
-                        message = "存储卡已更换，已取消写入"
-                    )
-                }
-                return@launch
-            }
-
-            _uiState.update {
-                it.copy(pluginBusyLabel = "正在备份旧模块并写入 ${bundle.modFiles.size} 个模块…")
-            }
-            val volLabel = latestState.pluginSnapshot.volumeLabel
-            val writeRes = pluginRepo.importModBytesBatch(
-                modFiles = bundle.modFiles,
-                tagLabel = bundle.tagName,
-                isUsbDirectActive = latestState.isUsbDirectActive,
-                autoDir = latestState.autoDir,
-                treeUri = latestState.treeUri,
-                folderName = latestState.folderName,
-                deleteObsoleteNames = deleteObsoleteNames,
-                backupStore = pluginBackupStore,
-                backupVolumeLabel = volLabel,
-                previousInstalledTag = latestState.pluginLocalRecordedTag,
-                writeMode = latestState.settings.usbDirectWriteMode
-            )
-            if (writeRes.success && volLabel.isNotBlank()) {
-                pluginBackupStore.recordInstalledTag(volLabel, bundle.tagName, volumeId = latestState.pluginSnapshot.volumeId)
-            }
-            val updatedSnap = writeRes.snapshot ?: latestState.pluginSnapshot
-            val refreshedBackup = if (updatedSnap.volumeLabel.isNotBlank()) {
-                pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
-            } else {
-                latestState.pluginBackupMeta
-            }
-            val recordedTag = if (updatedSnap.volumeLabel.isNotBlank()) {
-                pluginBackupStore.getLastInstalledTag(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
-            } else {
-                latestState.pluginLocalRecordedTag
-            }
-
-            _uiState.update { current ->
-                current.copy(
-                    isPluginBusy = false,
-                    pluginBusyLabel = "",
-                    pluginSnapshot = updatedSnap,
-                    pluginBackupMeta = refreshedBackup,
-                    pluginLocalRecordedTag = recordedTag,
-                    pluginModComparison = recomputePluginComparison(updatedSnap, current.remotePluginRelease),
-                    message = writeRes.message
+            try {
+                val downloadRes = A7cPluginUpdater.downloadAndVerifyModPackages(
+                    release = release,
+                    selectedOptionalModNames = selectedOptionalModNames,
+                    customMirrorPrefix = state.settings.githubMirrorPrefix,
+                    onProgress = { progressMsg ->
+                        _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
+                    }
                 )
+                val bundle = downloadRes.getOrElse { err ->
+                    val errMsg = err.message ?: AppStrings.get(R.string.plugin_err_dl_verify, "下载或校验失败")
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            pluginUpdateError = errMsg,
+                            message = errMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                val latestState = _uiState.value
+                if (!isCardWriteAnchorStillValid(cardAnchor, latestState)) {
+                    val changedMsg = AppStrings.get(R.string.plugin_err_card_changed, "存储卡已更换，已取消写入")
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            pluginUpdateError = changedMsg,
+                            message = changedMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        pluginBusyLabel = AppStrings.get(
+                            R.string.plugin_busy_backup_write,
+                            "正在备份旧模块并写入 ${bundle.modFiles.size} 个模块…",
+                            bundle.modFiles.size
+                        )
+                    )
+                }
+                val volLabel = latestState.pluginSnapshot.volumeLabel
+                val writeRes = pluginRepo.importModBytesBatch(
+                    modFiles = bundle.modFiles,
+                    tagLabel = bundle.tagName,
+                    isUsbDirectActive = latestState.isUsbDirectActive,
+                    autoDir = latestState.autoDir,
+                    treeUri = latestState.treeUri,
+                    folderName = latestState.folderName,
+                    deleteObsoleteNames = deleteObsoleteNames,
+                    backupStore = pluginBackupStore,
+                    backupVolumeLabel = volLabel,
+                    previousInstalledTag = latestState.pluginLocalRecordedTag,
+                    writeMode = latestState.settings.usbDirectWriteMode
+                )
+                if (writeRes.success && volLabel.isNotBlank()) {
+                    pluginBackupStore.recordInstalledTag(volLabel, bundle.tagName, volumeId = latestState.pluginSnapshot.volumeId)
+                }
+                val updatedSnap = writeRes.snapshot ?: latestState.pluginSnapshot
+                val refreshedBackup = if (updatedSnap.volumeLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                    }
+                } else {
+                    latestState.pluginBackupMeta
+                }
+                val recordedTag = if (updatedSnap.volumeLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.getLastInstalledTag(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                    }
+                } else {
+                    latestState.pluginLocalRecordedTag
+                }
+
+                _uiState.update { current ->
+                    current.copy(
+                        isPluginBusy = false,
+                        pluginBusyLabel = "",
+                        pluginSnapshot = updatedSnap,
+                        pluginBackupMeta = refreshedBackup,
+                        pluginLocalRecordedTag = recordedTag,
+                        pluginModComparison = recomputePluginComparison(updatedSnap, current.remotePluginRelease),
+                        message = writeRes.message
+                    )
+                }
+            } finally {
+                _uiState.update { cur ->
+                    if (cur.isPluginBusy) cur.copy(isPluginBusy = false, pluginBusyLabel = "") else cur
+                }
             }
         }
     }
@@ -2738,20 +3998,26 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val volLabel = state.pluginSnapshot.volumeLabel
         if (state.isBusy || volLabel.isBlank()) return
-        val backupFiles = pluginBackupStore.loadBackupFiles(volLabel, volumeId = state.pluginSnapshot.volumeId)
-        if (backupFiles.isEmpty()) {
-            showMessage("未找到可回滚的手机端备份")
-            return
-        }
-        runPluginWriteOperation("正在从手机端备份回滚 ${backupFiles.size} 个 .mod…") {
-            pluginRepo.restoreModsFromBackup(
-                backupFiles = backupFiles,
-                isUsbDirectActive = state.isUsbDirectActive,
-                autoDir = state.autoDir,
-                treeUri = state.treeUri,
-                folderName = state.folderName,
-                writeMode = state.settings.usbDirectWriteMode
-            )
+        viewModelScope.launch {
+            val backupFiles = withContext(Dispatchers.IO) {
+                pluginBackupStore.loadBackupFiles(volLabel, volumeId = state.pluginSnapshot.volumeId)
+            }
+            if (backupFiles.isEmpty()) {
+                showMessage(AppStrings.get(R.string.plugin_err_no_backup, "未找到可回滚的手机端备份"))
+                return@launch
+            }
+            runPluginWriteOperation(
+                AppStrings.get(R.string.plugin_busy_rollback, "正在从手机端备份回滚 ${backupFiles.size} 个 .mod…", backupFiles.size)
+            ) {
+                pluginRepo.restoreModsFromBackup(
+                    backupFiles = backupFiles,
+                    isUsbDirectActive = state.isUsbDirectActive,
+                    autoDir = state.autoDir,
+                    treeUri = state.treeUri,
+                    folderName = state.folderName,
+                    writeMode = state.settings.usbDirectWriteMode
+                )
+            }
         }
     }
 
@@ -2760,7 +4026,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val release = state.remotePluginRelease ?: return
         if (state.isBusy) return
         if (!release.isChecksumFromOfficialGitHub && !state.pluginChecksumMirrorConfirmed) {
-            showMessage("校验清单来自第三方镜像，请先确认信任该镜像后再安装滤镜包")
+            showMessage(AppStrings.get(R.string.plugin_msg_trust_mirror_pack, "校验清单来自第三方镜像，请先确认信任该镜像后再安装滤镜包"))
             return
         }
         val cardAnchor = captureCardWriteAnchor(state)
@@ -2768,59 +4034,67 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             _uiState.update {
                 it.copy(
                     isPluginBusy = true,
-                    pluginBusyLabel = "正在获取滤镜包 ${pack.displayName}…"
+                    pluginBusyLabel = AppStrings.get(R.string.plugin_busy_fetch_pack, "正在获取滤镜包 ${pack.displayName}…", pack.displayName)
                 )
             }
-            val downloadRes = A7cPluginUpdater.downloadAndVerifyZvcPack(
-                release = release,
-                pack = pack,
-                customMirrorPrefix = state.settings.githubMirrorPrefix,
-                onProgress = { progressMsg ->
-                    _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
-                }
-            )
-            val (binFiles, _) = downloadRes.getOrElse { err ->
-                _uiState.update {
-                    it.copy(
-                        isPluginBusy = false,
-                        pluginBusyLabel = "",
-                        message = err.message ?: "下载或校验滤镜包失败"
-                    )
-                }
-                return@launch
-            }
-            val latestState = _uiState.value
-            if (!isCardWriteAnchorStillValid(cardAnchor, latestState)) {
-                _uiState.update {
-                    it.copy(
-                        isPluginBusy = false,
-                        pluginBusyLabel = "",
-                        message = "存储卡已更换，已取消写入"
-                    )
-                }
-                return@launch
-            }
-            _uiState.update {
-                it.copy(pluginBusyLabel = "正在写入 ${binFiles.size} 个滤镜包到 ZVC/…")
-            }
-            val writeRes = pluginRepo.importBinBytesBatch(
-                targetDirName = A7cPluginProtocol.ZVC_DIR,
-                binFiles = binFiles,
-                overwrite = true,
-                isUsbDirectActive = latestState.isUsbDirectActive,
-                autoDir = latestState.autoDir,
-                treeUri = latestState.treeUri,
-                folderName = latestState.folderName,
-                writeMode = latestState.settings.usbDirectWriteMode
-            )
-            _uiState.update { current ->
-                val updatedSnap = writeRes.snapshot ?: current.pluginSnapshot
-                current.copy(
-                    isPluginBusy = false,
-                    pluginBusyLabel = "",
-                    pluginSnapshot = updatedSnap,
-                    message = writeRes.message
+            try {
+                val downloadRes = A7cPluginUpdater.downloadAndVerifyZvcPack(
+                    release = release,
+                    pack = pack,
+                    customMirrorPrefix = state.settings.githubMirrorPrefix,
+                    onProgress = { progressMsg ->
+                        _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
+                    }
                 )
+                val (binFiles, _) = downloadRes.getOrElse { err ->
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            message = err.message ?: AppStrings.get(R.string.plugin_err_dl_pack, "下载或校验滤镜包失败")
+                        )
+                    }
+                    return@launch
+                }
+                val latestState = _uiState.value
+                if (!isCardWriteAnchorStillValid(cardAnchor, latestState)) {
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            message = AppStrings.get(R.string.plugin_err_card_changed, "存储卡已更换，已取消写入")
+                        )
+                    }
+                    return@launch
+                }
+                _uiState.update {
+                    it.copy(
+                        pluginBusyLabel = AppStrings.get(R.string.plugin_busy_write_zvc, "正在写入 ${binFiles.size} 个滤镜包到 ZVC/…", binFiles.size)
+                    )
+                }
+                val writeRes = pluginRepo.importBinBytesBatch(
+                    targetDirName = A7cPluginProtocol.ZVC_DIR,
+                    binFiles = binFiles,
+                    overwrite = true,
+                    isUsbDirectActive = latestState.isUsbDirectActive,
+                    autoDir = latestState.autoDir,
+                    treeUri = latestState.treeUri,
+                    folderName = latestState.folderName,
+                    writeMode = latestState.settings.usbDirectWriteMode
+                )
+                _uiState.update { current ->
+                    val updatedSnap = writeRes.snapshot ?: current.pluginSnapshot
+                    current.copy(
+                        isPluginBusy = false,
+                        pluginBusyLabel = "",
+                        pluginSnapshot = updatedSnap,
+                        message = writeRes.message
+                    )
+                }
+            } finally {
+                _uiState.update { cur ->
+                    if (cur.isPluginBusy) cur.copy(isPluginBusy = false, pluginBusyLabel = "") else cur
+                }
             }
         }
     }
@@ -2828,7 +4102,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun uninstallOnlineZvcPack(fileNames: List<String>) {
         val state = _uiState.value
         if (state.isBusy || fileNames.isEmpty()) return
-        runPluginWriteOperation("正在卸载滤镜包…") {
+        runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_uninstall_pack, "正在卸载滤镜包…")) {
             pluginRepo.deleteBinFilesBatch(
                 targetDirName = A7cPluginProtocol.ZVC_DIR,
                 fileNames = fileNames,
@@ -2847,22 +4121,31 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isPluginBusy = true, pluginBusyLabel = busyLabel) }
-            val result = action()
-            _uiState.update { current ->
-                val updatedSnap = result.snapshot ?: current.pluginSnapshot
-                val backupMeta = if (updatedSnap.volumeLabel.isNotBlank()) {
-                    pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+            try {
+                val result = action()
+                val updatedSnap = result.snapshot ?: _uiState.value.pluginSnapshot
+                val refreshedBackupMeta = if (updatedSnap.volumeLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                    }
                 } else {
-                    current.pluginBackupMeta
+                    null
                 }
-                current.copy(
-                    isPluginBusy = false,
-                    pluginBusyLabel = "",
-                    pluginSnapshot = updatedSnap,
-                    pluginBackupMeta = backupMeta,
-                    pluginModComparison = recomputePluginComparison(updatedSnap, current.remotePluginRelease),
-                    message = result.message
-                )
+                _uiState.update { current ->
+                    val snap = result.snapshot ?: current.pluginSnapshot
+                    current.copy(
+                        isPluginBusy = false,
+                        pluginBusyLabel = "",
+                        pluginSnapshot = snap,
+                        pluginBackupMeta = refreshedBackupMeta ?: current.pluginBackupMeta,
+                        pluginModComparison = recomputePluginComparison(snap, current.remotePluginRelease),
+                        message = result.message
+                    )
+                }
+            } finally {
+                _uiState.update { cur ->
+                    if (cur.isPluginBusy) cur.copy(isPluginBusy = false, pluginBusyLabel = "") else cur
+                }
             }
         }
     }
@@ -2938,6 +4221,11 @@ internal object DirectXmpSyncPolicy {
         return Triple(succeededXmpByKey, failedKeys, firstError)
     }
 }
+
+internal fun shouldAbortSystemDetectLoop(
+    enableUsbDirectDrive: Boolean,
+    isClaimingOrActive: Boolean
+): Boolean = enableUsbDirectDrive || isClaimingOrActive
 
 internal data class CardWriteAnchor(
     val isUsbDirectActive: Boolean,

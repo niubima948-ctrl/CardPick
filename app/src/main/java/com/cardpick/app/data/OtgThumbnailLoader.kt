@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -348,10 +350,10 @@ object OtgThumbnailLoader {
                                 return@withOriginalPriorityOtg targetFile
                             }
                             runCatching { targetFile.delete() }
-                            lastError = "原图校验未通过"
+                            lastError = AppStrings.get(R.string.io_err_original_verify, "原图校验未通过，请重试")
                         }
                         is OtgCopyResult.Truncated -> {
-                            lastError = "OTG 读取中断 (${result.actualBytes * 100 / result.expectedBytes.coerceAtLeast(1L)}%)"
+                            lastError = AppStrings.get(R.string.io_err_read_interrupted, "读取中断 (%1\$d%%)", (result.actualBytes * 100 / result.expectedBytes.coerceAtLeast(1L)).toInt())
                             OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt TRUNC ${result.actualBytes}/${result.expectedBytes} | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
                             emitFileAnomaly(req.uri, photo.name, "TRUNC")
                         }
@@ -361,7 +363,7 @@ object OtgThumbnailLoader {
                             emitFileAnomaly(req.uri, photo.name, "CORRUPT")
                         }
                         OtgCopyResult.Empty -> {
-                            lastError = "OTG 文件流为空"
+                            lastError = AppStrings.get(R.string.io_err_empty_stream, "无法打开文件流")
                             OtgDiagnostics.log("ORIG", "${photo.name} try#$attempt EMPTY | ${OtgDiagnostics.probeUriHealth(appCtx, req.uri)}")
                             emitFileAnomaly(req.uri, photo.name, "EMPTY")
                         }
@@ -384,7 +386,7 @@ object OtgThumbnailLoader {
             return@withContext OriginalLoadResult.Success(copiedFile)
         }
 
-        OriginalLoadResult.Failed(lastError ?: "OTG 读取不稳定，请点击重试")
+        OriginalLoadResult.Failed(lastError ?: AppStrings.get(R.string.io_err_retry, "原图读取中断，点击重试"))
     }
 
     /**

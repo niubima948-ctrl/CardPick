@@ -1,5 +1,7 @@
 package com.cardpick.app.ui
 
+import androidx.compose.ui.res.stringResource
+import com.cardpick.app.R
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -80,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cardpick.app.data.A7cLookMatch
 import com.cardpick.app.data.GpsLocationInfo
 import com.cardpick.app.data.OtgThumbnailLoader
 import com.cardpick.app.data.PhotoFlag
@@ -114,7 +117,8 @@ internal fun PhotoExifSheet(
     onDragEnd: () -> Unit,
     onDismiss: () -> Unit,
     onShowMessage: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    lookMatch: A7cLookMatch? = null
 ) {
     val context = LocalContext.current
     val isInspection = LocalInspectionMode.current
@@ -233,7 +237,7 @@ internal fun PhotoExifSheet(
                     IconButton(onClick = onDismiss) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = "收起照片信息",
+                            contentDescription = stringResource(R.string.exif_collapse_cd),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -251,6 +255,11 @@ internal fun PhotoExifSheet(
             ) {
                 // Card 1: Core Exposure, Camera & Lens, Resolution & File Size
                 ExposureAndCameraCard(photo = photo, metadata = metadata)
+
+                // Card 1.5: Sony a7C LookPicker Creative Look (hidden completely for Stock / >4h / unrecorded)
+                if (lookMatch != null) {
+                    LookPickerRecipeCard(lookMatch = lookMatch)
+                }
 
                 // Card 2: Sony Color, White Balance Shift & Focus Details (omitted if empty)
                 if (metadata != null && metadata.hasSonyColorOrFocusDetails) {
@@ -276,14 +285,14 @@ internal fun PhotoExifSheet(
                         placeName = resolvedPlaceName,
                         onCopyCoords = {
                             clipboardManager.setText(AnnotatedString(gps.formatDecimalPair()))
-                            onShowMessage("已复制经纬度坐标")
+                            onShowMessage(context.getString(R.string.exif_gps_copied))
                         },
                         onOpenMap = {
                             openInMapsApp(
                                 context = context,
                                 gps = gps,
                                 label = resolvedPlaceName ?: photo.name,
-                                onError = { onShowMessage("未找到可用的地图应用") }
+                                onError = { onShowMessage(context.getString(R.string.exif_no_map_app)) }
                             )
                         }
                     )
@@ -334,28 +343,122 @@ private fun ExifSectionCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun LookPickerRecipeCard(lookMatch: A7cLookMatch) {
+    val entry = lookMatch.entry
+    val sourceLabel = if (lookMatch.isBuiltin) {
+        stringResource(R.string.exif_look_builtin_slot, entry.slot)
+    } else {
+        stringResource(R.string.exif_look_pack_slot, entry.pack, entry.slot)
+    }
+    fun fmtSigned(v: Int): String = if (v > 0) "+$v" else "$v"
+
+    ExifSectionCard(icon = Icons.Rounded.Palette, title = stringResource(R.string.exif_section_look)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            BrandLogoMark(
+                brand = lookMatch.brand,
+                baseHeight = 14.dp,
+                tint = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = lookMatch.lookName,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondaryContainer
+            ) {
+                Text(
+                    text = sourceLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        val axes = listOf(
+            stringResource(R.string.exif_look_strength) to "${entry.strength}%",
+            stringResource(R.string.exif_look_contrast) to fmtSigned(entry.contrast),
+            stringResource(R.string.exif_look_highlights) to fmtSigned(entry.highlights),
+            stringResource(R.string.exif_look_shadows) to fmtSigned(entry.shadows),
+            stringResource(R.string.exif_look_fade) to "${entry.fade}",
+            stringResource(R.string.exif_look_saturation) to fmtSigned(entry.saturation)
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            axes.forEach { (label, value) ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = value,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ExposureAndCameraCard(
     photo: SdPhoto,
     metadata: PhotoMetadata?
 ) {
+    val lblFocal = stringResource(R.string.exif_focal_length)
+    val lblAperture = stringResource(R.string.exif_aperture)
+    val lblShutter = stringResource(R.string.exif_shutter)
+    val lblEv = stringResource(R.string.exif_ev)
+    val lblCamera = stringResource(R.string.exif_camera)
+    val lblLens = stringResource(R.string.exif_lens)
+    val lblRes = stringResource(R.string.exif_resolution)
+    val lblSize = stringResource(R.string.exif_file_size)
     val telemetryItems = buildList {
-        metadata?.formattedFocalLength?.let { add("焦段" to it) }
-        metadata?.formattedAperture?.let { add("光圈" to it) }
-        metadata?.exposureTimeFormatted?.let { add("快门" to it) }
+        metadata?.formattedFocalLength?.let { add(lblFocal to it) }
+        metadata?.formattedAperture?.let { add(lblAperture to it) }
+        metadata?.exposureTimeFormatted?.let { add(lblShutter to it) }
         metadata?.iso?.let { add("ISO" to it.toString()) }
     }
 
     val detailRows = buildList {
-        metadata?.formattedEv?.let { add("曝光补偿" to it) }
-        metadata?.formattedCameraName?.let { add("机身" to it) }
-        metadata?.lensModel?.let { add("镜头" to it) }
-        metadata?.formattedResolution?.let { add("分辨率" to it) }
-        add("大小" to formatExifFileSize(photo.sizeBytes))
+        metadata?.formattedEv?.let { add(lblEv to it) }
+        metadata?.formattedCameraName?.let { add(lblCamera to it) }
+        metadata?.lensModel?.let { add(lblLens to it) }
+        metadata?.formattedResolution?.let { add(lblRes to it) }
+        add(lblSize to formatExifFileSize(photo.sizeBytes))
     }
 
     ExifSectionCard(
         icon = Icons.Rounded.CameraAlt,
-        title = "曝光与器材"
+        title = stringResource(R.string.exif_section_exposure)
     ) {
         if (telemetryItems.isNotEmpty()) {
             Row(
@@ -406,22 +509,30 @@ private fun ExposureAndCameraCard(
 
 @Composable
 private fun SonyColorAndFocusCard(metadata: PhotoMetadata) {
+    val lblCs = stringResource(R.string.exif_creative_style)
+    val lblPp = stringResource(R.string.exif_picture_profile)
+    val lblWb = stringResource(R.string.exif_white_balance)
+    val lblCt = stringResource(R.string.exif_color_temp)
+    val lblWbShift = stringResource(R.string.exif_wb_shift)
+    val lblMeter = stringResource(R.string.exif_metering)
+    val lblFocus = stringResource(R.string.exif_focus_mode)
+    val lblAfArea = stringResource(R.string.exif_af_area)
     val rows = buildList {
-        metadata.creativeStyle?.let { add("创意风格" to it) }
-        metadata.pictureProfile?.let { add("图片配置文件" to it) }
-        metadata.whiteBalanceMode?.let { add("白平衡" to it) }
-        metadata.colorTemperatureK?.let { add("色温" to "${it}K") }
-        metadata.formattedWbShift?.let { add("白平衡偏移" to it) }
-        metadata.meteringMode?.let { add("测光模式" to it) }
-        metadata.focusMode?.let { add("对焦模式" to it) }
+        metadata.creativeStyle?.let { add(lblCs to it) }
+        metadata.pictureProfile?.let { add(lblPp to it) }
+        metadata.whiteBalanceMode?.let { add(lblWb to it) }
+        metadata.colorTemperatureK?.let { add(lblCt to "${it}K") }
+        metadata.formattedWbShift?.let { add(lblWbShift to it) }
+        metadata.meteringMode?.let { add(lblMeter to it) }
+        metadata.focusMode?.let { add(lblFocus to it) }
         val afArea = metadata.afAreaMode ?: metadata.focusPoint?.label
-        afArea?.let { add("对焦区域" to it) }
+        afArea?.let { add(lblAfArea to it) }
     }
     if (rows.isEmpty()) return
 
     ExifSectionCard(
         icon = Icons.Rounded.Palette,
-        title = "色彩与对焦"
+        title = stringResource(R.string.exif_section_color_focus)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             rows.forEach { (k, v) ->
@@ -435,7 +546,7 @@ private fun SonyColorAndFocusCard(metadata: PhotoMetadata) {
 private fun MiniHistogramCard(histogram: RgbHistogramData) {
     ExifSectionCard(
         icon = Icons.Rounded.Equalizer,
-        title = "直方图"
+        title = stringResource(R.string.exif_section_histogram)
     ) {
         Box(
             modifier = Modifier
@@ -503,9 +614,9 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
     ExifSectionCard(
         icon = Icons.Rounded.FolderOpen,
-        title = "文件与伴生"
+        title = stringResource(R.string.exif_section_file)
     ) {
-        ExifKeyValueRow(label = "路径", value = relPath, mono = true)
+        ExifKeyValueRow(label = stringResource(R.string.exif_path), value = relPath, mono = true)
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
@@ -520,7 +631,7 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
                 val ext = first.name.substringAfterLast('.', "RAW").uppercase(Locale.US)
                 "$ext · ${formatExifFileSize(first.sizeBytes)}"
             } else {
-                "无 RAW"
+                stringResource(R.string.exif_no_raw)
             }
             StatusPillChip(
                 text = rawLabel,
@@ -529,9 +640,9 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
             // XMP companion badge
             val xmpLabel = when {
-                xmpFiles.isNotEmpty() -> "有 XMP"
-                photo.rating > 0 || photo.flag != PhotoFlag.NONE -> "待写 XMP"
-                else -> "无 XMP"
+                xmpFiles.isNotEmpty() -> stringResource(R.string.exif_has_xmp)
+                photo.rating > 0 || photo.flag != PhotoFlag.NONE -> stringResource(R.string.exif_pending_xmp)
+                else -> stringResource(R.string.exif_no_xmp)
             }
             StatusPillChip(
                 text = xmpLabel,
@@ -540,7 +651,7 @@ private fun FileAndCompanionCard(photo: SdPhoto) {
 
             // Gallery import status badge
             StatusPillChip(
-                text = if (photo.imported) "已导入" else "未导入",
+                text = if (photo.imported) stringResource(R.string.filter_import_imported) else stringResource(R.string.filter_import_not_imported),
                 highlighted = photo.imported,
                 icon = if (photo.imported) Icons.Rounded.DownloadDone else null
             )
@@ -555,9 +666,12 @@ private fun GpsLocationCard(
     onCopyCoords: () -> Unit,
     onOpenMap: () -> Unit
 ) {
+    val altSuffix = gps.altitudeMeters?.let { alt ->
+        stringResource(R.string.exif_altitude_suffix, alt.roundToInt())
+    }.orEmpty()
     ExifSectionCard(
         icon = Icons.Rounded.LocationOn,
-        title = "照片定位"
+        title = stringResource(R.string.exif_section_location)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (!placeName.isNullOrBlank()) {
@@ -568,12 +682,7 @@ private fun GpsLocationCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            val coordLine = buildString {
-                append(gps.formatCoordinates())
-                gps.altitudeMeters?.let { alt ->
-                    append(" · 海拔 ${alt.roundToInt()}m")
-                }
-            }
+            val coordLine = gps.formatCoordinates() + altSuffix
             Text(
                 text = coordLine,
                 style = MaterialTheme.typography.bodySmall,
@@ -598,7 +707,7 @@ private fun GpsLocationCard(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text("复制坐标", fontSize = 13.sp)
+                Text(stringResource(R.string.exif_copy_location), fontSize = 13.sp)
             }
             FilledTonalButton(
                 onClick = onOpenMap,
@@ -612,7 +721,7 @@ private fun GpsLocationCard(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.width(6.dp))
-                Text("打开地图", fontSize = 13.sp)
+                Text(stringResource(R.string.exif_open_map), fontSize = 13.sp)
             }
         }
     }

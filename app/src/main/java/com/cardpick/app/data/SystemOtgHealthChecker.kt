@@ -6,6 +6,8 @@ import android.os.Environment
 import android.os.SystemClock
 import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
+import androidx.annotation.StringRes
+import com.cardpick.app.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -24,23 +26,27 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.random.Random
 
-enum class OtgHealthMode(val id: String, val label: String) {
-    QUICK("quick", "快速检测"),
-    DEEP("deep", "深度检测");
+enum class OtgHealthMode(val id: String, @StringRes val labelRes: Int, private val fallbackLabel: String) {
+    QUICK("quick", R.string.otg_health_mode_quick, "快速检测"),
+    DEEP("deep", R.string.otg_health_mode_deep, "深度检测");
+
+    val label: String get() = AppStrings.get(labelRes, fallbackLabel)
 
     companion object {
         fun fromId(id: String?): OtgHealthMode = entries.firstOrNull { it.id == id } ?: QUICK
     }
 }
 
-enum class OtgHealthLevel(val id: String, val shortLabel: String) {
-    SEVERE("severe", "存在异常"),
-    MILD("mild", "有明显卡顿"),
-    QUICK_PASS("quick_pass", "暂未发现问题"),
-    GOOD("good", "状态良好"),
-    NO_PERMISSION("no_permission", "未授权限"),
-    NO_DEVICE("no_device", "未连接读卡器"),
-    NO_SAMPLE("no_sample", "无测试样本");
+enum class OtgHealthLevel(val id: String, @StringRes val shortLabelRes: Int, private val fallbackShortLabel: String) {
+    SEVERE("severe", R.string.otg_health_level_severe, "存在异常"),
+    MILD("mild", R.string.otg_health_level_mild, "有明显卡顿"),
+    QUICK_PASS("quick_pass", R.string.otg_health_level_quick_pass, "暂未发现问题"),
+    GOOD("good", R.string.otg_health_level_good, "状态良好"),
+    NO_PERMISSION("no_permission", R.string.otg_health_level_no_perm, "未授权限"),
+    NO_DEVICE("no_device", R.string.otg_health_level_no_device, "未连接读卡器"),
+    NO_SAMPLE("no_sample", R.string.otg_health_level_no_sample, "无测试样本");
+
+    val shortLabel: String get() = AppStrings.get(shortLabelRes, fallbackShortLabel)
 
     companion object {
         fun fromId(id: String?): OtgHealthLevel? = entries.firstOrNull { it.id == id }
@@ -79,7 +85,7 @@ data class OtgHealthRecord(
 ) {
     fun formatSummary(): String {
         val dateStr = SimpleDateFormat("M/d", Locale.getDefault()).format(Date(timestampMs))
-        return "上次：${level.shortLabel} · $dateStr"
+        return AppStrings.get(R.string.otg_health_last_summary, "上次：${level.shortLabel} · $dateStr", level.shortLabel, dateStr)
     }
 
     fun toJsonObject(): JSONObject = JSONObject().apply {
@@ -117,14 +123,14 @@ fun classifyOtgHealth(m: OtgHealthMetrics): OtgHealthVerdict {
     if (!m.usbPresent) {
         return OtgHealthVerdict(
             level = OtgHealthLevel.NO_DEVICE,
-            reasons = listOf("未检测到已连接的 USB 读卡器或相机"),
+            reasons = listOf(AppStrings.get(R.string.otg_reason_no_device, "未检测到已连接的 USB 读卡器或相机")),
             metrics = m
         )
     }
     if (!m.hasAllFilesAccess) {
         return OtgHealthVerdict(
             level = OtgHealthLevel.NO_PERMISSION,
-            reasons = listOf("尚未授予全部文件访问权限，请先在系统设置中开启"),
+            reasons = listOf(AppStrings.get(R.string.otg_reason_no_perm, "尚未授予全部文件访问权限，请先在系统设置中开启")),
             metrics = m
         )
     }
@@ -132,22 +138,22 @@ fun classifyOtgHealth(m: OtgHealthMetrics): OtgHealthVerdict {
     val severeReasons = mutableListOf<String>()
     val stateLower = m.volumeState?.lowercase(Locale.US)
     if (stateLower == Environment.MEDIA_UNMOUNTABLE || stateLower == "nofs") {
-        severeReasons.add("系统无法识别该卡的文件系统，常见于不支持 exFAT")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_unsupported_fs, "系统无法识别该卡的文件系统，常见于不支持 exFAT"))
     }
     if (m.mountLatencyMs == null || m.mountLatencyMs > 4_500L) {
-        severeReasons.add("系统挂载超时（超过 4.5 秒未就绪）")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_mount_timeout, "系统挂载超时（超过 4.5 秒未就绪）"))
     }
     if (!m.dcimListable && severeReasons.isEmpty()) {
-        severeReasons.add("无法读取存储卡照片目录")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_unreadable_dir, "无法读取存储卡照片目录"))
     }
     if (m.vanishedDuringRead) {
-        severeReasons.add("读取过程中存储卷掉盘或目录变空")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_dropped, "读取过程中存储卷掉盘或目录变空"))
     }
     if (m.ioErrorsAfterRetry >= 1) {
-        severeReasons.add("读取出现 ${m.ioErrorsAfterRetry} 次不可恢复 I/O 错误")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_io_errors, "读取出现 ${m.ioErrorsAfterRetry} 次不可恢复 I/O 错误", m.ioErrorsAfterRetry))
     }
     if (m.zeroRunHits >= 1) {
-        severeReasons.add("检测到 ${m.zeroRunHits} 处 JPEG 静默全零坏块")
+        severeReasons.add(AppStrings.get(R.string.otg_reason_zero_hits, "检测到 ${m.zeroRunHits} 处 JPEG 静默全零坏块", m.zeroRunHits))
     }
     if (severeReasons.isNotEmpty()) {
         return OtgHealthVerdict(
@@ -160,19 +166,20 @@ fun classifyOtgHealth(m: OtgHealthMetrics): OtgHealthVerdict {
     if (m.bytesRead <= 0L) {
         return OtgHealthVerdict(
             level = OtgHealthLevel.NO_SAMPLE,
-            reasons = listOf("卡内未找到可用于测速的照片文件"),
+            reasons = listOf(AppStrings.get(R.string.otg_reason_no_samples, "卡内未找到可用于测速的照片文件")),
             metrics = m
         )
     }
 
     val mildReasons = mutableListOf<String>()
     if (m.stallCount >= 2) {
-        mildReasons.add("读取过程中出现 ${m.stallCount} 次明显卡顿（单次超过 1.5 秒）")
+        mildReasons.add(AppStrings.get(R.string.otg_reason_stalls, "读取过程中出现 ${m.stallCount} 次明显卡顿（单次超过 1.5 秒）", m.stallCount))
     }
     val speedFloor = if (m.isUsb3) 5.0 else 3.0
     if (m.avgMBps < speedFloor) {
         val busLabel = if (m.isUsb3) "USB 3.0" else "USB 2.0"
-        mildReasons.add("$busLabel 平均读取速率偏低（${String.format(Locale.US, "%.1f", m.avgMBps)} MB/s）")
+        val speedFormatted = String.format(Locale.US, "%.1f", m.avgMBps)
+        mildReasons.add(AppStrings.get(R.string.otg_reason_low_speed, "$busLabel 平均读取速率偏低（$speedFormatted MB/s）", busLabel, speedFormatted))
     }
     if (mildReasons.isNotEmpty()) {
         return OtgHealthVerdict(
@@ -187,13 +194,13 @@ fun classifyOtgHealth(m: OtgHealthMetrics): OtgHealthVerdict {
     return if (m.mode == OtgHealthMode.DEEP) {
         OtgHealthVerdict(
             level = OtgHealthLevel.GOOD,
-            reasons = listOf("深度检测完成，累计读取 ${mbStr} MB（平均 ${speedStr} MB/s），全程零错误"),
+            reasons = listOf(AppStrings.get(R.string.otg_reason_deep_ok, "深度检测完成，累计读取 ${mbStr} MB（平均 ${speedStr} MB/s），全程零错误", mbStr, speedStr)),
             metrics = m
         )
     } else {
         OtgHealthVerdict(
             level = OtgHealthLevel.QUICK_PASS,
-            reasons = listOf("快速检测完成，累计读取 ${mbStr} MB（平均 ${speedStr} MB/s），暂未发现异常"),
+            reasons = listOf(AppStrings.get(R.string.otg_reason_quick_ok, "快速检测完成，累计读取 ${mbStr} MB（平均 ${speedStr} MB/s），暂未发现异常", mbStr, speedStr)),
             metrics = m
         )
     }
@@ -254,7 +261,7 @@ object SystemOtgHealthChecker {
             }
         }
 
-        emitProgress("mount", 2, "正在识别 USB 读卡器…")
+        emitProgress("mount", 2, AppStrings.get(R.string.otg_step_detecting, "正在识别 USB 读卡器…"))
         ctx.ensureActive()
 
         val usbTarget = UsbDirectDriveManager.findConnectedDevice(appCtx)
@@ -311,7 +318,7 @@ object SystemOtgHealthChecker {
             )
         }
 
-        emitProgress("mount", 8, "正在等待系统挂载存储卡…")
+        emitProgress("mount", 8, AppStrings.get(R.string.otg_step_mounting, "正在等待系统挂载存储卡…"))
         val mountProbe = waitForSystemMount(appCtx, repo, MOUNT_TIMEOUT_MS)
         ctx.ensureActive()
 
@@ -365,7 +372,7 @@ object SystemOtgHealthChecker {
             )
         }
 
-        emitProgress("sample", 14, "正在筛选未缓存照片样本…")
+        emitProgress("sample", 14, AppStrings.get(R.string.otg_step_sampling, "正在筛选未缓存照片样本…"))
 
         var totalBytesRead = 0L
         var totalIoNanos = 0L
@@ -526,13 +533,13 @@ object SystemOtgHealthChecker {
                     val pct = 15 + ((seqBytes * 60L) / QUICK_SEQ_TARGET_BYTES).toInt().coerceIn(0, 60)
                     if (pct >= lastPct + 2) {
                         lastPct = pct
-                        val mb = seqBytes / (1024 * 1024)
-                        emitProgress("seq", pct, "顺序读取校验中（$mb / 120 MB）…")
+                        val mb = (seqBytes / (1024 * 1024)).toInt()
+                        emitProgress("seq", pct, AppStrings.get(R.string.otg_step_seq, "顺序读取校验中（$mb / 120 MB）…", mb))
                     }
                 }
 
                 if (!vanishedDuringRead) {
-                    emitProgress("rand", 76, "随机寻道读取测试中…")
+                    emitProgress("rand", 76, AppStrings.get(R.string.otg_step_rand_start, "随机寻道读取测试中…"))
                     runRandomBatch(
                         playlist = samples,
                         opCount = QUICK_RAND_OPS,
@@ -540,13 +547,13 @@ object SystemOtgHealthChecker {
                     ) { op ->
                         val pct = 76 + ((op * 19) / QUICK_RAND_OPS).coerceIn(0, 19)
                         if (op % 5 == 0 || op == QUICK_RAND_OPS) {
-                            emitProgress("rand", pct, "随机寻道读取中（$op / $QUICK_RAND_OPS）…")
+                            emitProgress("rand", pct, AppStrings.get(R.string.otg_step_rand, "随机寻道读取中（$op / $QUICK_RAND_OPS）…", op, QUICK_RAND_OPS))
                         }
                     }
                 }
 
                 if (!vanishedDuringRead) {
-                    emitProgress("verify", 96, "正在复核存储卷与目录状态…")
+                    emitProgress("verify", 96, AppStrings.get(R.string.otg_step_verify, "正在复核存储卷与目录状态…"))
                     if (!checkVolumeStillAlive(repo, card)) {
                         vanishedDuringRead = true
                     }
@@ -577,11 +584,11 @@ object SystemOtgHealthChecker {
                             lastProgressMs = t
                             val elapsedSec = ((t - startMs) / 1000L).coerceAtLeast(0L)
                             val timePct = ((t - startMs) * 80L / DEEP_DURATION_MS).toInt().coerceIn(0, 80)
-                            val mb = totalBytesRead / (1024L * 1024L)
+                            val mb = (totalBytesRead / (1024L * 1024L)).toInt()
                             emitProgress(
                                 "deep_seq",
                                 15 + timePct,
-                                "深度读取中（${elapsedSec}s / 240s · 已读 ${mb} MB）…"
+                                AppStrings.get(R.string.otg_step_deep_seq, "深度读取中（${elapsedSec}s / 240s · 已读 ${mb} MB）…", elapsedSec.toInt(), mb)
                             )
                         }
                         if (t >= nextLivenessCheckMs) {
@@ -604,11 +611,11 @@ object SystemOtgHealthChecker {
                             lastProgressMs = t
                             val elapsedSec = ((t - startMs) / 1000L).coerceAtLeast(0L)
                             val timePct = ((t - startMs) * 80L / DEEP_DURATION_MS).toInt().coerceIn(0, 80)
-                            val mb = totalBytesRead / (1024L * 1024L)
+                            val mb = (totalBytesRead / (1024L * 1024L)).toInt()
                             emitProgress(
                                 "deep_rand",
                                 15 + timePct,
-                                "深度随机校验中（${elapsedSec}s / 240s · 已读 ${mb} MB）…"
+                                AppStrings.get(R.string.otg_step_deep_rand, "深度随机校验中（${elapsedSec}s / 240s · 已读 ${mb} MB）…", elapsedSec.toInt(), mb)
                             )
                         }
                     }
@@ -622,7 +629,7 @@ object SystemOtgHealthChecker {
                 }
 
                 if (!vanishedDuringRead) {
-                    emitProgress("verify", 98, "正在复核长时挂载稳定性…")
+                    emitProgress("verify", 98, AppStrings.get(R.string.otg_step_deep_verify, "正在复核长时挂载稳定性…"))
                     if (!checkVolumeStillAlive(repo, card)) {
                         vanishedDuringRead = true
                     }
@@ -637,7 +644,7 @@ object SystemOtgHealthChecker {
             0.0
         }
 
-        emitProgress("done", 100, "检测完成")
+        emitProgress("done", 100, AppStrings.get(R.string.otg_step_done, "检测完成"))
 
         val metrics = OtgHealthMetrics(
             usbPresent = true,

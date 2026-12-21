@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import java.io.IOException
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -299,26 +301,22 @@ object FatFsNativeBridge {
     }
 
     fun describeFresult(code: Int): String = when (code) {
-        FR_OK -> "成功"
-        FR_DISK_ERR -> "底层块设备 I/O 错误 (FR_DISK_ERR)"
-        FR_INT_ERR -> "文件系统内部一致性校验失败 (FR_INT_ERR)"
-        FR_NOT_READY -> "存储卡未就绪 (FR_NOT_READY)"
-        FR_NO_FILE -> "文件不存在 (FR_NO_FILE)"
-        FR_NO_PATH -> "目录路径不存在 (FR_NO_PATH)"
-        FR_INVALID_NAME -> "文件名或路径格式不合法 (FR_INVALID_NAME)"
-        FR_DENIED -> "访问被拒绝或存储卡剩余空间不足 (FR_DENIED)"
-        FR_EXIST -> "目标文件或目录已存在 (FR_EXIST)"
-        FR_INVALID_OBJECT -> "无效的文件句柄 (FR_INVALID_OBJECT)"
-        FR_WRITE_PROTECTED -> "存储卡处于写保护状态 (FR_WRITE_PROTECTED)"
-        FR_INVALID_DRIVE -> "无效驱动器号 (FR_INVALID_DRIVE)"
-        FR_NOT_ENABLED -> "卷未挂载 (FR_NOT_ENABLED)"
-        FR_NO_FILESYSTEM -> "未检测到有效的 exFAT/FAT32 分区 (FR_NO_FILESYSTEM)"
-        FR_TIMEOUT -> "文件系统锁超时 (FR_TIMEOUT)"
-        FR_LOCKED -> "文件被占用 (FR_LOCKED)"
-        FR_NOT_ENOUGH_CORE -> "内存不足 (FR_NOT_ENOUGH_CORE)"
-        FR_TOO_MANY_OPEN_FILES -> "打开文件数超限 (FR_TOO_MANY_OPEN_FILES)"
-        FR_INVALID_PARAMETER -> "非法参数 (FR_INVALID_PARAMETER)"
-        else -> "未知文件系统错误 (FR=$code)"
+        FR_OK -> AppStrings.get(R.string.fatfs_ok, "成功")
+        FR_DISK_ERR -> AppStrings.get(R.string.fatfs_disk_err, "存储卡读写异常，请重新插拔")
+        FR_INT_ERR -> AppStrings.get(R.string.fatfs_int_err, "文件系统一致性校验失败")
+        FR_NOT_READY -> AppStrings.get(R.string.fatfs_not_ready, "存储卡未就绪")
+        FR_NO_FILE -> AppStrings.get(R.string.fatfs_no_file, "文件不存在")
+        FR_NO_PATH -> AppStrings.get(R.string.fatfs_no_path, "目录不存在")
+        FR_INVALID_NAME -> AppStrings.get(R.string.fatfs_invalid_name, "文件名或路径不合法")
+        FR_DENIED -> AppStrings.get(R.string.fatfs_denied, "无法写入，请检查卡空间或写保护开关")
+        FR_EXIST -> AppStrings.get(R.string.fatfs_exist, "目标文件或目录已存在")
+        FR_INVALID_OBJECT -> AppStrings.get(R.string.fatfs_invalid_object, "文件句柄无效")
+        FR_WRITE_PROTECTED -> AppStrings.get(R.string.fatfs_write_protected, "SD 卡处于写保护状态")
+        FR_NO_FILESYSTEM -> AppStrings.get(R.string.fatfs_no_fs, "未检测到有效的 exFAT/FAT32 分区")
+        FR_TIMEOUT -> AppStrings.get(R.string.fatfs_timeout, "存储操作超时")
+        FR_LOCKED -> AppStrings.get(R.string.fatfs_locked, "文件被占用")
+        FR_NOT_ENOUGH_CORE -> AppStrings.get(R.string.fatfs_no_mem, "内存不足")
+        else -> AppStrings.get(R.string.fatfs_unknown, "存储异常 (%1\$d)", code)
     }
 
     internal fun throwIfError(fr: Int, contextMessage: String) {

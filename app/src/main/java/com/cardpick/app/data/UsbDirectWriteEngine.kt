@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
@@ -62,13 +64,13 @@ object UsbDirectWriteEngine {
             UsbDirectDriveManager.ioMutex.withLock {
                 withContext(Dispatchers.IO) {
                     if (session.blockDevice.isClosed) {
-                        throw IOException("USB 直驱会话已关闭")
+                        throw IOException(AppStrings.get(R.string.usb_err_session_closed, "USB 直连会话已关闭"))
                     }
                     if (session.blockDevice.is32BitLbaSaturated) {
-                        throw IOException("不支持超过 2TB 的存储设备进行直连写入")
+                        throw IOException(AppStrings.get(R.string.usb_err_over_2tb, "暂不支持超过 2 TB 的存储设备直连写入"))
                     }
                     if (!FatFsNativeBridge.isAvailable()) {
-                        throw IOException("FatFs 原生直写引擎未加载")
+                        throw IOException(AppStrings.get(R.string.usb_err_engine_missing, "直连写入引擎未加载"))
                     }
 
                     val t0 = System.nanoTime()
@@ -80,7 +82,7 @@ object UsbDirectWriteEngine {
                     )
 
                     if (window.queryWriteProtected()) {
-                        throw UsbWriteProtectedException("SD 卡已开启物理写保护开关，无法写入")
+                        throw UsbWriteProtectedException(AppStrings.get(R.string.usb_err_write_protected, "SD 卡写保护开关已锁定"))
                     }
 
                     val batchesBefore = session.blockDevice.writeBatchCount

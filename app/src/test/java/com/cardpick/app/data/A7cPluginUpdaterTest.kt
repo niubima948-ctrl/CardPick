@@ -203,6 +203,113 @@ class A7cPluginUpdaterTest {
         assertTrue(compMixed.optionalSoftSkinOnCard)
     }
 
+    @Test
+    fun parseSha256Sums_v10_selectsLanguageCoreAndUnifiedOptionalMods() {
+        val sample = """
+            21d6ffcb6118bbb4b696b8468321f6e42e18684db6f0bb900c021c282f351b63  a7c-open-plugin-v1.0-sd-boot.zip
+            f4727045713df28efee0f55a9ac65880902d4d85561c2e304b8884af7b4392c1  a7c-open-plugin-v1.0-sd-boot-en.zip
+            94da477c25c670ab4a98957834cd9d21134c811caec76fb6bedd7b0ed63360c6  a7c-open-plugin-v1.0-all-mods-zh.zip
+            bc9ec84effbd063b0243410db8d3706162fee7687e6b07352bcdd45fac742d21  a7c-open-plugin-v1.0-all-mods-en.zip
+            fec8d059fed8f7e58d3fdebcff1957fb174e0710cd980aa0430098a10c1d3beb  a7c-open-plugin-v1.0-optional-mods.zip
+        """.trimIndent()
+
+        val map = A7cPluginUpdateParser.parseSha256Sums(sample)
+        assertEquals(
+            "a7c-open-plugin-v1.0-sd-boot.zip",
+            A7cPluginUpdateParser.selectCoreModsAssetName(map.keys, preferEnglish = false)
+        )
+        assertEquals(
+            "a7c-open-plugin-v1.0-sd-boot-en.zip",
+            A7cPluginUpdateParser.selectCoreModsAssetName(map.keys, preferEnglish = true)
+        )
+        assertEquals(
+            "a7c-open-plugin-v1.0-optional-mods.zip",
+            A7cPluginUpdateParser.selectOptionalModsAssetName(map.keys)
+        )
+        assertEquals(
+            "a7c-open-plugin-v0.5.0-optional-soft-skin.zip",
+            A7cPluginUpdateParser.selectOptionalModsAssetName(listOf("a7c-open-plugin-v0.5.0-optional-soft-skin.zip"))
+        )
+    }
+
+    @Test
+    fun extractOptionalModsPackage_resolvesZhEnAndNeutralEntriesAndRejectsBadZips() {
+        val openGateZh = A7cPluginRepositoryTest.buildValidSmodBytes(version = 2, hookCount = 1)
+        val openGateEn = A7cPluginRepositoryTest.buildValidSmodBytes(version = 2, hookCount = 2)
+        val softSkin = A7cPluginRepositoryTest.buildValidSmodBytes(version = 2, hookCount = 0)
+        val zhSha = A7cPluginUpdateParser.sha256Hex(openGateZh)
+        val enSha = A7cPluginUpdateParser.sha256Hex(openGateEn)
+        val softSha = A7cPluginUpdateParser.sha256Hex(softSkin)
+
+        val optionalZip = buildZip(
+            "OpenGate32/README_OpenGate32.md" to "readme".toByteArray(),
+            "OpenGate32/zh/mods/OpenGate32.mod" to openGateZh,
+            "OpenGate32/en/mods/OpenGate32.mod" to openGateEn,
+            "SoftSkinMenu/README_SoftSkinMenu.md" to "readme".toByteArray(),
+            "SoftSkinMenu/mods/SoftSkinMenu.mod" to softSkin
+        )
+
+        val zhExtracted = A7cPluginUpdateParser.extractOptionalModsPackage(optionalZip, preferEnglish = false).getOrThrow()
+        assertEquals(listOf("OpenGate32.mod", "SoftSkinMenu.mod"), zhExtracted.map { it.fileName })
+        assertEquals(zhSha, zhExtracted.first { it.fileName == "OpenGate32.mod" }.sha256)
+        assertEquals(softSha, zhExtracted.first { it.fileName == "SoftSkinMenu.mod" }.sha256)
+        assertTrue(zhExtracted.first { it.fileName == "SoftSkinMenu.mod" }.isSoftSkin)
+
+        val enExtracted = A7cPluginUpdateParser.extractOptionalModsPackage(optionalZip, preferEnglish = true).getOrThrow()
+        assertEquals(listOf("OpenGate32.mod", "SoftSkinMenu.mod"), enExtracted.map { it.fileName })
+        assertEquals(enSha, enExtracted.first { it.fileName == "OpenGate32.mod" }.sha256)
+        assertEquals(softSha, enExtracted.first { it.fileName == "SoftSkinMenu.mod" }.sha256)
+
+        // Zip-Slip rejected
+        val traversalZip = buildZip("../OpenGate32/zh/mods/OpenGate32.mod" to openGateZh)
+        assertTrue(A7cPluginUpdateParser.extractOptionalModsPackage(traversalZip).isFailure)
+
+        // Invalid SMOD rejected
+        val badSmodZip = buildZip("OpenGate32/zh/mods/OpenGate32.mod" to byteArrayOf(1, 2, 3, 4))
+        assertTrue(A7cPluginUpdateParser.extractOptionalModsPackage(badSmodZip).isFailure)
+    }
+
+    @Test
+    fun compareInstalledMods_handlesKnownOptionalModsWithoutObsoleteWarning() {
+        val coreRemote = linkedMapOf(
+            "MenuTouchFull.mod" to "a".repeat(64),
+            "LookPicker.mod" to "b".repeat(64)
+        )
+        val optionalRemote = linkedMapOf(
+            "OpenGate32.mod" to "c".repeat(64),
+            "SoftSkinMenu.mod" to "d".repeat(64)
+        )
+        val cardWithOptionals = listOf(
+            PluginFileEntry("MenuTouchFull.mod", 5104, 0, sha256 = "a".repeat(64), isProtectedCore = true),
+            PluginFileEntry("LookPicker.mod", 63044, 0, sha256 = "b".repeat(64), isProtectedCore = true),
+            PluginFileEntry("OpenGate32.mod", 7036, 0, sha256 = "c".repeat(64)),
+            PluginFileEntry("SoftSkinMenu.mod", 288, 0, sha256 = "d".repeat(64), isSoftSkin = true)
+        )
+
+        // Unselected OpenGate32 must NOT be flagged as obsoleteExtraMods; unselected SoftSkinMenu keeps safety flag
+        val compUnselected = A7cPluginUpdateParser.compareInstalledMods(
+            cardMods = cardWithOptionals,
+            remoteModSha256 = coreRemote,
+            selectedOptionalModNames = emptySet(),
+            remoteOptionalModSha256 = optionalRemote,
+            knownOptionalModNames = optionalRemote.keys
+        )
+        assertTrue(compUnselected.isUpToDate)
+        assertTrue(compUnselected.obsoleteExtraMods.isEmpty())
+        assertTrue(compUnselected.optionalSoftSkinOnCard)
+
+        // Selecting OpenGate32 when absent marks it for update
+        val compSelectedMissing = A7cPluginUpdateParser.compareInstalledMods(
+            cardMods = cardWithOptionals.filterNot { it.name == "OpenGate32.mod" },
+            remoteModSha256 = coreRemote,
+            selectedOptionalModNames = setOf("OpenGate32.mod"),
+            remoteOptionalModSha256 = optionalRemote,
+            knownOptionalModNames = optionalRemote.keys
+        )
+        assertFalse(compSelectedMissing.isUpToDate)
+        assertEquals(listOf("OpenGate32.mod"), compSelectedMissing.modulesToUpdate)
+    }
+
     private fun buildZip(vararg entries: Pair<String, ByteArray>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

@@ -2,14 +2,19 @@ package com.cardpick.app.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.annotation.StringRes
+import kotlinx.coroutines.launch
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -20,18 +25,22 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,7 +53,6 @@ import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDownload
-import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
@@ -52,8 +60,6 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.Shield
@@ -70,16 +76,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -89,17 +90,25 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.cardpick.app.R
 import com.cardpick.app.data.A7cModVersionComparison
 import com.cardpick.app.data.A7cModsBackupMeta
 import com.cardpick.app.data.A7cOnlineZvcPack
@@ -108,6 +117,7 @@ import com.cardpick.app.data.A7cPluginProtocol
 import com.cardpick.app.data.A7cRemoteRelease
 import com.cardpick.app.data.AssetLibraryItem
 import com.cardpick.app.data.AssetLibraryScanResult
+import com.cardpick.app.data.AssetLibraryWriteResult
 import com.cardpick.app.data.PluginCardConnectionStatus
 import com.cardpick.app.data.PluginFileEntry
 import java.time.Instant
@@ -172,7 +182,7 @@ internal fun PluginToolboxScreen(
     onResolvePickedFileName: (Uri) -> String?,
     onCheckUpdate: () -> Unit,
     onConfirmMirrorChecksum: () -> Unit,
-    onInstallRemoteUpdate: (Boolean) -> Unit,
+    onInstallRemoteUpdate: (Set<String>) -> Unit,
     onConfirmPluginUpdatePlan: (Set<String>) -> Unit,
     onDismissPluginUpdatePlan: () -> Unit,
     onRollbackMods: () -> Unit,
@@ -182,6 +192,10 @@ internal fun PluginToolboxScreen(
     onBindAssetLibraryTree: (Uri, String) -> Unit,
     onResetAssetLibraryToDefault: (String) -> Unit,
     onImportAssetLibraryItems: (String, List<AssetLibraryItem>, Boolean) -> Unit,
+    onSaveConvertedSoundToLibrary: suspend (String, ByteArray) -> Result<AssetLibraryWriteResult> = { _, _ ->
+        Result.failure(UnsupportedOperationException("Not wired"))
+    },
+    onWriteConvertedSoundToSdCard: (String, ByteArray, Boolean) -> Unit = { _, _, _ -> },
     onImportBinsBatch: (String, List<Pair<Uri, String>>, Boolean) -> Unit,
     onImportMod: (Uri, String, Boolean) -> Unit,
     onDeleteMod: (String) -> Unit,
@@ -192,13 +206,30 @@ internal fun PluginToolboxScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var selectedResourceTab by remember { mutableIntStateOf(0) } // 0 = ZVC, 1 = SOUNDS
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val latestSnapshot by androidx.compose.runtime.rememberUpdatedState(snapshot)
+    var selectedPluginTab by rememberSaveable { mutableIntStateOf(0) } // 0 = ZVC, 1 = SOUNDS, 2 = mods
+    var selectedOptionalModsCsv by rememberSaveable(remoteRelease?.tagName) { mutableStateOf("") }
+    val selectedOptionalMods = remember(selectedOptionalModsCsv) {
+        selectedOptionalModsCsv
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+    val onToggleOptionalMod: (String, Boolean) -> Unit = { modName, checked ->
+        val next = selectedOptionalMods.toMutableSet()
+        if (checked) next.add(modName) else next.remove(modName)
+        selectedOptionalModsCsv = next.joinToString(",")
+    }
+    var showSafeModeConfirm by remember { mutableStateOf(false) }
     var pendingOverwrite by remember { mutableStateOf<PendingOverwriteImport?>(null) }
     var pendingBatchOverwrite by remember { mutableStateOf<PendingBatchBinOverwrite?>(null) }
     var pendingDelete by remember { mutableStateOf<PendingDeletePluginFile?>(null) }
     var pendingRename by remember { mutableStateOf<PendingRenameBinFile?>(null) }
     var showRollbackConfirm by remember { mutableStateOf(false) }
-    var assetLibrarySheetDir by remember { mutableStateOf<String?>(null) }
+    var assetLibrarySheetDir by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSoundStudioSheet by rememberSaveable { mutableStateOf(false) }
 
     val modPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -207,7 +238,7 @@ internal fun PluginToolboxScreen(
         val pickedName = onResolvePickedFileName(uri).orEmpty()
         val validated = A7cPluginProtocol.validateModFileName(pickedName)
         validated.onFailure { err ->
-            onShowMessage(err.message ?: "请选择有效的 .mod 插件文件")
+            onShowMessage(err.message ?: context.getString(R.string.plugin_pick_valid_mod))
         }.onSuccess { validName ->
             val exists = snapshot.modFiles.any { it.name.equals(validName, ignoreCase = true) }
             if (exists) {
@@ -223,54 +254,60 @@ internal fun PluginToolboxScreen(
         }
     }
 
-    var activeBinImportDir by remember { mutableStateOf(A7cPluginProtocol.ZVC_DIR) }
+    var activeBinImportDir by rememberSaveable { mutableStateOf(A7cPluginProtocol.ZVC_DIR) }
     val multiBinPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         val targetDir = activeBinImportDir
-        val validEntries = mutableListOf<Pair<Uri, String>>()
-        val rejected = mutableListOf<String>()
-        for (uri in uris) {
-            val pickedName = onResolvePickedFileName(uri).orEmpty()
-            val validated = A7cPluginProtocol.validateBinImportFileName(pickedName)
-            validated.onSuccess { validName ->
-                validEntries.add(uri to validName)
-            }.onFailure {
-                rejected.add(pickedName.ifBlank { "未知文件" })
+        scope.launch {
+            val (validEntries, rejected) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val valid = mutableListOf<Pair<Uri, String>>()
+                val rej = mutableListOf<String>()
+                for (uri in uris) {
+                    val pickedName = onResolvePickedFileName(uri).orEmpty()
+                    val validated = A7cPluginProtocol.validateBinImportFileName(pickedName)
+                    validated.onSuccess { validName ->
+                        valid.add(uri to validName)
+                    }.onFailure {
+                        rej.add(pickedName.ifBlank { context.getString(R.string.common_unknown_file) })
+                    }
+                }
+                valid to rej
             }
-        }
-        if (validEntries.isEmpty()) {
-            onShowMessage("所选文件中没有有效的 .bin 文件")
-            return@rememberLauncherForActivityResult
-        }
-        if (rejected.isNotEmpty()) {
-            onShowMessage("已忽略 ${rejected.size} 个非 .bin 文件")
-        }
+            if (validEntries.isEmpty()) {
+                onShowMessage(context.getString(R.string.plugin_pick_no_valid_bin))
+                return@launch
+            }
+            if (rejected.isNotEmpty()) {
+                onShowMessage(context.getString(R.string.plugin_pick_ignored_non_bin, rejected.size))
+            }
 
-        val existingLower = (if (targetDir == A7cPluginProtocol.ZVC_DIR) snapshot.zvcFiles else snapshot.soundFiles)
-            .map { it.name.lowercase() }
-            .toSet()
-        val conflicts = validEntries.map { it.second }.filter { it.lowercase() in existingLower }
-        if (conflicts.isNotEmpty()) {
-            if (validEntries.size == 1) {
-                pendingOverwrite = PendingOverwriteImport(
-                    sourceUri = validEntries.first().first,
-                    fileName = validEntries.first().second,
-                    targetDirName = targetDir,
-                    isMod = false
-                )
+            val currentSnap = latestSnapshot
+            val existingLower = (if (targetDir == A7cPluginProtocol.ZVC_DIR) currentSnap.zvcFiles else currentSnap.soundFiles)
+                .map { it.name.lowercase() }
+                .toSet()
+            val conflicts = validEntries.map { it.second }.filter { it.lowercase() in existingLower }
+            if (conflicts.isNotEmpty()) {
+                if (validEntries.size == 1) {
+                    pendingOverwrite = PendingOverwriteImport(
+                        sourceUri = validEntries.first().first,
+                        fileName = validEntries.first().second,
+                        targetDirName = targetDir,
+                        isMod = false
+                    )
+                } else {
+                    pendingBatchOverwrite = PendingBatchBinOverwrite(
+                        targetDirName = targetDir,
+                        sourceEntries = validEntries,
+                        conflictNames = conflicts
+                    )
+                }
+            } else if (validEntries.size == 1) {
+                onImportBin(targetDir, validEntries.first().first, validEntries.first().second, false)
             } else {
-                pendingBatchOverwrite = PendingBatchBinOverwrite(
-                    targetDirName = targetDir,
-                    sourceEntries = validEntries,
-                    conflictNames = conflicts
-                )
+                onImportBinsBatch(targetDir, validEntries, false)
             }
-        } else if (validEntries.size == 1) {
-            onImportBin(targetDir, validEntries.first().first, validEntries.first().second, false)
-        } else {
-            onImportBinsBatch(targetDir, validEntries, false)
         }
     }
 
@@ -292,10 +329,22 @@ internal fun PluginToolboxScreen(
         onBindAssetLibraryTree(treeUri, dir)
     }
 
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val statusBarFadeBrush = remember(surfaceColor) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.00f to surfaceColor,
+                0.35f to surfaceColor.copy(alpha = 0.80f),
+                0.72f to surfaceColor.copy(alpha = 0.28f),
+                1.00f to Color.Transparent
+            )
+        )
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .padding(top = topPadding)
+            .background(surfaceColor)
     ) {
         AnimatedContent(
             targetState = snapshot.connectionStatus,
@@ -313,44 +362,59 @@ internal fun PluginToolboxScreen(
             when (status) {
                 PluginCardConnectionStatus.NO_CARD -> {
                     PluginNoCardEmptyView(
+                        topPadding = topPadding,
                         hasAllFilesAccess = hasAllFilesAccess,
                         isLoading = isLoading,
                         onRequestAllFilesAccess = onRequestAllFilesAccess,
                         onRefresh = onRefresh,
-                        onPickDirectory = onPickDirectory
+                        onPickDirectory = onPickDirectory,
+                        onOpenSoundStudio = { showSoundStudioSheet = true }
                     )
                 }
 
                 PluginCardConnectionStatus.SAF_SUBDIR_NEED_ROOT -> {
                     PluginStatusNoticeView(
+                        topPadding = topPadding,
                         icon = Icons.Rounded.FolderOpen,
-                        title = "需授权 SD 卡根目录",
-                        subtitle = "当前仅授权「${snapshot.safGrantedName ?: "子目录"}」，插件目录位于 SD 卡根目录。",
+                        title = stringResource(R.string.plugin_need_root_title),
+                        subtitle = stringResource(
+                            R.string.plugin_need_root_sub,
+                            snapshot.safGrantedName ?: stringResource(R.string.plugin_need_root_subfolder)
+                        ),
                         channelBadge = snapshot.channel.label,
-                        primaryLabel = "授权根目录",
+                        primaryLabel = stringResource(R.string.plugin_grant_root_btn),
                         onPrimaryClick = onPickDirectory,
-                        secondaryLabel = "刷新",
-                        onSecondaryClick = onRefresh
+                        secondaryLabel = stringResource(R.string.common_refresh),
+                        onSecondaryClick = onRefresh,
+                        onOpenSoundStudio = { showSoundStudioSheet = true }
                     )
                 }
 
                 PluginCardConnectionStatus.STANDARD_CARD -> {
                     PluginStatusNoticeView(
+                        topPadding = topPadding,
                         icon = Icons.Rounded.SdCard,
-                        title = "未发现 mods/ 目录",
-                        subtitle = "已连接「${snapshot.volumeLabel.ifBlank { "SD 卡" }}」，已保持只读以保护普通卡。",
+                        title = stringResource(R.string.plugin_no_mods_title),
+                        subtitle = stringResource(
+                            R.string.plugin_no_mods_sub,
+                            snapshot.volumeLabel.ifBlank { stringResource(R.string.common_sd_card) }
+                        ),
                         channelBadge = snapshot.channel.label,
-                        primaryLabel = "刷新",
+                        primaryLabel = stringResource(R.string.common_refresh),
                         onPrimaryClick = onRefresh,
-                        secondaryLabel = "重选根目录",
-                        onSecondaryClick = onPickDirectory
+                        secondaryLabel = stringResource(R.string.plugin_reselect_root_btn),
+                        onSecondaryClick = onPickDirectory,
+                        onOpenSoundStudio = { showSoundStudioSheet = true }
                     )
                 }
 
                 PluginCardConnectionStatus.PLUGIN_CARD -> {
                     PluginCardManagementContent(
+                        topPadding = topPadding,
                         snapshot = snapshot,
+                        isLoading = isLoading,
                         isBusy = isBusy,
+                        onRefresh = onRefresh,
                         busyLabel = busyLabel,
                         remoteRelease = remoteRelease,
                         isCheckingUpdate = isCheckingUpdate,
@@ -359,9 +423,12 @@ internal fun PluginToolboxScreen(
                         backupMeta = backupMeta,
                         isChecksumMirrorConfirmed = isChecksumMirrorConfirmed,
                         modComparison = modComparison,
-                        selectedResourceTab = selectedResourceTab,
-                        onSelectResourceTab = { selectedResourceTab = it },
-                        onToggleSafeMode = onToggleSafeMode,
+                        selectedPluginTab = selectedPluginTab,
+                        onSelectPluginTab = { selectedPluginTab = it },
+                        selectedOptionalMods = selectedOptionalMods,
+                        onToggleOptionalMod = onToggleOptionalMod,
+                        onRequestToggleSafeMode = { showSafeModeConfirm = true },
+                        onDisableSafeMode = { onToggleSafeMode(false) },
                         onCreateMissingDirs = onCreateMissingDirs,
                         onCheckUpdate = onCheckUpdate,
                         onConfirmMirrorChecksum = onConfirmMirrorChecksum,
@@ -370,7 +437,7 @@ internal fun PluginToolboxScreen(
                         onLaunchModImport = { modPickerLauncher.launch(arrayOf("*/*")) },
                         onRequestDeleteMod = { name ->
                             if (A7cPluginProtocol.isProtectedCoreMod(name)) {
-                                onShowMessage("「$name」为核心模块，受保护不可删除")
+                                onShowMessage(context.getString(R.string.plugin_core_protected_msg, name))
                             } else {
                                 pendingDelete = PendingDeletePluginFile(
                                     fileName = name,
@@ -383,6 +450,7 @@ internal fun PluginToolboxScreen(
                             assetLibrarySheetDir = targetDir
                             onLoadAssetLibrary(targetDir)
                         },
+                        onOpenSoundStudio = { showSoundStudioSheet = true },
                         onLaunchMultiBinImport = { targetDir ->
                             activeBinImportDir = targetDir
                             multiBinPickerLauncher.launch(arrayOf("*/*"))
@@ -407,6 +475,40 @@ internal fun PluginToolboxScreen(
                 }
             }
         }
+
+        // Status bar scrim overlay: prevents scrolled content from colliding with status bar icons
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(topPadding)
+                    .background(surfaceColor)
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(14.dp)
+                    .background(statusBarFadeBrush)
+            )
+        }
+    }
+
+    // Shutter Sound Studio modal bottom sheet
+    if (showSoundStudioSheet) {
+        ShutterSoundStudioSheet(
+            snapshot = snapshot,
+            isPluginBusy = isBusy,
+            pluginBusyLabel = busyLabel,
+            onResolvePickedFileName = onResolvePickedFileName,
+            onSaveToLibrary = onSaveConvertedSoundToLibrary,
+            onWriteToSdCard = onWriteConvertedSoundToSdCard,
+            onShowMessage = onShowMessage,
+            onDismiss = { showSoundStudioSheet = false }
+        )
     }
 
     // Asset Library bottom sheet for batch importing .bin files from phone Documents/CardPick/{ZVC,SOUNDS} or SAF tree
@@ -454,11 +556,15 @@ internal fun PluginToolboxScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
-            title = { Text("确认更新至 ${plan.tagName}") },
+            title = { Text(stringResource(R.string.plugin_update_dialog_title, plan.tagName)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "本次将写入 ${plan.modulesToUpdate.size} 个模块，写卡前会自动备份当前 SD:/mods/（${plan.willBackupCurrentCount} 个文件）至手机以便随时回滚。",
+                        text = stringResource(
+                            R.string.plugin_update_dialog_body,
+                            plan.modulesToUpdate.size,
+                            plan.willBackupCurrentCount
+                        ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -466,7 +572,7 @@ internal fun PluginToolboxScreen(
                     if (plan.obsoleteExtraMods.isNotEmpty()) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                         Text(
-                            text = "检测到不在新版包中的多余旧 .mod（默认保留，可按需勾选一并清理）：",
+                            text = stringResource(R.string.plugin_update_extra_mods_hint),
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -514,13 +620,13 @@ internal fun PluginToolboxScreen(
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "检测到可选「柔肤菜单模块（实验）」(SoftSkinMenu.mod)",
+                                    text = stringResource(R.string.plugin_update_softskin_title),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
                                 Text(
-                                    text = "默认保留不清理。若勾选一并移除，请务必先在相机原厂菜单将柔肤效果设回「关」，否则设置会残留在机身。",
+                                    text = stringResource(R.string.plugin_update_softskin_warn),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
@@ -535,7 +641,7 @@ internal fun PluginToolboxScreen(
                                         onCheckedChange = { deleteSoftSkin = it }
                                     )
                                     Text(
-                                        text = "一并移除 SoftSkinMenu.mod（已在相机关闭柔肤）",
+                                        text = stringResource(R.string.plugin_update_softskin_check),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onTertiaryContainer
                                     )
@@ -555,12 +661,61 @@ internal fun PluginToolboxScreen(
                         onConfirmPluginUpdatePlan(finalDeletes)
                     }
                 ) {
-                    Text("确认更新")
+                    Text(stringResource(R.string.plugin_update_confirm_btn))
                 }
             },
             dismissButton = {
                 TextButton(onClick = onDismissPluginUpdatePlan) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
+                }
+            }
+        )
+    }
+
+    // Stock Safe Mode (A7C_OFF) confirmation dialog
+    if (showSafeModeConfirm) {
+        val isDisabling = snapshot.isSafeModeEnabled
+        AlertDialog(
+            onDismissRequest = { showSafeModeConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Shield,
+                    contentDescription = null,
+                    tint = if (isDisabling) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                )
+            },
+            title = {
+                Text(
+                    stringResource(
+                        if (isDisabling) R.string.plugin_safe_mode_disable_title else R.string.plugin_safe_mode_enable_title
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(
+                        if (isDisabling) R.string.plugin_safe_mode_disable_body else R.string.plugin_safe_mode_enable_body
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showSafeModeConfirm = false
+                        onToggleSafeMode(!isDisabling)
+                    }
+                ) {
+                    Text(
+                        stringResource(
+                            if (isDisabling) R.string.plugin_safe_mode_disable_confirm else R.string.plugin_safe_mode_enable_confirm
+                        )
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSafeModeConfirm = false }) {
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -573,7 +728,7 @@ internal fun PluginToolboxScreen(
                 .atZone(ZoneId.systemDefault())
                 .format(PluginDateFormatter)
         } else {
-            "未知时间"
+            stringResource(R.string.common_unknown_time)
         }
         AlertDialog(
             onDismissRequest = { showRollbackConfirm = false },
@@ -584,10 +739,15 @@ internal fun PluginToolboxScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
-            title = { Text("回滚至上一版备份？") },
+            title = { Text(stringResource(R.string.plugin_rollback_title)) },
             text = {
                 Text(
-                    text = "将从手机本地备份恢复 ${backupMeta.fileCount} 个 .mod（备份时间：$timeStr，共 ${formatPluginBytes(backupMeta.totalBytes)}），并清理备份中不存在的新增模块。\n\n回滚完成后请拔电池冷启动以生效。",
+                    text = stringResource(
+                        R.string.plugin_rollback_body,
+                        backupMeta.fileCount,
+                        timeStr,
+                        formatPluginBytes(backupMeta.totalBytes)
+                    ),
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -598,12 +758,12 @@ internal fun PluginToolboxScreen(
                         onRollbackMods()
                     }
                 ) {
-                    Text("确认回滚")
+                    Text(stringResource(R.string.plugin_rollback_confirm_btn))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showRollbackConfirm = false }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -620,10 +780,10 @@ internal fun PluginToolboxScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
-            title = { Text(if (req.isMod) "覆盖升级插件？" else "覆盖同名文件？") },
+            title = { Text(stringResource(if (req.isMod) R.string.plugin_overwrite_mod_title else R.string.plugin_overwrite_file_title)) },
             text = {
                 Text(
-                    text = "SD:/${req.targetDirName}/ 中已存在「${req.fileName}」，是否覆盖写入新版本？",
+                    text = stringResource(R.string.plugin_overwrite_body, req.targetDirName, req.fileName),
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -638,12 +798,12 @@ internal fun PluginToolboxScreen(
                         }
                     }
                 ) {
-                    Text("覆盖写入")
+                    Text(stringResource(R.string.plugin_overwrite_btn))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingOverwrite = null }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -660,12 +820,16 @@ internal fun PluginToolboxScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
-            title = { Text("批量覆盖同名文件？") },
+            title = { Text(stringResource(R.string.plugin_batch_overwrite_title)) },
             text = {
-                val preview = req.conflictNames.take(5).joinToString("、")
-                val more = if (req.conflictNames.size > 5) " 等 ${req.conflictNames.size} 个文件" else ""
+                val preview = req.conflictNames.take(5).joinToString(stringResource(R.string.common_list_separator))
+                val more = if (req.conflictNames.size > 5) {
+                    stringResource(R.string.plugin_batch_overwrite_more, req.conflictNames.size)
+                } else {
+                    ""
+                }
                 Text(
-                    text = "SD:/${req.targetDirName}/ 中已存在 $preview$more，是否覆盖写入全部所选文件？",
+                    text = stringResource(R.string.plugin_batch_overwrite_body, req.targetDirName, preview, more),
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -680,12 +844,12 @@ internal fun PluginToolboxScreen(
                         }
                     }
                 ) {
-                    Text("全部覆盖写入")
+                    Text(stringResource(R.string.plugin_batch_overwrite_btn))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingBatchOverwrite = null }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -705,17 +869,19 @@ internal fun PluginToolboxScreen(
             },
             title = {
                 Text(
-                    when {
-                        isSoftSkin -> "删除柔肤菜单模块（实验）？"
-                        req.isMod -> "删除插件文件？"
-                        else -> "删除资源文件？"
-                    }
+                    stringResource(
+                        when {
+                            isSoftSkin -> R.string.plugin_delete_softskin_title
+                            req.isMod -> R.string.plugin_delete_mod_title
+                            else -> R.string.plugin_delete_asset_title
+                        }
+                    )
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "将从 SD:/${req.targetDirName}/ 永久删除「${req.fileName}」，此操作不可撤销。",
+                        text = stringResource(R.string.plugin_delete_body, req.targetDirName, req.fileName),
                         style = MaterialTheme.typography.bodyMedium
                     )
                     if (isSoftSkin) {
@@ -725,7 +891,7 @@ internal fun PluginToolboxScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "重要提示：移除 SoftSkinMenu.mod 前，请务必先在相机原厂菜单将「柔肤效果」设回「关」，否则柔肤设置会残留在机身。",
+                                text = stringResource(R.string.plugin_delete_softskin_warn),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
@@ -735,7 +901,7 @@ internal fun PluginToolboxScreen(
                     }
                     if (req.isMod) {
                         Text(
-                            text = "删除后需拔电池冷启动生效，且 mods/ 为空时本卡将不再被识别为插件卡。",
+                            text = stringResource(R.string.plugin_delete_mod_note),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -757,12 +923,12 @@ internal fun PluginToolboxScreen(
                         contentColor = MaterialTheme.colorScheme.onError
                     )
                 ) {
-                    Text(if (isSoftSkin) "已关闭柔肤，确认删除" else "删除")
+                    Text(stringResource(if (isSoftSkin) R.string.plugin_delete_softskin_btn else R.string.common_delete))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDelete = null }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -798,14 +964,14 @@ internal fun PluginToolboxScreen(
                     tint = MaterialTheme.colorScheme.primary
                 )
             },
-            title = { Text("重命名 ${req.targetDirName}/ 文件") },
+            title = { Text(stringResource(R.string.plugin_rename_title, req.targetDirName)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
                         singleLine = true,
-                        label = { Text("文件名") },
+                        label = { Text(stringResource(R.string.plugin_rename_label)) },
                         suffix = {
                             if (!inputText.trim().lowercase().endsWith(".bin")) {
                                 Text(".bin")
@@ -816,7 +982,7 @@ internal fun PluginToolboxScreen(
                             if (errorMessage != null) {
                                 Text(errorMessage)
                             } else if (previewName != null) {
-                                Text("将保存为 $previewName")
+                                Text(stringResource(R.string.plugin_rename_preview, previewName))
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -831,12 +997,12 @@ internal fun PluginToolboxScreen(
                         onRenameBin(req.targetDirName, req.oldName, inputText)
                     }
                 ) {
-                    Text("确定")
+                    Text(stringResource(R.string.common_confirm))
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingRename = null }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -887,11 +1053,13 @@ private fun AssetLibraryBottomSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (targetDirName == A7cPluginProtocol.ZVC_DIR) {
-                            "手机滤镜素材库"
-                        } else {
-                            "手机快门音素材库"
-                        },
+                        text = stringResource(
+                            if (targetDirName == A7cPluginProtocol.ZVC_DIR) {
+                                R.string.plugin_lib_zvc_title
+                            } else {
+                                R.string.plugin_lib_sounds_title
+                            }
+                        ),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -905,7 +1073,11 @@ private fun AssetLibraryBottomSheet(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     IconButton(onClick = onRefresh, enabled = !isLoading) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新素材库", modifier = Modifier.size(20.dp))
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.plugin_lib_refresh_cd),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                     OutlinedButton(
                         onClick = onPickLibraryTree,
@@ -915,7 +1087,9 @@ private fun AssetLibraryBottomSheet(
                         Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = if (scanResult?.isBound == true) "换目录" else "绑定目录",
+                            text = stringResource(
+                                if (scanResult?.isBound == true) R.string.plugin_lib_change_dir else R.string.plugin_lib_bind_dir
+                            ),
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -927,7 +1101,7 @@ private fun AssetLibraryBottomSheet(
                     onClick = onResetToDefault,
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
                 ) {
-                    Text("恢复默认 Documents/CardPick/ 目录", style = MaterialTheme.typography.labelSmall)
+                    Text(stringResource(R.string.plugin_lib_reset_default), style = MaterialTheme.typography.labelSmall)
                 }
             }
 
@@ -938,7 +1112,7 @@ private fun AssetLibraryBottomSheet(
                         .height(140.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(strokeCap = StrokeCap.Round, modifier = Modifier.size(30.dp))
+                    ExpressiveWavyLoadingIndicator(size = 40.dp)
                 }
             } else if (scanResult == null || !scanResult.isBound) {
                 Surface(
@@ -953,7 +1127,7 @@ private fun AssetLibraryBottomSheet(
                     ) {
                         Text(
                             text = scanResult?.statusHint.orEmpty().ifBlank {
-                                "请绑定存放 .bin 的手机目录（推荐 Documents/CardPick/）"
+                                stringResource(R.string.plugin_lib_bind_prompt)
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -962,7 +1136,7 @@ private fun AssetLibraryBottomSheet(
                         Button(onClick = onPickLibraryTree, shape = CircleShape) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("选择素材库目录")
+                            Text(stringResource(R.string.plugin_lib_choose_btn))
                         }
                     }
                 }
@@ -973,7 +1147,7 @@ private fun AssetLibraryBottomSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = scanResult.statusHint.ifBlank { "当前目录下暂无 .bin 文件" },
+                        text = scanResult.statusHint.ifBlank { stringResource(R.string.plugin_lib_empty_dir) },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -987,7 +1161,7 @@ private fun AssetLibraryBottomSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "共 ${items.size} 个 .bin（可用 ${validItems.size} 个）",
+                        text = stringResource(R.string.plugin_lib_count, items.size, validItems.size),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1001,7 +1175,11 @@ private fun AssetLibraryBottomSheet(
                                 }
                             }
                         ) {
-                            Text(if (allValidSelected) "取消全选" else "全选可用")
+                            Text(
+                                stringResource(
+                                    if (allValidSelected) R.string.common_deselect_all else R.string.plugin_lib_select_valid
+                                )
+                            )
                         }
                     }
                 }
@@ -1085,9 +1263,9 @@ private fun AssetLibraryBottomSheet(
                 ) {
                     Text(
                         text = if (selectedIds.isEmpty()) {
-                            "请勾选要写入 SD 卡的文件"
+                            stringResource(R.string.plugin_lib_pick_prompt)
                         } else {
-                            "批量写入所选 ${selectedIds.size} 个文件到 SD:/$targetDirName/"
+                            stringResource(R.string.plugin_lib_write_btn, selectedIds.size, targetDirName)
                         }
                     )
                 }
@@ -1098,11 +1276,13 @@ private fun AssetLibraryBottomSheet(
 
 @Composable
 private fun PluginNoCardEmptyView(
+    topPadding: Dp,
     hasAllFilesAccess: Boolean,
     isLoading: Boolean,
     onRequestAllFilesAccess: () -> Unit,
     onRefresh: () -> Unit,
-    onPickDirectory: () -> Unit
+    onPickDirectory: () -> Unit,
+    onOpenSoundStudio: () -> Unit = {}
 ) {
     val motion = rememberInfiniteTransition(label = "pluginEmptyMotion")
     val backTilt by motion.animateFloat(
@@ -1137,6 +1317,7 @@ private fun PluginNoCardEmptyView(
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
+            .padding(top = topPadding)
             .padding(horizontal = 24.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -1171,21 +1352,18 @@ private fun PluginNoCardEmptyView(
             ) {}
 
             Surface(
-                shape = RoundedCornerShape(26.dp),
+                shape = ExpressiveSoftBurstShape(lobes = 10, depthFraction = 0.08f),
                 color = MaterialTheme.colorScheme.primaryContainer,
                 tonalElevation = 2.dp,
                 modifier = Modifier
-                    .size(width = 90.dp, height = 100.dp)
+                    .size(106.dp)
                     .graphicsLayer {
                         translationY = floatY
                     }
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     if (isLoading) {
-                        CircularProgressIndicator(
-                            strokeCap = StrokeCap.Round,
-                            modifier = Modifier.size(34.dp)
-                        )
+                        ExpressiveWavyLoadingIndicator(size = 44.dp)
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Extension,
@@ -1201,7 +1379,7 @@ private fun PluginNoCardEmptyView(
         Spacer(Modifier.height(24.dp))
 
         Text(
-            text = "未检测到插件卡",
+            text = stringResource(R.string.plugin_empty_title),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
@@ -1211,7 +1389,7 @@ private fun PluginNoCardEmptyView(
         Spacer(Modifier.height(10.dp))
 
         Text(
-            text = "插入含 mods/ 的 SD 卡以管理插件、滤镜与快门音",
+            text = stringResource(R.string.plugin_empty_sub),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -1226,7 +1404,7 @@ private fun PluginNoCardEmptyView(
                 shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
             ) {
-                Text("开启全部文件访问")
+                Text(stringResource(R.string.plugin_empty_grant_all))
             }
             Spacer(Modifier.height(12.dp))
             FilledTonalButton(
@@ -1236,7 +1414,7 @@ private fun PluginNoCardEmptyView(
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("手动授权 SD 卡根目录")
+                Text(stringResource(R.string.plugin_empty_grant_root))
             }
         } else {
             Button(
@@ -1246,7 +1424,7 @@ private fun PluginNoCardEmptyView(
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("刷新检测")
+                Text(stringResource(R.string.plugin_empty_refresh))
             }
             Spacer(Modifier.height(12.dp))
             TextButton(
@@ -1255,8 +1433,20 @@ private fun PluginNoCardEmptyView(
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("手动选择 SD 卡根目录")
+                Text(stringResource(R.string.plugin_empty_pick_root))
             }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        OutlinedButton(
+            onClick = onOpenSoundStudio,
+            shape = CircleShape,
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
+        ) {
+            Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(stringResource(R.string.sound_studio_entry_btn))
         }
 
         Spacer(Modifier.weight(1.25f))
@@ -1265,6 +1455,7 @@ private fun PluginNoCardEmptyView(
 
 @Composable
 private fun PluginStatusNoticeView(
+    topPadding: Dp,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String,
@@ -1272,12 +1463,14 @@ private fun PluginStatusNoticeView(
     primaryLabel: String,
     onPrimaryClick: () -> Unit,
     secondaryLabel: String,
-    onSecondaryClick: () -> Unit
+    onSecondaryClick: () -> Unit,
+    onOpenSoundStudio: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
+            .padding(top = topPadding)
             .padding(horizontal = 20.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -1359,6 +1552,17 @@ private fun PluginStatusNoticeView(
                         Text(secondaryLabel)
                     }
                 }
+
+                Spacer(Modifier.height(8.dp))
+
+                TextButton(
+                    onClick = onOpenSoundStudio,
+                    shape = CircleShape
+                ) {
+                    Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.sound_studio_entry_btn))
+                }
             }
         }
     }
@@ -1367,8 +1571,11 @@ private fun PluginStatusNoticeView(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PluginCardManagementContent(
+    topPadding: Dp,
     snapshot: A7cPluginCardSnapshot,
+    isLoading: Boolean,
     isBusy: Boolean,
+    onRefresh: () -> Unit,
     busyLabel: String,
     remoteRelease: A7cRemoteRelease?,
     isCheckingUpdate: Boolean,
@@ -1377,17 +1584,21 @@ private fun PluginCardManagementContent(
     backupMeta: A7cModsBackupMeta?,
     isChecksumMirrorConfirmed: Boolean,
     modComparison: A7cModVersionComparison?,
-    selectedResourceTab: Int,
-    onSelectResourceTab: (Int) -> Unit,
-    onToggleSafeMode: (Boolean) -> Unit,
+    selectedPluginTab: Int,
+    onSelectPluginTab: (Int) -> Unit,
+    selectedOptionalMods: Set<String>,
+    onToggleOptionalMod: (String, Boolean) -> Unit,
+    onRequestToggleSafeMode: () -> Unit,
+    onDisableSafeMode: () -> Unit,
     onCreateMissingDirs: () -> Unit,
     onCheckUpdate: () -> Unit,
     onConfirmMirrorChecksum: () -> Unit,
-    onInstallRemoteUpdate: (Boolean) -> Unit,
+    onInstallRemoteUpdate: (Set<String>) -> Unit,
     onRequestRollback: () -> Unit,
     onLaunchModImport: () -> Unit,
     onRequestDeleteMod: (String) -> Unit,
     onOpenAssetLibrary: (String) -> Unit,
+    onOpenSoundStudio: () -> Unit,
     onLaunchMultiBinImport: (String) -> Unit,
     onInstallOnlineZvcPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallOnlineZvcPack: (List<String>) -> Unit,
@@ -1398,14 +1609,27 @@ private fun PluginCardManagementContent(
         contentPadding = PaddingValues(
             start = 16.dp,
             end = 16.dp,
-            top = 8.dp,
-            bottom = 32.dp
+            top = topPadding + 10.dp,
+            bottom = 108.dp
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
     ) {
+        // 1. Compact status summary card (channel + active/stock status + budget bar + direct shield toggle)
+        item(key = "plugin_status_summary") {
+            PluginStatusSummaryCard(
+                snapshot = snapshot,
+                localRecordedTag = localRecordedTag,
+                isLoading = isLoading,
+                isBusy = isBusy,
+                onRefresh = onRefresh,
+                onRequestToggleSafeMode = onRequestToggleSafeMode,
+                onDisableSafeMode = onDisableSafeMode
+            )
+        }
+
         if (isBusy) {
             item(key = "plugin_busy_banner") {
                 Surface(
@@ -1418,13 +1642,15 @@ private fun PluginCardManagementContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = busyLabel.ifBlank { "正在写入 SD 卡…" },
+                            text = busyLabel.ifBlank { stringResource(R.string.plugin_writing_default) },
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSecondaryContainer
                         )
-                        LinearProgressIndicator(
-                            strokeCap = StrokeCap.Round,
+                        ExpressiveLinearWavyProgress(
+                            progress = null,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            trackColor = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.18f),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -1432,674 +1658,106 @@ private fun PluginCardManagementContent(
             }
         }
 
-        // Hero status card + A7C_OFF switch + directory integrity check
-        item(key = "plugin_status_card") {
-            val statusBg = if (snapshot.isSafeModeEnabled) {
-                MaterialTheme.colorScheme.tertiaryContainer
-            } else {
-                MaterialTheme.colorScheme.primaryContainer
-            }
-            val statusFg = if (snapshot.isSafeModeEnabled) {
-                MaterialTheme.colorScheme.onTertiaryContainer
-            } else {
-                MaterialTheme.colorScheme.onPrimaryContainer
-            }
-
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+        // 2. Conditional directory alert (hidden completely when CROP/SOUNDS/ZVC are healthy)
+        if (snapshot.missingRequiredDirs.isNotEmpty()) {
+            item(key = "plugin_missing_dirs_alert") {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = snapshot.volumeLabel.ifBlank { "SD 卡" },
-                                style = MaterialTheme.typography.titleMedium,
+                                text = stringResource(R.string.plugin_dirs_missing_title),
+                                style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.plugin_dirs_missing_sub,
+                                    snapshot.missingRequiredDirs.joinToString(stringResource(R.string.common_list_separator)) { "$it/" }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f),
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(Modifier.height(2.dp))
-                            val channelMeta = buildString {
-                                append(snapshot.channel.label)
-                                if (!localRecordedTag.isNullOrBlank()) {
-                                    append(" · 本地记录 $localRecordedTag")
-                                }
-                            }
-                            Text(
-                                text = channelMeta,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = statusBg,
-                            contentColor = statusFg
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (snapshot.isSafeModeEnabled) {
-                                        Icons.Rounded.Shield
-                                    } else {
-                                        Icons.Rounded.CheckCircle
-                                    },
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (snapshot.isSafeModeEnabled) "原厂模式" else "插件已启用",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "原厂安全模式",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "写入 A7C_OFF，拔电池冷启动后跳过插件",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = snapshot.isSafeModeEnabled,
+                        FilledTonalButton(
+                            onClick = onCreateMissingDirs,
                             enabled = !isBusy,
-                            onCheckedChange = onToggleSafeMode
-                        )
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-                    if (snapshot.missingRequiredDirs.isEmpty()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
+                            Text(
+                                text = stringResource(R.string.plugin_dirs_fix_btn),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
                             )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "目录完整",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "已就绪：CROP/ · SOUNDS/ · ZVC/",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    } else {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WarningAmber,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.tertiary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "缺少插件目录",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = "缺失：${snapshot.missingRequiredDirs.joinToString("、") { "$it/" }}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            FilledTonalButton(
-                                onClick = onCreateMissingDirs,
-                                enabled = !isBusy,
-                                shape = CircleShape,
-                                modifier = Modifier.align(Alignment.End)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CreateNewFolder,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("一键创建缺失目录")
-                            }
                         }
                     }
                 }
             }
         }
 
-        // mods/ .mod plugin list, online update, trust chain, backup & rollback
-        item(key = "plugin_mods_card") {
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Memory,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column {
-                                Text(
-                                    text = "插件模块 · ${snapshot.modFiles.size}/${A7cPluginProtocol.MAX_MOD_COUNT}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "SD:/mods/ · ${formatPluginBytes(snapshot.totalModsBytes)} / 600 KB",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FilledTonalButton(
-                                onClick = onCheckUpdate,
-                                enabled = !isBusy && !isCheckingUpdate,
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                if (isCheckingUpdate) {
-                                    CircularProgressIndicator(
-                                        strokeWidth = 2.dp,
-                                        strokeCap = StrokeCap.Round,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CloudDownload,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = if (isCheckingUpdate) "检测中" else "检查更新",
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = onLaunchModImport,
-                                enabled = !isBusy,
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text("本地", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-
-                    // Rollback banner when phone-local backup exists for this SD card
-                    if (backupMeta != null) {
-                        val backupTimeStr = if (backupMeta.createdAtMillis > 0L) {
-                            Instant.ofEpochMilli(backupMeta.createdAtMillis)
-                                .atZone(ZoneId.systemDefault())
-                                .format(PluginDateFormatter)
-                        } else {
-                            ""
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.History,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Column {
-                                        Text(
-                                            text = "已保留手机端备份（${backupMeta.fileCount} 个 .mod）",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Medium,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                        if (backupTimeStr.isNotBlank()) {
-                                            Text(
-                                                text = backupTimeStr,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                                TextButton(
-                                    onClick = onRequestRollback,
-                                    enabled = !isBusy
-                                ) {
-                                    Text("回滚上一版")
-                                }
-                            }
-                        }
-                    }
-
-                    // Error banner
-                    AnimatedVisibility(
-                        visible = updateError != null,
-                        enter = expandVertically(tween(220, easing = PluginEmphasizedDecelerate)) + fadeIn(tween(180)),
-                        exit = shrinkVertically(tween(160, easing = PluginEmphasizedAccelerate)) + fadeOut(tween(120))
-                    ) {
-                        val errText = updateError ?: return@AnimatedVisibility
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = errText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(
-                                    onClick = onCheckUpdate,
-                                    enabled = !isBusy && !isCheckingUpdate
-                                ) {
-                                    Text("重试")
-                                }
-                            }
-                        }
-                    }
-
-                    // Online Update Panel with checksum trust chain & per-file SHA-256 diff status
-                    AnimatedVisibility(
-                        visible = remoteRelease != null,
-                        enter = expandVertically(tween(240, easing = PluginEmphasizedDecelerate)) + fadeIn(tween(200)),
-                        exit = shrinkVertically(tween(180, easing = PluginEmphasizedAccelerate)) + fadeOut(tween(140))
-                    ) {
-                        val release = remoteRelease ?: return@AnimatedVisibility
-                        var includeSoftSkin by remember(release.tagName) { mutableStateOf(false) }
-                        val mirrorNeedsConfirm = !release.isChecksumFromOfficialGitHub && !isChecksumMirrorConfirmed
-                        val isAlreadyLatest = modComparison?.isUpToDate == true && !includeSoftSkin
-                        val checksumShortSource = release.checksumSourceLabel
-                            .removePrefix("国内加速 (").removeSuffix(")")
-
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (mirrorNeedsConfirm) {
-                                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
-                                } else {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-                                }
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        contentColor = MaterialTheme.colorScheme.onPrimary
-                                    ) {
-                                        Text(
-                                            text = release.tagName,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        )
-                                    }
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = if (release.isChecksumFromOfficialGitHub) {
-                                            MaterialTheme.colorScheme.primaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.tertiaryContainer
-                                        },
-                                        contentColor = if (release.isChecksumFromOfficialGitHub) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onTertiaryContainer
-                                        }
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (release.isChecksumFromOfficialGitHub) {
-                                                    Icons.Rounded.VerifiedUser
-                                                } else {
-                                                    Icons.Rounded.WarningAmber
-                                                },
-                                                contentDescription = null,
-                                                modifier = Modifier.size(13.dp)
-                                            )
-                                            Text(
-                                                text = if (release.isChecksumFromOfficialGitHub) {
-                                                    "官方直连校验"
-                                                } else {
-                                                    "镜像校验 · $checksumShortSource"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Text(
-                                    text = release.title,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-
-                                // Mirror trust warning gate
-                                if (mirrorNeedsConfirm) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Text(
-                                                text = "GitHub 官方校验清单连接超时，当前 SHA256SUMS.txt 来自第三方镜像（$checksumShortSource）。第三方镜像存在同时替换清单与压缩包的理论风险，请确认是否继续。",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onTertiaryContainer
-                                            )
-                                            Button(
-                                                onClick = onConfirmMirrorChecksum,
-                                                enabled = !isBusy && !isCheckingUpdate,
-                                                shape = CircleShape,
-                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                                            ) {
-                                                Text("信任该镜像并比对版本", style = MaterialTheme.typography.labelMedium)
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    // SHA-256 comparison status summary
-                                    modComparison?.let { comp ->
-                                        val diffSummary = when {
-                                            comp.isUpToDate -> "已通过 SHA-256 逐文件比对：SD 卡全部核心模块已是最新"
-                                            else -> "SHA-256 比对：可更新 ${comp.modulesToUpdate.size} 个模块（${comp.modulesToUpdate.joinToString("、")}）"
-                                        }
-                                        Text(
-                                            text = diffSummary,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = if (comp.isUpToDate) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSecondaryContainer
-                                            }
-                                        )
-                                    }
-
-                                    if (release.optionalSoftSkinAsset != null) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clickable(enabled = !isBusy) {
-                                                        includeSoftSkin = !includeSoftSkin
-                                                    }
-                                            ) {
-                                                Checkbox(
-                                                    checked = includeSoftSkin,
-                                                    enabled = !isBusy,
-                                                    onCheckedChange = { includeSoftSkin = it }
-                                                )
-                                                Text(
-                                                    text = "含柔肤菜单模块（实验）(SoftSkinMenu.mod)",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                )
-                                            }
-                                            AnimatedVisibility(visible = includeSoftSkin) {
-                                                Text(
-                                                    text = "提示：首次开启需退回取景再重开菜单；移除前务必先在原厂菜单把柔肤设回关。",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.tertiary,
-                                                    modifier = Modifier.padding(start = 12.dp, bottom = 4.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        val dlNote = if (release.sdBootDownloadSourceLabel.isNotBlank()) {
-                                            "包源：${release.sdBootDownloadSourceLabel.removePrefix("国内加速 (").removeSuffix(")")}"
-                                        } else {
-                                            "更新前自动备份"
-                                        }
-                                        Text(
-                                            text = dlNote,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Button(
-                                            onClick = { onInstallRemoteUpdate(includeSoftSkin) },
-                                            enabled = !isBusy && !isAlreadyLatest,
-                                            shape = CircleShape,
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isAlreadyLatest) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = if (isAlreadyLatest) "已是最新" else "一键更新",
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (snapshot.modFiles.isEmpty()) {
-                        Text(
-                            text = "mods/ 目录下暂无 .mod 文件，点击右上角可从手机本地导入。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 6.dp)
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            snapshot.modFiles.forEach { file ->
-                                PluginFileRow(
-                                    entry = file,
-                                    showDate = true,
-                                    badgeText = when {
-                                        file.isProtectedCore -> "核心"
-                                        file.isSoftSkin -> "实验"
-                                        !file.isFormatValid -> "异常"
-                                        else -> null
-                                    },
-                                    isBadgeError = !file.isFormatValid,
-                                    isBusy = isBusy,
-                                    isDeleteProtected = file.isProtectedCore,
-                                    onRename = null,
-                                    onDelete = { onRequestDeleteMod(file.name) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+        // 3. Flat M3 3-tab navigation bar (0 = Looks, 1 = Sounds, 2 = Plugins)
+        item(key = "plugin_flat_tabs") {
+            PluginFlatTabBar(
+                labels = listOf(
+                    stringResource(R.string.plugin_tab_zvc, snapshot.zvcFiles.size),
+                    stringResource(R.string.plugin_tab_sounds, snapshot.soundFiles.size),
+                    stringResource(R.string.plugin_tab_mods, snapshot.modFiles.size)
+                ),
+                selectedIndex = selectedPluginTab.coerceIn(0, 2),
+                onSelect = onSelectPluginTab
+            )
         }
 
-        // ZVC/ Look packs & SOUNDS/ shutter sounds (with phone asset library + online ZVC packs)
-        item(key = "plugin_resources_card") {
-            val isZvc = selectedResourceTab == 0
+        if (selectedPluginTab == 0 || selectedPluginTab == 1) {
+            // === Tab 0: Looks (ZVC/) | Tab 1: Shutter Sounds (SOUNDS/) ===
+            val isZvc = selectedPluginTab == 0
             val activeDirName = if (isZvc) A7cPluginProtocol.ZVC_DIR else A7cPluginProtocol.SOUNDS_DIR
             val activeFiles = if (isZvc) snapshot.zvcFiles else snapshot.soundFiles
             val isDirMissing = snapshot.missingRequiredDirs.any { it.equals(activeDirName, ignoreCase = true) }
 
-            Surface(
-                shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            item(key = "assets_toolbar") {
                 Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "滤镜包与快门音",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-
-                    SingleChoiceSegmentedButtonRow(
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        SegmentedButton(
-                            selected = isZvc,
-                            onClick = { onSelectResourceTab(0) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Palette,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        ) {
+                        Text(
+                            text = "SD:/$activeDirName/",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                        if (isDirMissing) {
                             Text(
-                                text = "滤镜包 (${snapshot.zvcFiles.size})",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        SegmentedButton(
-                            selected = !isZvc,
-                            onClick = { onSelectResourceTab(1) },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                            icon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.GraphicEq,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        ) {
-                            Text(
-                                text = "快门音 (${snapshot.soundFiles.size})",
+                                text = stringResource(R.string.plugin_dir_auto_create),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -2107,74 +1765,120 @@ private fun PluginCardManagementContent(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "SD:/$activeDirName/",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (isDirMissing) {
-                                Text(
-                                    text = "目录尚未创建，导入时将自动新建",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary
-                                )
-                            }
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        FilledTonalButton(
+                            onClick = { onOpenAssetLibrary(activeDirName) },
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
                         ) {
-                            FilledTonalButton(
-                                onClick = { onOpenAssetLibrary(activeDirName) },
-                                enabled = !isBusy,
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.LibraryBooks, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("素材库", style = MaterialTheme.typography.labelMedium)
-                            }
-                            OutlinedButton(
-                                onClick = { onLaunchMultiBinImport(activeDirName) },
-                                enabled = !isBusy,
-                                shape = CircleShape,
-                                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp)
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(2.dp))
-                                Text("多选", style = MaterialTheme.typography.labelMedium)
-                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.LibraryBooks,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.plugin_btn_library),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onLaunchMultiBinImport(activeDirName) },
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.plugin_btn_import_files),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
+                    if (!isZvc) {
+                        Button(
+                            onClick = onOpenSoundStudio,
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.GraphicEq,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.sound_studio_entry_btn),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "assets_list_card") {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     if (activeFiles.isEmpty()) {
                         Text(
-                            text = if (isZvc) {
-                                "ZVC/ 目录下暂无扩展滤镜 .bin 文件，可从手机素材库或在线滤镜包导入。"
-                            } else {
-                                "SOUNDS/ 目录下暂无自定义快门音 .bin 文件，可从手机素材库批量导入。"
-                            },
+                            text = stringResource(if (isZvc) R.string.plugin_zvc_empty else R.string.plugin_sounds_empty),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 4.dp)
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 20.dp)
                         )
                     } else {
                         val existingNames = activeFiles.map { it.name }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            activeFiles.forEach { file ->
-                                PluginFileRow(
-                                    entry = file,
-                                    showDate = false,
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            activeFiles.forEachIndexed { index, file ->
+                                if (index > 0) {
+                                    HorizontalDivider(
+                                        thickness = 0.8.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                                val displayTitle = formatAssetDisplayName(file.name)
+                                val sizeStr = formatPluginBytes(file.sizeBytes)
+                                val subtitle = if (!displayTitle.equals(file.name, ignoreCase = false)) {
+                                    "${file.name} · $sizeStr"
+                                } else {
+                                    sizeStr
+                                }
+                                PluginConsoleFileRow(
+                                    primaryTitle = displayTitle,
+                                    subtitle = subtitle,
+                                    rawFileName = file.name,
                                     badgeText = when {
                                         isZvc && file.hasZvLookHeader -> "ZVLOOK01"
-                                        !file.isFormatValid -> "异常"
+                                        !file.isFormatValid -> stringResource(R.string.plugin_tag_invalid)
                                         else -> null
                                     },
                                     isBadgeError = !file.isFormatValid,
@@ -2190,20 +1894,911 @@ private fun PluginCardManagementContent(
                             }
                         }
                     }
+                }
+            }
 
-                    // Online ZVC look packs section (only on ZVC tab)
-                    if (isZvc) {
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-                        OnlineZvcPacksSection(
-                            remoteRelease = remoteRelease,
-                            installedZvcFiles = snapshot.zvcFiles,
-                            isChecksumMirrorConfirmed = isChecksumMirrorConfirmed,
-                            isCheckingUpdate = isCheckingUpdate,
-                            isBusy = isBusy,
-                            onCheckUpdate = onCheckUpdate,
-                            onInstallPack = onInstallOnlineZvcPack,
-                            onUninstallPack = onUninstallOnlineZvcPack
+            if (isZvc) {
+                item(key = "assets_online_zvc_section") {
+                    OnlineZvcPacksSection(
+                        remoteRelease = remoteRelease,
+                        installedZvcFiles = snapshot.zvcFiles,
+                        isChecksumMirrorConfirmed = isChecksumMirrorConfirmed,
+                        isCheckingUpdate = isCheckingUpdate,
+                        isBusy = isBusy,
+                        onCheckUpdate = onCheckUpdate,
+                        onConfirmMirrorChecksum = onConfirmMirrorChecksum,
+                        onInstallPack = onInstallOnlineZvcPack,
+                        onUninstallPack = onUninstallOnlineZvcPack
+                    )
+                }
+            }
+        } else {
+            // === Tab 2: Plugin Modules (.mod) ===
+            item(key = "mods_toolbar") {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SD:/mods/",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
+                        Text(
+                            text = stringResource(
+                                R.string.plugin_mods_budget_short,
+                                snapshot.modFiles.size,
+                                A7cPluginProtocol.MAX_MOD_COUNT,
+                                formatPluginBytes(snapshot.totalModsBytes)
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        FilledTonalButton(
+                            onClick = onCheckUpdate,
+                            enabled = !isBusy && !isCheckingUpdate,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                        ) {
+                            if (isCheckingUpdate) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    strokeCap = StrokeCap.Round,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(
+                                    if (isCheckingUpdate) R.string.plugin_checking_update else R.string.plugin_check_update
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onLaunchModImport,
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.plugin_local_import),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Rollback banner when phone-local backup exists for this SD card
+            if (backupMeta != null) {
+                item(key = "mods_backup_banner") {
+                    val backupTimeStr = if (backupMeta.createdAtMillis > 0L) {
+                        Instant.ofEpochMilli(backupMeta.createdAtMillis)
+                            .atZone(ZoneId.systemDefault())
+                            .format(PluginDateFormatter)
+                    } else {
+                        ""
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.History,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = stringResource(R.string.plugin_backup_banner, backupMeta.fileCount),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (backupTimeStr.isNotBlank()) {
+                                        Text(
+                                            text = backupTimeStr,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                            TextButton(
+                                onClick = onRequestRollback,
+                                enabled = !isBusy
+                            ) {
+                                Text(stringResource(R.string.plugin_rollback_btn))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Error banner
+            if (updateError != null) {
+                item(key = "mods_update_error") {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = updateError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = onCheckUpdate,
+                                enabled = !isBusy && !isCheckingUpdate
+                            ) {
+                                Text(stringResource(R.string.common_retry))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Online Update Panel with checksum trust chain & per-file SHA-256 diff status
+            if (remoteRelease != null) {
+                item(key = "mods_remote_release_panel") {
+                    val mirrorNeedsConfirm = !remoteRelease.isChecksumFromOfficialGitHub && !isChecksumMirrorConfirmed
+                    val hasPendingOptionalInstall = selectedOptionalMods.any { selName ->
+                        val optEntry = remoteRelease.optionalModEntries.firstOrNull {
+                            it.fileName.equals(selName, ignoreCase = true)
+                        }
+                        val cardMatch = snapshot.modFiles.firstOrNull {
+                            it.name.equals(selName, ignoreCase = true)
+                        }
+                        optEntry == null ||
+                            cardMatch == null ||
+                            cardMatch.sha256.isEmpty() ||
+                            !cardMatch.sha256.equals(optEntry.sha256, ignoreCase = true)
+                    }
+                    val isAlreadyLatest = modComparison?.isUpToDate == true && !hasPendingOptionalInstall
+                    val showEnPackBadge = remoteRelease.preferEnglishPackage &&
+                        remoteRelease.coreModsAsset.name.lowercase().contains("-en")
+                    val checksumShortSource = remoteRelease.checksumSourceLabel
+                        .removePrefix("国内加速 (")
+                        .removePrefix("Mirror (")
+                        .removeSuffix(")")
+
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (mirrorNeedsConfirm) {
+                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                ) {
+                                    Text(
+                                        text = remoteRelease.tagName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                if (showEnPackBadge) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.plugin_pkg_lang_en_badge),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (remoteRelease.isChecksumFromOfficialGitHub) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.tertiaryContainer
+                                    },
+                                    contentColor = if (remoteRelease.isChecksumFromOfficialGitHub) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                    }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (remoteRelease.isChecksumFromOfficialGitHub) {
+                                                Icons.Rounded.VerifiedUser
+                                            } else {
+                                                Icons.Rounded.WarningAmber
+                                            },
+                                            contentDescription = null,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = if (remoteRelease.isChecksumFromOfficialGitHub) {
+                                                stringResource(R.string.plugin_checksum_official)
+                                            } else {
+                                                stringResource(R.string.plugin_checksum_mirror, checksumShortSource)
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = remoteRelease.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            if (mirrorNeedsConfirm) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.plugin_mirror_warning, checksumShortSource),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        Button(
+                                            onClick = onConfirmMirrorChecksum,
+                                            enabled = !isBusy && !isCheckingUpdate,
+                                            shape = CircleShape,
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(
+                                                stringResource(R.string.plugin_mirror_trust_btn),
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                modComparison?.let { comp ->
+                                    val diffSummary = if (comp.isUpToDate) {
+                                        stringResource(R.string.plugin_compare_uptodate)
+                                    } else {
+                                        stringResource(
+                                            R.string.plugin_compare_available,
+                                            comp.modulesToUpdate.size,
+                                            comp.modulesToUpdate.joinToString(stringResource(R.string.common_list_separator))
+                                        )
+                                    }
+                                    Text(
+                                        text = diffSummary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (comp.isUpToDate) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        }
+                                    )
+                                }
+
+                                if (remoteRelease.optionalModEntries.isNotEmpty()) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = stringResource(R.string.plugin_optional_mods_section),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                                        )
+                                        remoteRelease.optionalModEntries.forEach { optMod ->
+                                            val checked = optMod.fileName in selectedOptionalMods
+                                            val installedMatch = snapshot.modFiles.firstOrNull {
+                                                it.name.equals(optMod.fileName, ignoreCase = true)
+                                            }
+                                            val isOptInstalled = installedMatch != null &&
+                                                installedMatch.sha256.equals(optMod.sha256, ignoreCase = true)
+                                            val isOptUpdateAvailable = installedMatch != null && !isOptInstalled
+                                            val title = resolveKnownModTitleRes(optMod.fileName)?.let {
+                                                stringResource(it)
+                                            } ?: optMod.fileName
+                                            val hintRes = when {
+                                                optMod.isSoftSkin -> R.string.plugin_softskin_opt_hint
+                                                optMod.fileName.equals("OpenGate32.mod", ignoreCase = true) ->
+                                                    R.string.plugin_opengate_opt_hint
+                                                else -> null
+                                            }
+
+                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clickable(enabled = !isBusy) {
+                                                            onToggleOptionalMod(optMod.fileName, !checked)
+                                                        }
+                                                ) {
+                                                    Checkbox(
+                                                        checked = checked,
+                                                        enabled = !isBusy,
+                                                        onCheckedChange = { c ->
+                                                            onToggleOptionalMod(optMod.fileName, c)
+                                                        }
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = title,
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = MaterialTheme.colorScheme.onSurface,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f, fill = false)
+                                                            )
+                                                            if (isOptInstalled || isOptUpdateAvailable) {
+                                                                Surface(
+                                                                    shape = RoundedCornerShape(6.dp),
+                                                                    color = if (isOptUpdateAvailable) {
+                                                                        MaterialTheme.colorScheme.tertiaryContainer
+                                                                    } else {
+                                                                        MaterialTheme.colorScheme.primaryContainer
+                                                                    },
+                                                                    contentColor = if (isOptUpdateAvailable) {
+                                                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                                                    } else {
+                                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                                    }
+                                                                ) {
+                                                                    Text(
+                                                                        text = stringResource(
+                                                                            if (isOptUpdateAvailable) {
+                                                                                R.string.plugin_opt_mod_update_tag
+                                                                            } else {
+                                                                                R.string.plugin_pack_installed
+                                                                            }
+                                                                        ),
+                                                                        style = MaterialTheme.typography.labelSmall,
+                                                                        fontWeight = FontWeight.SemiBold,
+                                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        Text(
+                                                            text = "${optMod.fileName} · ${formatPluginBytes(optMod.sizeBytes)}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                                AnimatedVisibility(visible = checked && hintRes != null) {
+                                                    Text(
+                                                        text = stringResource(hintRes ?: R.string.plugin_softskin_opt_hint),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (optMod.isSoftSkin) {
+                                                            MaterialTheme.colorScheme.tertiary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
+                                                        modifier = Modifier.padding(start = 48.dp, bottom = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if (remoteRelease.optionalModsAsset != null &&
+                                    remoteRelease.optionalModsAsset.name.lowercase().contains("soft-skin")
+                                ) {
+                                    val softName = A7cPluginProtocol.SOFT_SKIN_MOD_NAME
+                                    val softChecked = softName in selectedOptionalMods
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = !isBusy) {
+                                                    onToggleOptionalMod(softName, !softChecked)
+                                                }
+                                        ) {
+                                            Checkbox(
+                                                checked = softChecked,
+                                                enabled = !isBusy,
+                                                onCheckedChange = { c ->
+                                                    onToggleOptionalMod(softName, c)
+                                                }
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.plugin_softskin_opt_title),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                        AnimatedVisibility(visible = softChecked) {
+                                            Text(
+                                                text = stringResource(R.string.plugin_softskin_opt_hint),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.tertiary,
+                                                modifier = Modifier.padding(start = 12.dp, bottom = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val dlNote = if (remoteRelease.sdBootDownloadSourceLabel.isNotBlank()) {
+                                        val cleanSource = remoteRelease.sdBootDownloadSourceLabel
+                                            .removePrefix("国内加速 (")
+                                            .removePrefix("Mirror (")
+                                            .removeSuffix(")")
+                                        stringResource(R.string.plugin_source_label, cleanSource)
+                                    } else {
+                                        stringResource(R.string.plugin_auto_backup_badge)
+                                    }
+                                    Text(
+                                        text = dlNote,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(
+                                        onClick = { onInstallRemoteUpdate(selectedOptionalMods) },
+                                        enabled = !isBusy && !isAlreadyLatest,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isAlreadyLatest) Icons.Rounded.CheckCircle else Icons.Rounded.CloudDownload,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = stringResource(
+                                                if (isAlreadyLatest) R.string.plugin_btn_uptodate else R.string.plugin_btn_update_now
+                                            ),
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Installed .mod list (single-layer surface, semantic titles, no timestamps)
+            item(key = "mods_list_card") {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (snapshot.modFiles.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.plugin_mods_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 20.dp)
+                        )
+                    } else {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            snapshot.modFiles.forEachIndexed { index, file ->
+                                if (index > 0) {
+                                    HorizontalDivider(
+                                        thickness = 0.8.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                                val knownTitle = resolveKnownModTitleRes(file.name)?.let { stringResource(it) }
+                                val primaryTitle = knownTitle ?: file.name
+                                val sizeStr = formatPluginBytes(file.sizeBytes)
+                                val subtitle = if (knownTitle != null) {
+                                    "${file.name} · $sizeStr"
+                                } else {
+                                    sizeStr
+                                }
+                                PluginConsoleFileRow(
+                                    primaryTitle = primaryTitle,
+                                    subtitle = subtitle,
+                                    rawFileName = file.name,
+                                    badgeText = when {
+                                        file.isProtectedCore -> stringResource(R.string.plugin_tag_core)
+                                        file.isSoftSkin -> stringResource(R.string.plugin_tag_exp)
+                                        !file.isFormatValid -> stringResource(R.string.plugin_tag_invalid)
+                                        else -> null
+                                    },
+                                    isBadgeError = !file.isFormatValid,
+                                    isBusy = isBusy,
+                                    isDeleteProtected = file.isProtectedCore,
+                                    onRename = null,
+                                    onDelete = { onRequestDeleteMod(file.name) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PluginFlatTabBar(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptic = LocalHapticFeedback.current
+    Column(modifier = modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val count = labels.size.coerceAtLeast(1)
+            val tabWidth = maxWidth / count
+            val indicatorWidth = (tabWidth * 0.44f).coerceIn(28.dp, 56.dp)
+            val indicatorOffset by animateDpAsState(
+                targetValue = tabWidth * selectedIndex + (tabWidth - indicatorWidth) / 2,
+                animationSpec = ExpressiveMotion.SpatialDpFast,
+                label = "pluginFlatTabOffset"
+            )
+
+            Row(modifier = Modifier.fillMaxWidth()) {
+                labels.forEachIndexed { index, label ->
+                    val selected = index == selectedIndex
+                    val textColor by animateColorAsState(
+                        targetValue = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        animationSpec = ExpressiveMotion.EffectsColor,
+                        label = "pluginFlatTabColor_$index"
+                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                if (!selected) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelect(index)
+                                }
+                            }
+                            .padding(horizontal = 4.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = textColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = indicatorOffset)
+                    .width(indicatorWidth)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                    .background(MaterialTheme.colorScheme.primary)
+            )
+        }
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f)
+        )
+    }
+}
+
+@Composable
+private fun PluginStatusSummaryCard(
+    snapshot: A7cPluginCardSnapshot,
+    localRecordedTag: String?,
+    isLoading: Boolean,
+    isBusy: Boolean,
+    onRefresh: () -> Unit,
+    onRequestToggleSafeMode: () -> Unit,
+    onDisableSafeMode: () -> Unit
+) {
+    val rawBudgetFraction = remember(snapshot.totalModsBytes, snapshot.modFiles.size) {
+        computeModsBudgetFraction(snapshot.totalModsBytes, snapshot.modFiles.size)
+    }
+    val animatedBudget by animateFloatAsState(
+        targetValue = rawBudgetFraction,
+        animationSpec = ExpressiveMotion.SpatialDefault,
+        label = "pluginBudgetProgress"
+    )
+    val barColor = when {
+        rawBudgetFraction >= 0.95f || snapshot.modFiles.size >= A7cPluginProtocol.MAX_MOD_COUNT ->
+            MaterialTheme.colorScheme.error
+        rawBudgetFraction >= 0.80f || snapshot.modFiles.size >= 14 ->
+            MaterialTheme.colorScheme.tertiary
+        else ->
+            MaterialTheme.colorScheme.primary
+    }
+
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (snapshot.isSafeModeEnabled) {
+                                Icons.Rounded.Shield
+                            } else {
+                                Icons.Rounded.CheckCircle
+                            },
+                            contentDescription = null,
+                            tint = if (snapshot.isSafeModeEnabled) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.plugin_status_summary_line,
+                                snapshot.channel.label,
+                                stringResource(
+                                    if (snapshot.isSafeModeEnabled) R.string.plugin_mode_stock else R.string.plugin_mode_active
+                                )
+                            ),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (snapshot.isSafeModeEnabled) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val budgetText = stringResource(
+                        R.string.plugin_status_budget_line,
+                        snapshot.modFiles.size,
+                        A7cPluginProtocol.MAX_MOD_COUNT,
+                        formatPluginBytes(snapshot.totalModsBytes)
+                    )
+                    val metaLine = if (!localRecordedTag.isNullOrBlank()) {
+                        "$budgetText · $localRecordedTag"
+                    } else {
+                        budgetText
+                    }
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onRefresh,
+                        enabled = !isBusy && !isLoading
+                    ) {
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                strokeCap = StrokeCap.Round,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.plugin_refresh_cd),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onRequestToggleSafeMode,
+                        enabled = !isBusy
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = stringResource(R.string.plugin_safe_mode_cd),
+                            tint = if (snapshot.isSafeModeEnabled) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            // Slim plugin memory/slot budget bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedBudget.coerceIn(0f, 1f))
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(barColor)
+                )
+            }
+
+            // Prominent alert banner when Stock Safe Mode (A7C_OFF) is enabled
+            AnimatedVisibility(
+                visible = snapshot.isSafeModeEnabled,
+                enter = expandVertically(tween(220, easing = PluginEmphasizedDecelerate)) + fadeIn(tween(180)),
+                exit = shrinkVertically(tween(160, easing = PluginEmphasizedAccelerate)) + fadeOut(tween(120))
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.plugin_safe_mode_active_banner),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onDisableSafeMode,
+                            enabled = !isBusy
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_safe_mode_disable_btn),
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -2219,20 +2814,23 @@ private fun OnlineZvcPacksSection(
     isCheckingUpdate: Boolean,
     isBusy: Boolean,
     onCheckUpdate: () -> Unit,
+    onConfirmMirrorChecksum: () -> Unit,
     onInstallPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallPack: (List<String>) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "在线滤镜包",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
+                text = stringResource(R.string.plugin_online_packs_title),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
             )
             TextButton(
                 onClick = onCheckUpdate,
@@ -2240,123 +2838,145 @@ private fun OnlineZvcPacksSection(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = if (remoteRelease == null) "拉取在线列表" else "刷新列表",
+                    text = stringResource(
+                        if (remoteRelease == null) R.string.plugin_online_fetch_btn else R.string.common_refresh
+                    ),
                     style = MaterialTheme.typography.labelMedium
                 )
             }
         }
 
-        val release = remoteRelease
-        if (release == null) {
-            Text(
-                text = "点击「拉取在线列表」自动获取官方随包扩展滤镜及后续发布的 a7c-zvc-pack-*.zip 在线滤镜包。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            return
-        }
-
-        if (!release.isChecksumFromOfficialGitHub && !isChecksumMirrorConfirmed) {
-            Text(
-                text = "校验清单来自第三方镜像，请先在上方「插件模块」区域确认信任该镜像后再加载在线滤镜包。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.tertiary
-            )
-            return
-        }
-
-        val packs = remember(release) { release.buildOnlineZvcPacks() }
-        if (packs.isEmpty()) {
-            Text(
-                text = "当前版本 ${release.tagName} 暂无可用在线滤镜包，上游发布新包后将自动列出。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            return
-        }
-
-        val installedLower = remember(installedZvcFiles) {
-            installedZvcFiles.map { it.name.lowercase() }.toSet()
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            packs.forEach { pack ->
-                val isInstalled = pack.knownFileNames.isNotEmpty() &&
-                    pack.knownFileNames.all { it.lowercase() in installedLower }
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth()
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            val release = remoteRelease
+            if (release == null) {
+                Text(
+                    text = stringResource(R.string.plugin_online_empty_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 18.dp)
+                )
+            } else if (!release.isChecksumFromOfficialGitHub && !isChecksumMirrorConfirmed) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Text(
+                        text = stringResource(R.string.plugin_online_mirror_gate),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                    FilledTonalButton(
+                        onClick = onConfirmMirrorChecksum,
+                        enabled = !isBusy && !isCheckingUpdate,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = pack.displayName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
+                        Text(
+                            text = stringResource(R.string.plugin_mirror_trust_btn),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            } else {
+                val packs = remember(release) { release.buildOnlineZvcPacks() }
+                if (packs.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.plugin_online_none, release.tagName),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 18.dp)
+                    )
+                } else {
+                    val installedLower = remember(installedZvcFiles) {
+                        installedZvcFiles.map { it.name.lowercase() }.toSet()
+                    }
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        packs.forEachIndexed { index, pack ->
+                            if (index > 0) {
+                                HorizontalDivider(
+                                    thickness = 0.8.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.30f),
+                                    modifier = Modifier.padding(horizontal = 16.dp)
                                 )
-                                if (isInstalled) {
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            }
+                            val isInstalled = pack.knownFileNames.isNotEmpty() &&
+                                pack.knownFileNames.all { it.lowercase() in installedLower }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Text(
-                                            text = "已安装",
-                                            style = MaterialTheme.typography.labelSmall,
+                                            text = pack.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isInstalled) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.plugin_pack_installed),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    val sizeNote = if (pack.sizeBytes > 0L) " · ${formatPluginBytes(pack.sizeBytes)}" else ""
+                                    Text(
+                                        text = "${pack.description}$sizeNote",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                if (isInstalled && pack.knownFileNames.isNotEmpty()) {
+                                    TextButton(
+                                        onClick = { onUninstallPack(pack.knownFileNames) },
+                                        enabled = !isBusy,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.plugin_pack_uninstall),
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.labelMedium
                                         )
                                     }
                                 }
-                            }
-                            val sizeNote = if (pack.sizeBytes > 0L) " · ${formatPluginBytes(pack.sizeBytes)}" else ""
-                            Text(
-                                text = "${pack.description}$sizeNote",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
 
-                        if (isInstalled && pack.knownFileNames.isNotEmpty()) {
-                            TextButton(
-                                onClick = { onUninstallPack(pack.knownFileNames) },
-                                enabled = !isBusy,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = "卸载",
-                                    color = MaterialTheme.colorScheme.error,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
+                                FilledTonalButton(
+                                    onClick = { onInstallPack(pack) },
+                                    enabled = !isBusy,
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(if (isInstalled) R.string.plugin_pack_replace else R.string.plugin_pack_install),
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             }
-                        }
-
-                        FilledTonalButton(
-                            onClick = { onInstallPack(pack) },
-                            enabled = !isBusy,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = if (isInstalled) "替换" else "安装",
-                                style = MaterialTheme.typography.labelMedium
-                            )
                         }
                     }
                 }
@@ -2366,9 +2986,10 @@ private fun OnlineZvcPacksSection(
 }
 
 @Composable
-private fun PluginFileRow(
-    entry: PluginFileEntry,
-    showDate: Boolean,
+private fun PluginConsoleFileRow(
+    primaryTitle: String,
+    subtitle: String,
+    rawFileName: String,
     badgeText: String?,
     isBadgeError: Boolean,
     isBusy: Boolean,
@@ -2376,73 +2997,66 @@ private fun PluginFileRow(
     onRename: (() -> Unit)?,
     onDelete: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.fillMaxWidth()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (!badgeText.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = if (isBadgeError) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.primaryContainer
-                            },
-                            contentColor = if (isBadgeError) {
-                                MaterialTheme.colorScheme.onErrorContainer
-                            } else {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            }
-                        ) {
-                            Text(
-                                text = badgeText,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = primaryTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (!badgeText.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isBadgeError) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        contentColor = if (isBadgeError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
                         }
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
                     }
                 }
-                Spacer(Modifier.height(2.dp))
-                val sizeStr = formatPluginBytes(entry.sizeBytes)
-                val meta = if (showDate && entry.lastModifiedMillis > 0L) {
-                    val dateStr = Instant.ofEpochMilli(entry.lastModifiedMillis)
-                        .atZone(ZoneId.systemDefault())
-                        .format(PluginDateFormatter)
-                    "$sizeStr · $dateStr"
-                } else {
-                    sizeStr
-                }
-                Text(
-                    text = meta,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
+        Spacer(Modifier.width(4.dp))
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             if (onRename != null) {
                 IconButton(
                     onClick = onRename,
@@ -2450,7 +3064,7 @@ private fun PluginFileRow(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Edit,
-                        contentDescription = "重命名 ${entry.name}",
+                        contentDescription = stringResource(R.string.plugin_rename_cd, rawFileName),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(19.dp)
                     )
@@ -2464,7 +3078,7 @@ private fun PluginFileRow(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Lock,
-                        contentDescription = "核心模块受保护",
+                        contentDescription = stringResource(R.string.plugin_core_protected_cd),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                         modifier = Modifier.size(18.dp)
                     )
@@ -2476,7 +3090,7 @@ private fun PluginFileRow(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "删除 ${entry.name}",
+                        contentDescription = stringResource(R.string.plugin_delete_cd, rawFileName),
                         tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(19.dp)
                     )
@@ -2484,6 +3098,41 @@ private fun PluginFileRow(
             }
         }
     }
+}
+
+@StringRes
+internal fun resolveKnownModTitleRes(fileName: String): Int? {
+    return when (fileName.trim().lowercase(Locale.ROOT)) {
+        "aspectcrop.mod" -> R.string.plugin_mod_name_aspect_crop
+        "lookpicker.mod" -> R.string.plugin_mod_name_look_picker
+        "menutouchfull.mod" -> R.string.plugin_mod_name_menu_touch_full
+        "screencal.mod" -> R.string.plugin_mod_name_screen_cal
+        "shuttersound.mod" -> R.string.plugin_mod_name_shutter_sound
+        "softskinmenu.mod" -> R.string.plugin_mod_name_soft_skin_menu
+        "rearlcd60fps.mod" -> R.string.plugin_mod_name_rear_lcd_60fps
+        "opengate32.mod" -> R.string.plugin_mod_name_open_gate_32
+        else -> null
+    }
+}
+
+internal fun formatAssetDisplayName(fileName: String): String {
+    val trimmed = fileName.trim()
+    val withoutExt = if (trimmed.lowercase(Locale.ROOT).endsWith(".bin")) {
+        trimmed.dropLast(4)
+    } else {
+        trimmed
+    }
+    val cleaned = withoutExt
+        .replace('_', ' ')
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    return cleaned.ifBlank { trimmed }
+}
+
+internal fun computeModsBudgetFraction(totalBytes: Long, modCount: Int): Float {
+    val byteRatio = totalBytes.coerceAtLeast(0L).toFloat() / A7cPluginProtocol.MAX_MODS_TOTAL_BYTES.toFloat()
+    val countRatio = modCount.coerceAtLeast(0).toFloat() / A7cPluginProtocol.MAX_MOD_COUNT.toFloat()
+    return maxOf(byteRatio, countRatio).coerceIn(0f, 1f)
 }
 
 private fun formatPluginBytes(bytes: Long): String {

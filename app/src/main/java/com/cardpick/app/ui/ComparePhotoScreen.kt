@@ -1,8 +1,10 @@
 package com.cardpick.app.ui
 
+import androidx.compose.ui.res.stringResource
+import com.cardpick.app.R
+import com.cardpick.app.data.AppStrings
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
@@ -11,13 +13,11 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,9 +60,15 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,8 +81,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -209,18 +217,35 @@ internal fun CompareAnchorEdgeDock(
         if (isInspection) null else OtgThumbnailLoader.getImageLoader(context)
     }
 
-    // Zero-bounce 1:1 handoff from FullScreen fold: dock sits immediately at exact landing coordinates,
-    // while only the A / 收回 overlay chrome fades in gently over 140ms.
+    val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (pressed) 0.93f else 1f,
+        animationSpec = ExpressiveMotion.SpatialFast,
+        label = "anchorDockPressScale"
+    )
+
+    // M3 Expressive tactile chrome settle on top of pixel-exact fold landing
     val badgeAlpha = remember(anchorPhoto.key) { Animatable(if (isInspection) 1f else 0f) }
+    val dockPopScale = remember(anchorPhoto.key) { Animatable(if (isInspection) 1f else 0.92f) }
     LaunchedEffect(anchorPhoto.key) {
         if (isInspection) return@LaunchedEffect
-        badgeAlpha.animateTo(
-            targetValue = 1f,
-            animationSpec = tween(durationMillis = 150, easing = CompareEmphasizedDecelerate)
-        )
+        launch {
+            badgeAlpha.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 160, easing = CompareEmphasizedDecelerate)
+            )
+        }
+        launch {
+            dockPopScale.animateTo(
+                targetValue = 1f,
+                animationSpec = ExpressiveMotion.SpatialFast
+            )
+        }
     }
 
-    val dockShape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp)
+    val dockShape = RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp)
     val dockWidth = 62.dp
     val dockHeight = 128.dp
     val backP = predictiveBackProgress.coerceIn(0f, 1f)
@@ -235,7 +260,7 @@ internal fun CompareAnchorEdgeDock(
             .width(dockWidth)
             .height(dockHeight)
             .graphicsLayer {
-                val backScale = lerpFloat(1f, 1.18f, backP)
+                val backScale = lerpFloat(1f, 1.18f, backP) * pressScale * dockPopScale.value
                 val backTx = 36.dp.toPx() * backP
                 translationX = backTx
                 scaleX = backScale
@@ -247,7 +272,13 @@ internal fun CompareAnchorEdgeDock(
                     onAnchorBoundsChanged(r.translate(-rootOffset.x, -rootOffset.y))
                 }
             }
-            .clickable(onClick = onCancelToFullscreen)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onCancelToFullscreen()
+            }
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (!isInspection && otgLoader != null) {
@@ -257,7 +288,7 @@ internal fun CompareAnchorEdgeDock(
                         .crossfade(false)
                         .build(),
                     imageLoader = otgLoader,
-                    contentDescription = "已锚定对比照片：${anchorPhoto.name}",
+                    contentDescription = stringResource(R.string.compare_anchor_cd, anchorPhoto.name),
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -320,12 +351,12 @@ internal fun CompareAnchorEdgeDock(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "取消对比",
+                        contentDescription = stringResource(R.string.compare_cancel_cd),
                         tint = Color.White,
                         modifier = Modifier.size(11.dp)
                     )
                     Text(
-                        text = "收回",
+                        text = stringResource(R.string.common_cancel),
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White
                     )
@@ -386,17 +417,24 @@ internal fun ComparePhotoOverlay(
             if (initialBottomAspect != null && initialBottomAspect > 0.1f) put(bottomPhoto.key, initialBottomAspect)
         }
     }
-    var topAspect by remember {
+    var fallbackTopAspect by remember {
         mutableFloatStateOf((initialTopAspect ?: (3f / 2f)).coerceAtLeast(0.2f))
     }
-    var bottomAspect by remember {
+    var fallbackBottomAspect by remember {
         mutableFloatStateOf((initialBottomAspect ?: initialTopAspect ?: (3f / 2f)).coerceAtLeast(0.2f))
     }
+    // Derive active aspect synchronously during composition so swap Frame-0 already uses exact post-swap heights.
+    val topAspect = (resolvedAspectMap[topPhoto.key]
+        ?: initialTopAspect?.takeIf { it > 0.1f }
+        ?: fallbackTopAspect).coerceAtLeast(0.2f)
+    val bottomAspect = (resolvedAspectMap[bottomPhoto.key]
+        ?: initialBottomAspect?.takeIf { it > 0.1f }
+        ?: fallbackBottomAspect).coerceAtLeast(0.2f)
     LaunchedEffect(topPhoto.key, initialTopAspect) {
         val known = initialTopAspect?.takeIf { it > 0.1f } ?: resolvedAspectMap[topPhoto.key]
         if (known != null) {
             resolvedAspectMap[topPhoto.key] = known
-            topAspect = known
+            fallbackTopAspect = known
         }
     }
     LaunchedEffect(bottomPhoto.key, initialBottomAspect) {
@@ -404,48 +442,129 @@ internal fun ComparePhotoOverlay(
         val known = initialBottomAspect?.takeIf { it > 0.1f } ?: resolvedAspectMap[bottomPhoto.key]
         if (known != null) {
             resolvedAspectMap[bottomPhoto.key] = known
-            bottomAspect = known
+            fallbackBottomAspect = known
         }
     }
-    val rotateBoth90 = CompareSyncMath.shouldAutoRotatePortraitPair(topAspect, bottomAspect)
 
-    // Synchronized zoom/pan controller state (resets cleanly to 1x when either compared photo changes)
-    var syncState by remember(topPhoto.key, bottomPhoto.key) { mutableStateOf(CompareSyncState()) }
-    var topExternalVersion by remember(topPhoto.key, bottomPhoto.key) { mutableIntStateOf(0) }
-    var bottomExternalVersion by remember(topPhoto.key, bottomPhoto.key) { mutableIntStateOf(0) }
-    var animateExternalSync by remember(topPhoto.key, bottomPhoto.key) { mutableStateOf(false) }
-    var isFocusZoomActive by remember(topPhoto.key, bottomPhoto.key) { mutableStateOf(false) }
+    // Synchronized zoom/pan controller state (resets both panes cleanly to 1x when either compared photo changes)
+    var syncState by remember { mutableStateOf(CompareSyncState()) }
+    var topExternalVersion by remember { mutableIntStateOf(0) }
+    var bottomExternalVersion by remember { mutableIntStateOf(0) }
+    var animateExternalSync by remember { mutableStateOf(false) }
+    var isFocusZoomActive by remember { mutableStateOf(false) }
+    var prevComparedPair by remember { mutableStateOf(topPhoto.key to bottomPhoto.key) }
+    LaunchedEffect(topPhoto.key, bottomPhoto.key) {
+        val currentPair = topPhoto.key to bottomPhoto.key
+        if (currentPair != prevComparedPair) {
+            prevComparedPair = currentPair
+            animateExternalSync = false
+            isFocusZoomActive = false
+            syncState = CompareSyncState(isLocked = syncState.isLocked)
+            topExternalVersion += 1
+            bottomExternalVersion += 1
+        }
+    }
 
-    // Unified 2-slot camera-dial crossfade (80ms) for both slow and rapid ‹ / › taps -> zero ghost stack or lag
-    var pendingOutgoingBottom by remember { mutableStateOf<SdPhoto?>(null) }
-    var outgoingBottomPhoto by remember { mutableStateOf<SdPhoto?>(null) }
+    // Ping-Pong 2-slot buffer for Photo B: keeps old frame visible until new frame's first pixel is ready
+    // (zero pure-black flash, zero old-photo re-flash, inactive/outgoing slot always keeps wantOriginal = false).
+    var bottomSlot0 by remember { mutableStateOf<SdPhoto?>(bottomPhoto) }
+    var bottomSlot1 by remember { mutableStateOf<SdPhoto?>(null) }
+    var activeBottomSlot by remember { mutableIntStateOf(0) }
+    val slotReadyKey = remember { mutableStateMapOf<Int, String>() }
     val bottomStepAnim = remember { Animatable(1f) }
+    var isBottomCrossfading by remember { mutableStateOf(false) }
 
     var swapIconFlipCount by remember { mutableIntStateOf(0) }
     var isSwapping by remember { mutableStateOf(false) }
+    var swapTargetPair by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var swapAnimStarted by remember { mutableStateOf(false) }
     val swapAnim = remember { Animatable(0f) }
-    LaunchedEffect(topPhoto.key, bottomPhoto.key) {
-        if (isSwapping) {
-            swapAnim.snapTo(0f)
+
+    LaunchedEffect(bottomPhoto) {
+        if (bottomSlot0?.key == bottomPhoto.key) bottomSlot0 = bottomPhoto
+        if (bottomSlot1?.key == bottomPhoto.key) bottomSlot1 = bottomPhoto
+    }
+
+    LaunchedEffect(topPhoto.key, bottomPhoto.key, swapTargetPair) {
+        val target = swapTargetPair
+        if (target != null && (topPhoto.key to bottomPhoto.key) == target) {
+            swapAnim.snapTo(1f)
+            swapAnimStarted = true
+            swapAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.78f,
+                    stiffness = 420f
+                )
+            )
+            swapTargetPair = null
+            swapAnimStarted = false
             isSwapping = false
         }
     }
+
     LaunchedEffect(bottomPhoto.key) {
-        val outgoing = pendingOutgoingBottom
-        pendingOutgoingBottom = null
-        if (outgoing != null && outgoing.key != bottomPhoto.key) {
-            outgoingBottomPhoto = outgoing
-            bottomStepAnim.snapTo(0f)
-            bottomStepAnim.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 80, easing = LinearOutSlowInEasing)
-            )
-            outgoingBottomPhoto = null
-        } else {
-            outgoingBottomPhoto = null
+        val currentVisiblePhoto = if (activeBottomSlot == 0) bottomSlot0 else bottomSlot1
+        if (currentVisiblePhoto?.key == bottomPhoto.key) {
+            isBottomCrossfading = false
             bottomStepAnim.snapTo(1f)
+            if (activeBottomSlot == 0) bottomSlot1 = null else bottomSlot0 = null
+            return@LaunchedEffect
+        }
+        if (isSwapping || swapTargetPair?.second == bottomPhoto.key) {
+            // A/B Swap path: swap directly into active slot so FLIP animates cleanly with zero crossfade
+            if (activeBottomSlot == 0) {
+                bottomSlot0 = bottomPhoto
+                bottomSlot1 = null
+            } else {
+                bottomSlot1 = bottomPhoto
+                bottomSlot0 = null
+            }
+            isBottomCrossfading = false
+            bottomStepAnim.snapTo(1f)
+            return@LaunchedEffect
+        }
+        val stagingSlot = 1 - activeBottomSlot
+        isBottomCrossfading = false
+        bottomStepAnim.snapTo(0f)
+        slotReadyKey.remove(stagingSlot)
+        if (stagingSlot == 0) {
+            bottomSlot0 = bottomPhoto
+        } else {
+            bottomSlot1 = bottomPhoto
+        }
+        withTimeoutOrNull(1200L) {
+            snapshotFlow { slotReadyKey[stagingSlot] == bottomPhoto.key }.first { it }
+        }
+        isBottomCrossfading = true
+        bottomStepAnim.snapTo(0f)
+        bottomStepAnim.animateTo(
+            targetValue = 1f,
+            animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing)
+        )
+        activeBottomSlot = stagingSlot
+        isBottomCrossfading = false
+        bottomStepAnim.snapTo(1f)
+        if (stagingSlot == 0) {
+            bottomSlot1 = null
+        } else {
+            bottomSlot0 = null
         }
     }
+
+    val currentVisibleBottomPhoto = if (activeBottomSlot == 0) bottomSlot0 else bottomSlot1
+    val bottomPaneAspect = if (
+        !isBottomCrossfading &&
+        currentVisibleBottomPhoto != null &&
+        currentVisibleBottomPhoto.key != bottomPhoto.key &&
+        !isSwapping &&
+        swapTargetPair == null
+    ) {
+        (resolvedAspectMap[currentVisibleBottomPhoto.key] ?: bottomAspect).coerceAtLeast(0.2f)
+    } else {
+        bottomAspect
+    }
+    val rotateBoth90 = CompareSyncMath.shouldAutoRotatePortraitPair(topAspect, bottomPaneAspect)
 
     // Per-photo original loading & metadata states (strictly routed through OtgThumbnailLoader single-concurrency queue)
     val originalRequested = remember { mutableStateMapOf<String, Boolean>() }
@@ -587,26 +706,45 @@ internal fun ComparePhotoOverlay(
     val exitCornerDp = if (isExiting) lerpDp(24.dp, (predP * 24f).dp, t) else (predP * 24f).dp
 
     val topEffectiveAspect = if (rotateBoth90) (1f / topAspect) else topAspect
-    val bottomEffectiveAspect = if (rotateBoth90) (1f / bottomAspect) else bottomAspect
+    val bottomEffectiveAspect = if (rotateBoth90) (1f / bottomPaneAspect) else bottomPaneAspect
 
-    val topExif = remember(photoMetadataMap[topPhoto.key]) {
-        extractCompareExifFields(photoMetadataMap[topPhoto.key])
+    // Resolve cached metadata synchronously in composition so filename/EXIF update on the same frame
+    val topMeta = photoMetadataMap[topPhoto.key]
+        ?: if (!isInspection) OtgThumbnailLoader.getCachedMetadata(topPhoto) else null
+    val bottomMeta = photoMetadataMap[bottomPhoto.key]
+        ?: if (!isInspection) OtgThumbnailLoader.getCachedMetadata(bottomPhoto) else null
+    val isTopMetaLoaded = isInspection || photoMetadataMap.containsKey(topPhoto.key) || topMeta != null
+    val isBottomMetaLoaded = isInspection || photoMetadataMap.containsKey(bottomPhoto.key) || bottomMeta != null
+
+    val topExif = remember(topMeta) {
+        extractCompareExifFields(topMeta)
     }
-    val bottomExif = remember(photoMetadataMap[bottomPhoto.key]) {
-        extractCompareExifFields(photoMetadataMap[bottomPhoto.key])
+    val bottomExif = remember(bottomMeta) {
+        extractCompareExifFields(bottomMeta)
     }
 
     val maxCurrentScale = max(syncState.top.scale, syncState.bottom.scale)
     val isZoomed = maxCurrentScale > 1.05f
-    val hasAnyFocusPoint = photoMetadataMap[topPhoto.key]?.focusPoint != null ||
-        photoMetadataMap[bottomPhoto.key]?.focusPoint != null
+    val hasAnyFocusPoint = topMeta?.focusPoint != null || bottomMeta?.focusPoint != null
 
-    // Combined HD status for top-right original-style HD badge
-    val topPreCached = remember(topPhoto.key, isInspection) {
-        isInspection || OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, topPhoto) != null
+    // Combined HD status for top-right original-style HD badge (offload disk verification to IO)
+    val topPreCached by produceState(initialValue = isInspection, key1 = topPhoto.key, key2 = isInspection) {
+        if (isInspection) {
+            value = true
+        } else {
+            value = withContext(Dispatchers.IO) {
+                OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, topPhoto) != null
+            }
+        }
     }
-    val bottomPreCached = remember(bottomPhoto.key, isInspection) {
-        isInspection || OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, bottomPhoto) != null
+    val bottomPreCached by produceState(initialValue = isInspection, key1 = bottomPhoto.key, key2 = isInspection) {
+        if (isInspection) {
+            value = true
+        } else {
+            value = withContext(Dispatchers.IO) {
+                OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, bottomPhoto) != null
+            }
+        }
     }
     val bothReady = (originalLoaded[topPhoto.key] == true || topPreCached) &&
         (originalLoaded[bottomPhoto.key] == true || bottomPreCached)
@@ -674,7 +812,7 @@ internal fun ComparePhotoOverlay(
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "退出对比",
+                                contentDescription = stringResource(R.string.compare_exit_cd),
                                 tint = Color.White,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -686,7 +824,7 @@ internal fun ComparePhotoOverlay(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = if (isBurstScoped) "连拍对比" else "双图对比",
+                            text = if (isBurstScoped) stringResource(R.string.compare_title_burst) else stringResource(R.string.compare_title_dual),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White
@@ -701,24 +839,16 @@ internal fun ComparePhotoOverlay(
                                 shape = CircleShape,
                                 color = CompareAccentBlueBg
                             ) {
-                                AnimatedContent(
-                                    targetState = pillLabel,
-                                    transitionSpec = {
-                                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
-                                    },
-                                    label = "compareTopBarPosition"
-                                ) { labelText ->
-                                    Text(
-                                        text = labelText,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = CompareAccentBlue,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                    )
-                                }
+                                Text(
+                                    text = pillLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = CompareAccentBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
                             }
                         }
                         if (isZoomed) {
@@ -790,106 +920,132 @@ internal fun ComparePhotoOverlay(
                 val topPaneHeightDp = with(density) { topPaneHeightPx.toDp() }
                 val bottomPaneHeightDp = with(density) { bottomPaneHeightPx.toDp() }
 
-                val swapP = swapAnim.value.coerceIn(0f, 1f)
-                val swapSpanPx = (topPaneHeightPx + bottomPaneHeightPx) / 2f + dividerPx
-                val swapDepthArc = sin(swapP * PI).toFloat()
+                // FLIP Frame-0 synchronous lock: hold swapP at 1f on the first composition after swap until Animatable takes over.
+                val isPendingFlipFrame0 = swapTargetPair != null &&
+                    (topPhoto.key to bottomPhoto.key) == swapTargetPair &&
+                    !swapAnimStarted
+                val swapP = if (isPendingFlipFrame0) 1f else swapAnim.value
+                val swapPClamped = swapP.coerceIn(0f, 1f)
+                // Exact FLIP travel distance for midline-pinned dual halves:
+                // New top of height topPaneHeightPx came from below midline (+topPaneHeightPx + dividerPx).
+                // New bottom of height bottomPaneHeightPx came from above midline (-bottomPaneHeightPx - dividerPx).
+                val topSwapTravelPx = topPaneHeightPx + dividerPx
+                val bottomSwapTravelPx = bottomPaneHeightPx + dividerPx
+                val swapDepthArc = sin(swapPClamped * PI).toFloat()
+
+                val stepP = bottomStepAnim.value.coerceIn(0f, 1f)
 
                 Column(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Upper Frameless Scheme B Telemetry Strip (permanently mounted, glides with chromeAlpha)
-                    CompareFramelessTelemetryStrip(
-                        slotLabel = "A",
-                        isPrimarySlot = true,
-                        photo = topPhoto,
-                        exif = topExif,
-                        peerExif = bottomExif,
-                        enableRatingTools = enableRatingTools,
-                        showFlagActions = showCompareFlagActions,
-                        onSetRating = { stars -> onSetRating(topPhoto, stars) },
-                        onToggleFlag = { flag -> onToggleFlag(topPhoto, flag) },
-                        modifier = Modifier
-                            .padding(start = 12.dp, end = 12.dp, bottom = 7.dp)
-                            .graphicsLayer { alpha = chromeAlpha }
-                    )
-
-                    // TOP PANE (Photo A — flush above center hairline, real vertical slide on swap)
-                    ComparePhotoPane(
-                        photo = topPhoto,
-                        otgLoader = otgLoader,
-                        wantOriginal = originalRequested[topPhoto.key] == true,
-                        forceRotate90 = rotateBoth90,
-                        initialAspectRatio = topAspect,
-                        retryToken = originalRetryToken[topPhoto.key] ?: 0,
-                        externalSyncTransform = syncState.top,
-                        syncTransformVersion = topExternalVersion,
-                        animateExternalSync = animateExternalSync,
-                        photoMetadata = photoMetadataMap[topPhoto.key],
-                        focusPointDisplayMode = focusPointDisplayMode,
-                        chromeRevealToken = chromeRevealToken,
-                        suppressFocusOverlay = isFlyInFlight || isExiting || swapP > 0.02f,
-                        onRequestOriginal = {
-                            originalFailed.remove(topPhoto.key)
-                            originalRequested[topPhoto.key] = true
-                        },
-                        onOriginalProgress = { pct -> originalProgress[topPhoto.key] = pct },
-                        onOriginalReady = {
-                            originalFailed.remove(topPhoto.key)
-                            originalLoaded[topPhoto.key] = true
-                        },
-                        onOriginalFailed = { reason ->
-                            originalFailed[topPhoto.key] = reason
-                            originalProgress.remove(topPhoto.key)
-                            onShowMessage("图 A 原图载入失败：$reason")
-                        },
-                        onLocalTransformChanged = { norm ->
-                            animateExternalSync = false
-                            isFocusZoomActive = false
-                            val next = CompareSyncMath.applyPaneTransform(syncState, ComparePane.TOP, norm)
-                            val shouldPushPeer = syncState.isLocked
-                            syncState = next
-                            if (shouldPushPeer) {
-                                bottomExternalVersion += 1
-                            }
-                        },
-                        onAspectRatioResolved = { ratio ->
-                            resolvedAspectMap[topPhoto.key] = ratio
-                            if (abs(ratio - topAspect) > 0.01f) {
-                                topAspect = ratio
-                                onUpdatePhotoAspect(topPhoto.key, ratio)
-                            }
-                        },
-                        onSingleTap = {
-                            chromeRevealToken += 1
-                        },
+                    // Upper Half: pinned to exact vertical midline (Photo A & Strip A NEVER jump when Photo B changes aspect)
+                    Box(
+                        contentAlignment = Alignment.BottomCenter,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(topPaneHeightDp)
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached && swapP < 0.001f) {
-                                    val r = coords.boundsInRoot().translate(-overlayRootOffset.x, -overlayRootOffset.y)
-                                    if (r.width > 1f && r.height > 1f) {
-                                        measuredTopPaneRect = r
-                                    }
-                                }
-                            }
-                            .zIndex(if (swapP > 0.005f) 2f else 0f)
-                            .graphicsLayer {
-                                alpha = if (isFlyInFlight) 0f else 1f
-                                if (swapP > 0.001f) {
-                                    translationY = swapSpanPx * swapP
-                                    val s = 1f - 0.055f * swapDepthArc
-                                    scaleX = s
-                                    scaleY = s
-                                    shadowElevation = 24f * swapDepthArc
-                                    shape = RoundedCornerShape((14f * swapDepthArc).dp)
-                                    clip = true
-                                }
-                            }
-                    )
+                            .weight(1f)
+                            .zIndex(if (abs(swapP) > 0.005f) 2f else 0f)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            // Upper Frameless Scheme B Telemetry Strip (permanently mounted, glides with chromeAlpha)
+                            CompareFramelessTelemetryStrip(
+                                slotLabel = "A",
+                                isPrimarySlot = true,
+                                photo = topPhoto,
+                                exif = topExif,
+                                peerExif = bottomExif,
+                                isMetadataLoaded = isTopMetaLoaded,
+                                enableRatingTools = enableRatingTools,
+                                showFlagActions = showCompareFlagActions,
+                                onSetRating = { stars -> onSetRating(topPhoto, stars) },
+                                onToggleFlag = { flag -> onToggleFlag(topPhoto, flag) },
+                                modifier = Modifier
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 7.dp)
+                                    .graphicsLayer { alpha = chromeAlpha }
+                            )
 
-                    // 1dp Center Hairline (zero vertical black gap between A and B)
+                            // TOP PANE (Photo A — flush above center hairline, FLIP vertical slide on swap without recreating pane)
+                            ComparePhotoPane(
+                                photo = topPhoto,
+                                otgLoader = otgLoader,
+                                wantOriginal = originalRequested[topPhoto.key] == true,
+                                forceRotate90 = rotateBoth90,
+                                initialAspectRatio = topAspect,
+                                retryToken = originalRetryToken[topPhoto.key] ?: 0,
+                                externalSyncTransform = syncState.top,
+                                syncTransformVersion = topExternalVersion,
+                                animateExternalSync = animateExternalSync,
+                                photoMetadata = topMeta,
+                                focusPointDisplayMode = focusPointDisplayMode,
+                                chromeRevealToken = chromeRevealToken,
+                                suppressFocusOverlay = isFlyInFlight || isExiting || abs(swapP) > 0.02f,
+                                onRequestOriginal = {
+                                    originalFailed.remove(topPhoto.key)
+                                    originalRequested[topPhoto.key] = true
+                                },
+                                onOriginalProgress = { pct -> originalProgress[topPhoto.key] = pct },
+                                onOriginalReady = {
+                                    originalFailed.remove(topPhoto.key)
+                                    originalLoaded[topPhoto.key] = true
+                                },
+                                onOriginalFailed = { reason ->
+                                    originalFailed[topPhoto.key] = reason
+                                    originalProgress.remove(topPhoto.key)
+                                    onShowMessage(AppStrings.get(R.string.compare_a_load_failed, "图 A 原图载入失败：$reason", reason))
+                                },
+                                onLocalTransformChanged = { norm ->
+                                    animateExternalSync = false
+                                    isFocusZoomActive = false
+                                    val next = CompareSyncMath.applyPaneTransform(syncState, ComparePane.TOP, norm)
+                                    val shouldPushPeer = syncState.isLocked
+                                    syncState = next
+                                    if (shouldPushPeer) {
+                                        bottomExternalVersion += 1
+                                    }
+                                },
+                                onAspectRatioResolved = { ratio ->
+                                    resolvedAspectMap[topPhoto.key] = ratio
+                                    fallbackTopAspect = ratio
+                                    if (abs(ratio - topAspect) > 0.01f) {
+                                        onUpdatePhotoAspect(topPhoto.key, ratio)
+                                    }
+                                },
+                                onSingleTap = {
+                                    chromeRevealToken += 1
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(topPaneHeightDp)
+                                    .onGloballyPositioned { coords ->
+                                        if (coords.isAttached && abs(swapP) < 0.001f) {
+                                            val r = coords.boundsInRoot().translate(-overlayRootOffset.x, -overlayRootOffset.y)
+                                            if (r.width > 1f && r.height > 1f) {
+                                                measuredTopPaneRect = r
+                                            }
+                                        }
+                                    }
+                                    .zIndex(if (abs(swapP) > 0.005f) 2f else 0f)
+                                    .graphicsLayer {
+                                        alpha = if (isFlyInFlight) 0f else 1f
+                                        if (abs(swapP) > 0.001f) {
+                                            translationY = topSwapTravelPx * swapP
+                                            val s = 1f - 0.055f * swapDepthArc
+                                            scaleX = s
+                                            scaleY = s
+                                            shadowElevation = 24f * swapDepthArc
+                                            shape = RoundedCornerShape((14f * swapDepthArc).dp)
+                                            clip = true
+                                        }
+                                    }
+                            )
+                        }
+                    }
+
+                    // 1dp Center Hairline (always pinned at exact vertical midpoint between A and B)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -898,145 +1054,147 @@ internal fun ComparePhotoOverlay(
                             .background(Color.White.copy(alpha = 0.24f * (1f - swapDepthArc * 0.85f)))
                     )
 
-                    // BOTTOM PANE (Photo B — unified 2-slot 80ms camera-dial dissolve: max 1 outgoing + 1 incoming)
-                    val stepP = bottomStepAnim.value.coerceIn(0f, 1f)
-                    val curOutgoing = outgoingBottomPhoto
-                    val isStepAnimating = curOutgoing != null &&
-                        curOutgoing.key != bottomPhoto.key &&
-                        stepP < 0.998f
+                    // Lower Half: anchored to exact vertical midline, grows downward for Photo B & Strip B
                     Box(
+                        contentAlignment = Alignment.TopCenter,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(bottomPaneHeightDp)
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached && swapP < 0.001f) {
-                                    val r = coords.boundsInRoot().translate(-overlayRootOffset.x, -overlayRootOffset.y)
-                                    if (r.width > 1f && r.height > 1f) {
-                                        measuredBottomPaneRect = r
-                                    }
-                                }
-                            }
-                            .zIndex(if (swapP > 0.005f) 1f else 0f)
-                            .graphicsLayer {
-                                alpha = if (isFlyInFlight) 0f else (1f - 0.14f * swapDepthArc)
-                                if (swapP > 0.001f) {
-                                    translationY = -swapSpanPx * swapP
-                                    val s = 1f - 0.09f * swapDepthArc
-                                    scaleX = s
-                                    scaleY = s
-                                    shape = RoundedCornerShape((14f * swapDepthArc).dp)
-                                    clip = true
-                                }
-                            }
+                            .weight(1f)
+                            .zIndex(if (abs(swapP) > 0.005f) 1f else 0f)
                     ) {
-                        if (isStepAnimating) {
-                            key(curOutgoing.key) {
-                                ComparePhotoPane(
-                                    photo = curOutgoing,
-                                    otgLoader = otgLoader,
-                                    wantOriginal = originalRequested[curOutgoing.key] == true,
-                                    forceRotate90 = rotateBoth90,
-                                    initialAspectRatio = resolvedAspectMap[curOutgoing.key] ?: bottomAspect,
-                                    retryToken = originalRetryToken[curOutgoing.key] ?: 0,
-                                    externalSyncTransform = NormalizedTransform(),
-                                    syncTransformVersion = 0,
-                                    animateExternalSync = false,
-                                    photoMetadata = photoMetadataMap[curOutgoing.key],
-                                    focusPointDisplayMode = focusPointDisplayMode,
-                                    chromeRevealToken = chromeRevealToken,
-                                    suppressFocusOverlay = true,
-                                    onRequestOriginal = {},
-                                    onOriginalProgress = {},
-                                    onOriginalReady = {},
-                                    onOriginalFailed = {},
-                                    onLocalTransformChanged = {},
-                                    onAspectRatioResolved = {},
-                                    onSingleTap = {},
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .graphicsLayer {
-                                            // Grounded behind incoming crossfade for crisp camera-dial feel (zero black flash)
-                                            alpha = (1f - stepP * 0.7f).coerceIn(0f, 1f)
-                                        }
-                                )
-                            }
-                        }
-
-                        key(bottomPhoto.key) {
-                            ComparePhotoPane(
-                                photo = bottomPhoto,
-                                otgLoader = otgLoader,
-                                wantOriginal = originalRequested[bottomPhoto.key] == true,
-                                forceRotate90 = rotateBoth90,
-                                initialAspectRatio = resolvedAspectMap[bottomPhoto.key] ?: bottomAspect,
-                                retryToken = originalRetryToken[bottomPhoto.key] ?: 0,
-                                externalSyncTransform = syncState.bottom,
-                                syncTransformVersion = bottomExternalVersion,
-                                animateExternalSync = animateExternalSync,
-                                photoMetadata = photoMetadataMap[bottomPhoto.key],
-                                focusPointDisplayMode = focusPointDisplayMode,
-                                chromeRevealToken = chromeRevealToken,
-                                suppressFocusOverlay = isFlyInFlight || isExiting || swapP > 0.02f || isStepAnimating,
-                                onRequestOriginal = {
-                                    originalFailed.remove(bottomPhoto.key)
-                                    originalRequested[bottomPhoto.key] = true
-                                },
-                                onOriginalProgress = { pct -> originalProgress[bottomPhoto.key] = pct },
-                                onOriginalReady = {
-                                    originalFailed.remove(bottomPhoto.key)
-                                    originalLoaded[bottomPhoto.key] = true
-                                },
-                                onOriginalFailed = { reason ->
-                                    originalFailed[bottomPhoto.key] = reason
-                                    originalProgress.remove(bottomPhoto.key)
-                                    onShowMessage("图 B 原图载入失败：$reason")
-                                },
-                                onLocalTransformChanged = { norm ->
-                                    animateExternalSync = false
-                                    isFocusZoomActive = false
-                                    val next = CompareSyncMath.applyPaneTransform(syncState, ComparePane.BOTTOM, norm)
-                                    val shouldPushPeer = syncState.isLocked
-                                    syncState = next
-                                    if (shouldPushPeer) {
-                                        topExternalVersion += 1
-                                    }
-                                },
-                                onAspectRatioResolved = { ratio ->
-                                    resolvedAspectMap[bottomPhoto.key] = ratio
-                                    if (abs(ratio - bottomAspect) > 0.01f) {
-                                        bottomAspect = ratio
-                                        onUpdatePhotoAspect(bottomPhoto.key, ratio)
-                                    }
-                                },
-                                onSingleTap = {
-                                    chromeRevealToken += 1
-                                },
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            // BOTTOM PANE (Photo B — persistent Ping-Pong 2-slot buffer: zero black flash, zero old-photo re-flash)
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        if (isStepAnimating) {
-                                            alpha = stepP
+                                    .fillMaxWidth()
+                                    .height(bottomPaneHeightDp)
+                                    .onGloballyPositioned { coords ->
+                                        if (coords.isAttached && abs(swapP) < 0.001f) {
+                                            val r = coords.boundsInRoot().translate(-overlayRootOffset.x, -overlayRootOffset.y)
+                                            if (r.width > 1f && r.height > 1f) {
+                                                measuredBottomPaneRect = r
+                                            }
                                         }
                                     }
+                                    .graphicsLayer {
+                                        alpha = if (isFlyInFlight) 0f else (1f - 0.14f * swapDepthArc)
+                                        if (abs(swapP) > 0.001f) {
+                                            translationY = -bottomSwapTravelPx * swapP
+                                            val s = 1f - 0.09f * swapDepthArc
+                                            scaleX = s
+                                            scaleY = s
+                                            shape = RoundedCornerShape((14f * swapDepthArc).dp)
+                                            clip = true
+                                        }
+                                    }
+                            ) {
+                                listOf(0 to bottomSlot0, 1 to bottomSlot1).forEach { (slotIdx, slotPhoto) ->
+                                    if (slotPhoto != null) {
+                                        key("bottom_slot_$slotIdx") {
+                                            val isTarget = slotPhoto.key == bottomPhoto.key
+                                            val isOutgoing = slotIdx == activeBottomSlot && !isTarget
+                                            val isIncoming = slotIdx != activeBottomSlot
+                                            val slotMeta = photoMetadataMap[slotPhoto.key]
+                                                ?: if (!isInspection) OtgThumbnailLoader.getCachedMetadata(slotPhoto) else null
+                                            ComparePhotoPane(
+                                                photo = slotPhoto,
+                                                otgLoader = otgLoader,
+                                                // P1-3: outgoing/inactive Photo B slot must NEVER decode a fresh 24MB original
+                                                wantOriginal = isTarget && originalRequested[slotPhoto.key] == true,
+                                                forceRotate90 = rotateBoth90,
+                                                initialAspectRatio = resolvedAspectMap[slotPhoto.key] ?: bottomPaneAspect,
+                                                retryToken = originalRetryToken[slotPhoto.key] ?: 0,
+                                                externalSyncTransform = if (isTarget) syncState.bottom else NormalizedTransform(),
+                                                syncTransformVersion = if (isTarget) bottomExternalVersion else 0,
+                                                animateExternalSync = isTarget && animateExternalSync,
+                                                photoMetadata = slotMeta,
+                                                focusPointDisplayMode = focusPointDisplayMode,
+                                                chromeRevealToken = chromeRevealToken,
+                                                suppressFocusOverlay = isFlyInFlight || isExiting || abs(swapP) > 0.02f || !isTarget || isBottomCrossfading,
+                                                onRequestOriginal = {
+                                                    if (isTarget) {
+                                                        originalFailed.remove(slotPhoto.key)
+                                                        originalRequested[slotPhoto.key] = true
+                                                    }
+                                                },
+                                                onOriginalProgress = { pct ->
+                                                    if (isTarget) originalProgress[slotPhoto.key] = pct
+                                                },
+                                                onOriginalReady = {
+                                                    originalFailed.remove(slotPhoto.key)
+                                                    originalLoaded[slotPhoto.key] = true
+                                                },
+                                                onOriginalFailed = { reason ->
+                                                    if (isTarget) {
+                                                        originalFailed[slotPhoto.key] = reason
+                                                        originalProgress.remove(slotPhoto.key)
+                                                        onShowMessage(AppStrings.get(R.string.compare_b_load_failed, "图 B 原图载入失败：$reason", reason))
+                                                    }
+                                                },
+                                                onLocalTransformChanged = { norm ->
+                                                    if (isTarget) {
+                                                        animateExternalSync = false
+                                                        isFocusZoomActive = false
+                                                        val next = CompareSyncMath.applyPaneTransform(syncState, ComparePane.BOTTOM, norm)
+                                                        val shouldPushPeer = syncState.isLocked
+                                                        syncState = next
+                                                        if (shouldPushPeer) {
+                                                            topExternalVersion += 1
+                                                        }
+                                                    }
+                                                },
+                                                onAspectRatioResolved = { ratio ->
+                                                    resolvedAspectMap[slotPhoto.key] = ratio
+                                                    if (isTarget) {
+                                                        fallbackBottomAspect = ratio
+                                                        if (abs(ratio - bottomAspect) > 0.01f) {
+                                                            onUpdatePhotoAspect(slotPhoto.key, ratio)
+                                                        }
+                                                    }
+                                                },
+                                                onFirstFrameReady = {
+                                                    slotReadyKey[slotIdx] = slotPhoto.key
+                                                },
+                                                onSingleTap = {
+                                                    chromeRevealToken += 1
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .zIndex(if (isIncoming) 1f else 0f)
+                                                    .graphicsLayer {
+                                                        alpha = when {
+                                                            isIncoming -> if (isBottomCrossfading) stepP else 0f
+                                                            isOutgoing && isBottomCrossfading -> (1f - stepP * stepP).coerceIn(0f, 1f)
+                                                            else -> 1f
+                                                        }
+                                                    }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Lower Frameless Scheme B Telemetry Strip (permanently mounted, glides with chromeAlpha)
+                            CompareFramelessTelemetryStrip(
+                                slotLabel = "B",
+                                isPrimarySlot = false,
+                                photo = bottomPhoto,
+                                exif = bottomExif,
+                                peerExif = topExif,
+                                isMetadataLoaded = isBottomMetaLoaded,
+                                enableRatingTools = enableRatingTools,
+                                showFlagActions = showCompareFlagActions,
+                                onSetRating = { stars -> onSetRating(bottomPhoto, stars) },
+                                onToggleFlag = { flag -> onToggleFlag(bottomPhoto, flag) },
+                                modifier = Modifier
+                                    .padding(start = 12.dp, end = 12.dp, top = 7.dp)
+                                    .graphicsLayer { alpha = chromeAlpha }
                             )
                         }
                     }
-
-                    // Lower Frameless Scheme B Telemetry Strip (permanently mounted, glides with chromeAlpha)
-                    CompareFramelessTelemetryStrip(
-                        slotLabel = "B",
-                        isPrimarySlot = false,
-                        photo = bottomPhoto,
-                        exif = bottomExif,
-                        peerExif = topExif,
-                        enableRatingTools = enableRatingTools,
-                        showFlagActions = showCompareFlagActions,
-                        onSetRating = { stars -> onSetRating(bottomPhoto, stars) },
-                        onToggleFlag = { flag -> onToggleFlag(bottomPhoto, flag) },
-                        modifier = Modifier
-                            .padding(start = 12.dp, end = 12.dp, top = 7.dp)
-                            .graphicsLayer { alpha = chromeAlpha }
-                    )
                 }
             }
 
@@ -1072,8 +1230,8 @@ internal fun ComparePhotoOverlay(
                         isFocusZoomActive = false
                         syncState = CompareSyncState(isLocked = syncState.isLocked)
                     } else {
-                        val topFp = photoMetadataMap[topPhoto.key]?.focusPoint
-                        val bottomFp = photoMetadataMap[bottomPhoto.key]?.focusPoint
+                        val topFp = topMeta?.focusPoint
+                        val bottomFp = bottomMeta?.focusPoint
                         isFocusZoomActive = true
                         syncState = CompareSyncMath.zoomToFocusPoints(
                             state = syncState,
@@ -1094,27 +1252,29 @@ internal fun ComparePhotoOverlay(
                 },
                 onPrevBottom = {
                     if (isSwapping) return@CompareSplitBottomDock
-                    pendingOutgoingBottom = bottomPhoto
                     onStepBottomPhoto(-1)
                 },
                 onSwap = {
                     if (isSwapping) return@CompareSplitBottomDock
+                    val nextBottom = topPhoto
                     isSwapping = true
-                    pendingOutgoingBottom = null
-                    outgoingBottomPhoto = null
-                    swapIconFlipCount += 1
-                    scope.launch {
-                        // Slide first (0f -> 1f), then commit ViewModel swap so frame 0 NEVER flashes out of sync
-                        swapAnim.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = 270, easing = CompareEmphasizedDecelerate)
-                        )
-                        onSwapPhotos()
+                    swapTargetPair = bottomPhoto.key to topPhoto.key
+                    swapAnimStarted = false
+                    isBottomCrossfading = false
+                    if (activeBottomSlot == 0) {
+                        bottomSlot0 = nextBottom
+                        bottomSlot1 = null
+                    } else {
+                        bottomSlot1 = nextBottom
+                        bottomSlot0 = null
                     }
+                    slotReadyKey.remove(activeBottomSlot)
+                    swapIconFlipCount += 1
+                    // Commit data immediately, then FLIP spring 1f -> 0f into place (zero snapback or blank frame)
+                    onSwapPhotos()
                 },
                 onNextBottom = {
                     if (isSwapping) return@CompareSplitBottomDock
-                    pendingOutgoingBottom = bottomPhoto
                     onStepBottomPhoto(+1)
                 },
                 modifier = Modifier
@@ -1227,6 +1387,7 @@ private fun CompareFramelessTelemetryStrip(
     photo: SdPhoto,
     exif: CompareExifFields,
     peerExif: CompareExifFields,
+    isMetadataLoaded: Boolean,
     enableRatingTools: Boolean,
     showFlagActions: Boolean,
     onSetRating: (Int) -> Unit,
@@ -1265,24 +1426,15 @@ private fun CompareFramelessTelemetryStrip(
                         )
                     }
                 }
-                AnimatedContent(
-                    targetState = stripExtension(photo.name),
-                    transitionSpec = {
-                        fadeIn(tween(150, easing = CompareEmphasizedDecelerate)) togetherWith
-                            fadeOut(tween(110, easing = CompareEmphasizedAccelerate))
-                    },
-                    label = "compareFilenameCrossfade"
-                ) { displayName ->
-                    Text(
-                        text = displayName,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFFEDF1F7),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                Text(
+                    text = stripExtension(photo.name),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFEDF1F7),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (enableRatingTools) {
@@ -1310,7 +1462,7 @@ private fun CompareFramelessTelemetryStrip(
                             ) {
                                 Icon(
                                     imageVector = if (active) Icons.Rounded.Star else Icons.Rounded.StarOutline,
-                                    contentDescription = "评分 ${star} 星",
+                                    contentDescription = stringResource(R.string.compare_rate_star_cd, star),
                                     tint = if (active) CompareStarGold else Color.White.copy(alpha = 0.28f),
                                     modifier = Modifier.size(19.dp)
                                 )
@@ -1363,7 +1515,7 @@ private fun CompareFramelessTelemetryStrip(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Rounded.Block,
-                                        contentDescription = "弃用",
+                                        contentDescription = stringResource(R.string.preview_flag_reject_cd),
                                         tint = rejectTint,
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -1381,7 +1533,7 @@ private fun CompareFramelessTelemetryStrip(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Rounded.Flag,
-                                        contentDescription = "选取",
+                                        contentDescription = stringResource(R.string.preview_flag_pick_cd),
                                         tint = pickTint,
                                         modifier = Modifier.size(14.dp)
                                     )
@@ -1423,6 +1575,13 @@ private fun CompareFramelessTelemetryStrip(
                         )
                     }
                 }
+            } else if (!isMetadataLoaded) {
+                Text(
+                    text = " ",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    maxLines = 1
+                )
             } else {
                 Text(
                     text = formatComparePhotoSize(photo.sizeBytes),
@@ -1560,7 +1719,7 @@ private fun CompareSplitBottomDock(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = if (isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                            contentDescription = if (isLocked) "已锁定同步缩放，点击解锁单边微调" else "单边微调中，点击重新锁定",
+                            contentDescription = if (isLocked) stringResource(R.string.compare_lock_cd) else stringResource(R.string.compare_unlock_cd),
                             tint = lockFg,
                             modifier = Modifier.size(17.dp)
                         )
@@ -1578,7 +1737,7 @@ private fun CompareSplitBottomDock(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.CenterFocusStrong,
-                            contentDescription = if (isFocusZoomActive) "复位全图" else "双图分别放大到各自对焦点",
+                            contentDescription = if (isFocusZoomActive) stringResource(R.string.compare_reset_zoom_cd) else stringResource(R.string.compare_focus_zoom_cd),
                             tint = focusZoomFg,
                             modifier = Modifier.size(17.dp)
                         )
@@ -1610,7 +1769,7 @@ private fun CompareSplitBottomDock(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.ChevronLeft,
-                            contentDescription = "上一张候选图",
+                            contentDescription = stringResource(R.string.compare_prev_cd),
                             tint = if (canStepCandidate) Color(0xFFE6EBF2) else Color.White.copy(alpha = 0.25f),
                             modifier = Modifier.size(21.dp)
                         )
@@ -1628,7 +1787,7 @@ private fun CompareSplitBottomDock(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.SwapVert,
-                            contentDescription = "互换图 A 与图 B",
+                            contentDescription = stringResource(R.string.compare_swap_cd),
                             tint = CompareAccentBlue,
                             modifier = Modifier
                                 .size(19.dp)
@@ -1648,7 +1807,7 @@ private fun CompareSplitBottomDock(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.ChevronRight,
-                            contentDescription = "下一张候选图",
+                            contentDescription = stringResource(R.string.compare_next_cd),
                             tint = if (canStepCandidate) Color(0xFFE6EBF2) else Color.White.copy(alpha = 0.25f),
                             modifier = Modifier.size(21.dp)
                         )
@@ -1680,6 +1839,7 @@ private fun ComparePhotoPane(
     onOriginalFailed: (String) -> Unit,
     onLocalTransformChanged: (NormalizedTransform) -> Unit,
     onAspectRatioResolved: (Float) -> Unit,
+    onFirstFrameReady: (() -> Unit)? = null,
     onSingleTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1707,7 +1867,8 @@ private fun ComparePhotoPane(
             syncTransformVersion = syncTransformVersion,
             animateExternalSync = animateExternalSync,
             onLocalTransformChanged = onLocalTransformChanged,
-            onAspectRatioResolved = onAspectRatioResolved
+            onAspectRatioResolved = onAspectRatioResolved,
+            onFirstFrameReady = onFirstFrameReady
         )
 
         // Gentle non-destructive animated dim cue when the photo is flagged as Rejected

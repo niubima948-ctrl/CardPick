@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp as lerpFloat
@@ -156,73 +157,103 @@ internal fun FocusPointOverlay(
     isZoomed: Boolean,
     suppressOverlay: Boolean,
     chromeRevealToken: Int,
-    projectedBox: ProjectedFocusBox?,
-    onOverlayAlphaChanged: (Float) -> Unit,
+    projectedBoxProvider: () -> ProjectedFocusBox?,
+    overlayAlphaRef: FloatArray,
     modifier: Modifier = Modifier
 ) {
     val alphaAnim = remember(photoKey) { Animatable(0f) }
+    val entryBreathInProgress = remember(photoKey) { BooleanArray(1) }
 
     // Primary visibility driver for OFF / ALWAYS / BREATHING entry
+    // Writes to non-snapshot overlayAlphaRef so parent ZoomablePhotoPage NEVER recomposes during breathing.
     LaunchedEffect(photoKey, focusPoint, mode, isActivePage, isZoomed, suppressOverlay) {
         if (focusPoint == null || mode == FocusPointDisplayMode.OFF || !isActivePage || isZoomed || suppressOverlay) {
+            entryBreathInProgress[0] = false
             if (alphaAnim.value > 0.001f) {
                 alphaAnim.animateTo(0f, tween(durationMillis = 160, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
+                    overlayAlphaRef[0] = value
                 }
             } else {
-                onOverlayAlphaChanged(0f)
+                overlayAlphaRef[0] = 0f
             }
             return@LaunchedEffect
         }
 
         when (mode) {
             FocusPointDisplayMode.OFF -> {
+                entryBreathInProgress[0] = false
                 alphaAnim.snapTo(0f)
-                onOverlayAlphaChanged(0f)
+                overlayAlphaRef[0] = 0f
             }
             FocusPointDisplayMode.ALWAYS -> {
+                entryBreathInProgress[0] = false
                 alphaAnim.animateTo(0.90f, tween(durationMillis = 220, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
+                    overlayAlphaRef[0] = value
                 }
             }
             FocusPointDisplayMode.BREATHING -> {
-                // Soft dual-breath highlight on entry, then fade cleanly out
-                alphaAnim.animateTo(0.94f, tween(durationMillis = 260, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
-                }
-                alphaAnim.animateTo(0.40f, tween(durationMillis = 320, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
-                }
-                alphaAnim.animateTo(0.88f, tween(durationMillis = 300, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
-                }
-                alphaAnim.animateTo(0f, tween(durationMillis = 520, easing = FocusBreathEaseInOut)) {
-                    onOverlayAlphaChanged(value)
+                entryBreathInProgress[0] = true
+                try {
+                    // Soft dual-breath highlight on entry, then fade cleanly out
+                    alphaAnim.animateTo(0.94f, tween(durationMillis = 260, easing = FocusBreathEaseInOut)) {
+                        overlayAlphaRef[0] = value
+                    }
+                    alphaAnim.animateTo(0.40f, tween(durationMillis = 320, easing = FocusBreathEaseInOut)) {
+                        overlayAlphaRef[0] = value
+                    }
+                    alphaAnim.animateTo(0.88f, tween(durationMillis = 300, easing = FocusBreathEaseInOut)) {
+                        overlayAlphaRef[0] = value
+                    }
+                    alphaAnim.animateTo(0f, tween(durationMillis = 520, easing = FocusBreathEaseInOut)) {
+                        overlayAlphaRef[0] = value
+                    }
+                } finally {
+                    entryBreathInProgress[0] = false
                 }
             }
         }
     }
 
-    // Gentle single-breath cue when toolbar is revealed in BREATHING mode
+    // Gentle single-breath cue when toolbar is revealed in BREATHING mode (never fights entry dual-breath)
     LaunchedEffect(chromeRevealToken) {
         if (chromeRevealToken <= 0) return@LaunchedEffect
+        if (entryBreathInProgress[0]) return@LaunchedEffect
         if (focusPoint == null || mode != FocusPointDisplayMode.BREATHING || !isActivePage || isZoomed || suppressOverlay) {
             return@LaunchedEffect
         }
         alphaAnim.animateTo(0.86f, tween(durationMillis = 220, easing = FocusBreathEaseInOut)) {
-            onOverlayAlphaChanged(value)
+            overlayAlphaRef[0] = value
         }
         alphaAnim.animateTo(0f, tween(durationMillis = 640, easing = FocusBreathEaseInOut)) {
-            onOverlayAlphaChanged(value)
+            overlayAlphaRef[0] = value
         }
     }
 
-    val curAlpha = alphaAnim.value.coerceIn(0f, 1f)
-    if (curAlpha <= 0.005f || projectedBox == null || focusPoint == null) return
+    if (focusPoint == null || mode == FocusPointDisplayMode.OFF) return
 
+    val density = LocalDensity.current
     val cornerPath = remember { Path() }
+    val mainStroke = remember(density) {
+        Stroke(
+            width = with(density) { 1.75.dp.toPx() },
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round
+        )
+    }
+    val shadowStroke = remember(density) {
+        Stroke(
+            width = with(density) { 3.3.dp.toPx() },
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round
+        )
+    }
 
+    // All animated alpha + projected focus box reads happen inside the draw phase -> 0 recompositions
     Canvas(modifier = modifier.fillMaxSize()) {
+        val curAlpha = alphaAnim.value.coerceIn(0f, 1f)
+        if (curAlpha <= 0.005f) return@Canvas
+        val projectedBox = projectedBoxProvider() ?: return@Canvas
+
         val boxW = projectedBox.widthPx
         val boxH = projectedBox.heightPx
         val halfW = boxW / 2f
@@ -242,17 +273,6 @@ internal fun FocusPointOverlay(
             Color(0xFFF5F8FF).copy(alpha = curAlpha)
         }
         val shadowColor = Color.Black.copy(alpha = curAlpha * 0.42f)
-
-        val mainStroke = Stroke(
-            width = 1.75.dp.toPx(),
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round
-        )
-        val shadowStroke = Stroke(
-            width = 3.3.dp.toPx(),
-            cap = StrokeCap.Round,
-            join = StrokeJoin.Round
-        )
 
         cornerPath.reset()
         // Top-left rounded arc

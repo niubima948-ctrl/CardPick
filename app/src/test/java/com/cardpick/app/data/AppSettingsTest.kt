@@ -17,6 +17,16 @@ class AppSettingsTest {
         assertFalse(defaults.autoAdvanceAfterRating)
         assertFalse(defaults.enableUsbDirectDrive)
         assertEquals(UsbDirectWriteMode.ALL_VERIFIED, defaults.usbDirectWriteMode)
+        assertEquals(WatermarkLookNameLanguage.ENGLISH, defaults.watermarkLookNameLanguage)
+        assertTrue(defaults.autoCheckAppUpdates)
+    }
+
+    @Test
+    fun `watermarkLookNameLanguage defaults to ENGLISH and parses valid ids`() {
+        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId(null))
+        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId("unknown"))
+        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId("english"))
+        assertEquals(WatermarkLookNameLanguage.CHINESE, WatermarkLookNameLanguage.fromId("chinese"))
     }
 
     @Test

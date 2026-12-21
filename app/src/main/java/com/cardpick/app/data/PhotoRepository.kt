@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import androidx.annotation.VisibleForTesting
 
 import android.content.ContentValues
@@ -18,6 +20,7 @@ import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -460,6 +463,7 @@ class PhotoRepository(private val context: Context) {
                 val relatedByStem = HashMap<String, MutableList<RelatedFile>>()
 
                 for (child in children) {
+                    if (Thread.currentThread().isInterrupted) throw CancellationException()
                     val name = child.name
                     if (name.startsWith(".") || FatFsAtomicOperations.isInternalArtifactName(name)) continue
                     session.registerNode(child)
@@ -730,7 +734,12 @@ class PhotoRepository(private val context: Context) {
                 return@withHighPriorityOtg
             }
 
-            val card = handoffToSystemMountForWrite()
+            val card = try {
+                handoffToSystemMountForWrite()
+            } catch (t: Throwable) {
+                withContext(NonCancellable) { reclaimDirectAfterWrite() }
+                throw t
+            }
             try {
                 if (card == null) {
                     failCount = rated.size
@@ -756,7 +765,7 @@ class PhotoRepository(private val context: Context) {
                     }
                 }
             } finally {
-                reclaimDirectAfterWrite()
+                withContext(NonCancellable) { reclaimDirectAfterWrite() }
             }
         }
         if (succeededKeys.isNotEmpty()) {
@@ -1015,8 +1024,8 @@ class PhotoRepository(private val context: Context) {
                 return@withHighPriorityOtg
             }
 
-            val card = handoffToSystemMountForWrite()
             try {
+                val card = handoffToSystemMountForWrite()
                 if (card == null) {
                     xmpFailCount = effectiveXmpPhotos.size
                     failedPhotos = deletePhotos.size
@@ -1095,7 +1104,7 @@ class PhotoRepository(private val context: Context) {
                     }
                 }
             } finally {
-                reclaimDirectAfterWrite()
+                withContext(NonCancellable) { reclaimDirectAfterWrite() }
             }
         }
 
@@ -1192,7 +1201,7 @@ class PhotoRepository(private val context: Context) {
         return null
     }
 
-    internal suspend fun reclaimDirectAfterWrite() {
+    internal suspend fun reclaimDirectAfterWrite() = withContext(NonCancellable) {
         try {
             // Brief settle wait using StorageVolumeCallback (wakes early on unmount, short 180ms cap)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1269,7 +1278,9 @@ class PhotoRepository(private val context: Context) {
                     )
                 }
 
+            val scanCtx = currentCoroutineContext()
             fun walk(dir: File, depth: Int) {
+                scanCtx.ensureActive()
                 if (depth > 4) return
                 val children = dir.listFiles() ?: return
 
@@ -1278,6 +1289,7 @@ class PhotoRepository(private val context: Context) {
                 val relatedByStem = HashMap<String, MutableList<RelatedFile>>()
 
                 for (child in children) {
+                    scanCtx.ensureActive()
                     val name = child.name
                     if (name.startsWith(".")) continue
                     if (child.isDirectory) {
@@ -1382,7 +1394,9 @@ class PhotoRepository(private val context: Context) {
                     emptyList()
                 }
 
+                val scanCtxFast = currentCoroutineContext()
                 fun walkFast(dirDocId: String, dirUri: Uri, preloadedChildren: List<SafChildEntry>?, depth: Int) {
+                    scanCtxFast.ensureActive()
                     if (depth > 3 || fastSubdirFailed) return
                     val children = preloadedChildren ?: querySafChildrenFast(treeUri, dirDocId) ?: run {
                         fastSubdirFailed = true
@@ -1393,6 +1407,7 @@ class PhotoRepository(private val context: Context) {
                     val relatedByStem = HashMap<String, MutableList<RelatedFile>>()
 
                     for (child in children) {
+                        scanCtxFast.ensureActive()
                         if (child.name.startsWith(".")) continue
                         if (child.isDirectory) {
                             if (depth == 0 && child.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
@@ -1472,7 +1487,9 @@ class PhotoRepository(private val context: Context) {
                     )
                 }
 
+            val scanCtxDoc = currentCoroutineContext()
             fun walk(dir: DocumentFile, depth: Int) {
+                scanCtxDoc.ensureActive()
                 if (depth > 3) return
                 val children = dir.listFiles()
 
@@ -1481,6 +1498,7 @@ class PhotoRepository(private val context: Context) {
                 val relatedByStem = HashMap<String, MutableList<RelatedFile>>()
 
                 for (child in children) {
+                    scanCtxDoc.ensureActive()
                     val name = child.name ?: continue
                     if (name.startsWith(".")) continue
                     if (child.isDirectory) {
@@ -1882,8 +1900,8 @@ class PhotoRepository(private val context: Context) {
                     return@withHighPriorityOtg
                 }
 
-                val card = handoffToSystemMountForWrite()
                 try {
+                    val card = handoffToSystemMountForWrite()
                     if (card == null) {
                         failedPhotos = photos.size
                     } else {
@@ -1940,7 +1958,7 @@ class PhotoRepository(private val context: Context) {
                         }
                     }
                 } finally {
-                    reclaimDirectAfterWrite()
+                    withContext(NonCancellable) { reclaimDirectAfterWrite() }
                 }
             } else {
                 photos.forEachIndexed { index, photo ->
@@ -2270,16 +2288,17 @@ fun groupPhotosByDate(photos: List<SdPhoto>): List<PhotoDateGroup> {
     if (photos.isEmpty()) return emptyList()
     val today = LocalDate.now()
     val yesterday = today.minusDays(1)
-    val sameYearFmt = DateTimeFormatter.ofPattern("M月d日")
-    val fullFmt = DateTimeFormatter.ofPattern("yyyy年M月d日")
+    val isZh = AppStrings.isZh()
+    val sameYearFmt = if (isZh) DateTimeFormatter.ofPattern("M月d日") else DateTimeFormatter.ofPattern("MMM d", java.util.Locale.ENGLISH)
+    val fullFmt = if (isZh) DateTimeFormatter.ofPattern("yyyy年M月d日") else DateTimeFormatter.ofPattern("MMM d, yyyy", java.util.Locale.ENGLISH)
 
     return photos.groupBy { it.localDate }
         .entries
         .sortedByDescending { it.key }
         .map { (date, list) ->
             val label = when {
-                date == today -> "今天"
-                date == yesterday -> "昨天"
+                date == today -> AppStrings.get(R.string.common_today, "今天")
+                date == yesterday -> AppStrings.get(R.string.common_yesterday, "昨天")
                 date.year == today.year -> date.format(sameYearFmt)
                 else -> date.format(fullFmt)
             }

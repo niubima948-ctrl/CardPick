@@ -1,6 +1,7 @@
 package com.cardpick.app.data
 
 import android.content.Context
+import com.cardpick.app.R
 import android.net.Uri
 import android.os.Environment
 import androidx.documentfile.provider.DocumentFile
@@ -128,7 +129,7 @@ class A7cAssetLibraryStore(private val context: Context) {
             isUsingCustomSaf = false,
             displayPath = "Documents/CardPick/$normalizedDir/",
             items = emptyList(),
-            statusHint = "请选择或绑定手机本地素材目录（推荐 Documents/CardPick/），即可多选批量写入 SD 卡"
+            statusHint = AppStrings.get(R.string.asset_lib_hint_bind, "请选择或绑定手机本地素材目录（推荐 Documents/CardPick/），即可多选批量写入 SD 卡")
         )
     }
 
@@ -193,7 +194,7 @@ class A7cAssetLibraryStore(private val context: Context) {
             displayPath = "Documents/CardPick/$normalizedDir/",
             items = items,
             statusHint = if (items.isEmpty()) {
-                "将 .bin 放入手机 Documents/CardPick/$normalizedDir/ 后点刷新即可批量导入"
+                AppStrings.get(R.string.asset_lib_hint_put, "将 .bin 放入手机 Documents/CardPick/%1\$s/ 后点刷新即可批量导入", normalizedDir)
             } else {
                 ""
             }
@@ -201,7 +202,7 @@ class A7cAssetLibraryStore(private val context: Context) {
     }
 
     private fun scanSafLibrary(rootDoc: DocumentFile, normalizedDir: String): AssetLibraryScanResult {
-        val rootName = rootDoc.name.orEmpty().ifBlank { "素材库" }
+        val rootName = rootDoc.name.orEmpty().ifBlank { AppStrings.get(R.string.plugin_btn_library, "素材库") }
         val children = rootDoc.listFiles()
 
         // Prefer matching ZVC/ or SOUNDS/ subfolder; create automatically if user chose a CardPick root
@@ -258,7 +259,7 @@ class A7cAssetLibraryStore(private val context: Context) {
             displayPath = displayPath,
             items = items,
             statusHint = if (items.isEmpty()) {
-                "当前目录 $displayPath 下暂无 .bin 文件"
+                AppStrings.get(R.string.asset_lib_hint_empty, "当前目录 %1\$s 下暂无 .bin 文件", displayPath)
             } else {
                 ""
             }
@@ -273,25 +274,25 @@ class A7cAssetLibraryStore(private val context: Context) {
         return if (targetDirName == A7cPluginProtocol.ZVC_DIR) {
             when {
                 sizeBytes < A7cPluginProtocol.MIN_ZVC_BYTES ->
-                    false to "文件过小（需 >= ${A7cPluginProtocol.MIN_ZVC_BYTES} B）"
+                    false to AppStrings.get(R.string.asset_lib_err_small, "文件过小")
                 sizeBytes > A7cPluginProtocol.MAX_ZVC_BYTES ->
-                    false to "超过 512 KB 限制"
+                    false to AppStrings.get(R.string.asset_lib_err_512k, "超过 512 KB 限制")
                 else -> {
                     val hdr = readHeader8()
                     if (hdr != null && A7cPluginProtocol.hasZvLook01Magic(hdr)) {
                         true to "ZVLOOK01"
                     } else {
-                        false to "缺少 ZVLOOK01 文件头"
+                        false to AppStrings.get(R.string.asset_lib_err_header, "缺少 ZVLOOK01 文件头")
                     }
                 }
             }
         } else {
             when {
-                sizeBytes <= 0L -> false to "空文件"
+                sizeBytes <= 0L -> false to AppStrings.get(R.string.asset_lib_err_empty, "空文件")
                 sizeBytes > A7cPluginProtocol.MAX_SOUND_BYTES ->
-                    false to "超过 29,440 B 上限"
+                    false to AppStrings.get(R.string.asset_lib_err_sound_max, "超过体积上限")
                 sizeBytes % A7cPluginProtocol.SOUND_FRAME_BYTES != 0L ->
-                    false to "非 32 字节帧整数倍"
+                    false to AppStrings.get(R.string.asset_lib_err_sound_frame, "格式不正确")
                 else -> true to "24kHz ADPCM"
             }
         }

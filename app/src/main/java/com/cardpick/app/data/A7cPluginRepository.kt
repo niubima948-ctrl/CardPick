@@ -1,6 +1,8 @@
 package com.cardpick.app.data
 
 import android.content.Context
+import androidx.annotation.StringRes
+import com.cardpick.app.R
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -15,11 +17,13 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 
-enum class PluginAccessChannel(val label: String) {
-    NONE("未连接"),
-    USB_DIRECT("USB 直连"),
-    FILE_SYSTEM("系统挂载"),
-    SAF("目录授权")
+enum class PluginAccessChannel(@StringRes val labelRes: Int, private val fallbackLabel: String) {
+    NONE(R.string.plugin_channel_none, "未连接"),
+    USB_DIRECT(R.string.plugin_channel_usb_direct, "USB 直连"),
+    FILE_SYSTEM(R.string.plugin_channel_fs, "系统挂载"),
+    SAF(R.string.plugin_channel_saf, "目录授权");
+
+    val label: String get() = AppStrings.get(labelRes, fallbackLabel)
 }
 
 enum class PluginCardConnectionStatus {
@@ -111,6 +115,8 @@ object A7cPluginProtocol {
     const val MAX_SOUND_BYTES = 29_440 // 0x7300
 
     const val COLD_BOOT_HINT = "请插回相机并拔电池冷启动以生效"
+
+    fun coldBootHint(): String = AppStrings.get(R.string.plugin_cold_boot_hint, COLD_BOOT_HINT)
 
     val REQUIRED_UPPERCASE_DIRS: List<String> = listOf(CROP_DIR, SOUNDS_DIR, ZVC_DIR)
 
@@ -227,21 +233,21 @@ object A7cPluginProtocol {
      * - FNV-1a 32-bit digest of code section matches header `fnv1a_32`
      */
     fun validateSmodContent(bytes: ByteArray, fileName: String = ""): Result<SmodHeaderInfo> {
-        val label = if (fileName.isNotBlank()) "「$fileName」" else "该 .mod 文件"
+        val label = if (fileName.isNotBlank()) fileName else ".mod"
         if (bytes.size < MIN_MOD_BYTES) {
-            return Result.failure(IllegalArgumentException("$label 长度不足 68 字节，不是有效的 SMOD 插件"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_incomplete, "%1\$s 长度不足 68 字节，不是有效的 SMOD 插件", label)))
         }
         if (bytes.size > MAX_MOD_BYTES) {
-            return Result.failure(IllegalArgumentException("$label 体积超过 600 KiB 相机硬上限"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_too_large, "%1\$s 体积超过 600 KiB 相机硬上限", label)))
         }
         for (i in SMOD_MAGIC.indices) {
             if (bytes[i] != SMOD_MAGIC[i]) {
-                return Result.failure(IllegalArgumentException("$label 缺少 SMOD 文件头标识"))
+                return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_bad_header, "%1\$s 缺少 SMOD 文件头标识", label)))
             }
         }
         val version = readU32Le(bytes, 4)
         if (version != 1L && version != 2L) {
-            return Result.failure(IllegalArgumentException("$label SMOD 版本不受支持（仅支持 v1/v2）"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_bad_ver, "%1\$s SMOD 版本不受支持（仅支持 v1/v2）", label)))
         }
 
         val codeSize: Long
@@ -258,19 +264,19 @@ object A7cPluginProtocol {
         }
 
         if (codeSize <= 0L || codeSize % 4L != 0L) {
-            return Result.failure(IllegalArgumentException("$label 代码段长度异常（需 > 0 且为 4 字节整数倍）"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_bad_code, "%1\$s 代码段长度异常（需 > 0 且为 4 字节整数倍）", label)))
         }
         if (hookCount > MAX_SMOD_HOOK_COUNT.toLong()) {
-            return Result.failure(IllegalArgumentException("$label 钩子数量超限（$hookCount > $MAX_SMOD_HOOK_COUNT）"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_too_many_hooks, "%1\$s 钩子数量超限（上限 %2\$d）", label, MAX_SMOD_HOOK_COUNT)))
         }
         val codeOffset = MIN_MOD_BYTES.toLong() + hookCount * SMOD_HOOK_ENTRY_BYTES.toLong()
         val requiredSize = codeOffset + codeSize
         if (bytes.size.toLong() < requiredSize) {
-            return Result.failure(IllegalArgumentException("$label 文件被截断或损坏（实际 ${bytes.size} B < 头部声明 $requiredSize B）"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_truncated, "%1\$s 文件被截断或损坏", label)))
         }
         val computedFnv = computeFnv1a32(bytes, codeOffset.toInt(), codeSize.toInt())
         if (computedFnv != headerFnv) {
-            return Result.failure(IllegalArgumentException("$label 代码区 FNV-1a 校验失败，文件可能已损坏"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_bad_hash, "%1\$s 代码区 FNV-1a 校验失败，文件可能已损坏", label)))
         }
         return Result.success(
             SmodHeaderInfo(
@@ -306,14 +312,14 @@ object A7cPluginProtocol {
         val total = resulting.values.sum()
         if (count > MAX_MOD_COUNT) {
             return Result.failure(
-                IllegalArgumentException("写入后 mods/ 将达 $count 个文件，超过相机 $MAX_MOD_COUNT 个硬上限")
+                IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_count_limit, "写入后 mods/ 将达 %1\$d 个文件，超过相机 %2\$d 个硬上限", count, MAX_MOD_COUNT))
             )
         }
         if (total > MAX_MODS_TOTAL_BYTES) {
-            val kb = total / 1024.0
+            val kbStr = String.format(java.util.Locale.US, "%.1f", total / 1024.0)
             return Result.failure(
                 IllegalArgumentException(
-                    String.format("写入后 mods/ 总计 %.1f KiB，超过相机 600 KiB 硬上限", kb)
+                    AppStrings.get(R.string.plugin_val_mod_size_limit, "写入后 mods/ 总计 %1\$s KiB，超过相机 600 KiB 硬上限", kbStr)
                 )
             )
         }
@@ -321,29 +327,29 @@ object A7cPluginProtocol {
     }
 
     fun validateZvcBinContent(bytes: ByteArray, fileName: String = ""): Result<Unit> {
-        val label = if (fileName.isNotBlank()) "「$fileName」" else "该滤镜包"
+        val label = if (fileName.isNotBlank()) fileName else ".bin"
         if (bytes.size < MIN_ZVC_BYTES) {
-            return Result.failure(IllegalArgumentException("$label 过小（需 >= $MIN_ZVC_BYTES B）"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_zvc_small, "%1\$s 过小", label)))
         }
         if (bytes.size > MAX_ZVC_BYTES) {
-            return Result.failure(IllegalArgumentException("$label 超过 512 KiB 滤镜包上限"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_zvc_large, "%1\$s 超过 512 KiB 滤镜包上限", label)))
         }
         if (!hasZvLook01Magic(bytes)) {
-            return Result.failure(IllegalArgumentException("$label 缺少 ZVLOOK01 滤镜文件头"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_zvc_header, "%1\$s 缺少 ZVLOOK01 滤镜文件头", label)))
         }
         return Result.success(Unit)
     }
 
     fun validateSoundBinContent(bytes: ByteArray, fileName: String = ""): Result<Unit> {
-        val label = if (fileName.isNotBlank()) "「$fileName」" else "该快门音文件"
+        val label = if (fileName.isNotBlank()) fileName else ".bin"
         if (bytes.isEmpty()) {
-            return Result.failure(IllegalArgumentException("$label 为空文件"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_sound_empty, "%1\$s 为空文件", label)))
         }
         if (bytes.size > MAX_SOUND_BYTES) {
-            return Result.failure(IllegalArgumentException("$label 超过 ${MAX_SOUND_BYTES} B（0x7300）快门音上限"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_sound_large, "%1\$s 超过快门音上限", label)))
         }
         if (bytes.size % SOUND_FRAME_BYTES != 0) {
-            return Result.failure(IllegalArgumentException("$label 大小不是 32 字节帧的整数倍，不是有效的 24kHz ADPCM 音频"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_sound_format, "%1\$s 不是有效的 24kHz ADPCM 音频", label)))
         }
         return Result.success(Unit)
     }
@@ -366,14 +372,14 @@ object A7cPluginProtocol {
     fun validateModFileName(rawName: String): Result<String> {
         val trimmed = rawName.trim()
         if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("文件名不能为空"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_empty, "文件名不能为空")))
         }
         if (!trimmed.lowercase().endsWith(".mod")) {
-            return Result.failure(IllegalArgumentException("仅支持导入 .mod 插件文件"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_ext, "仅支持导入 .mod 插件文件")))
         }
         val stem = trimmed.dropLast(4)
         if (stem.isEmpty() || !isValidFatFileNameSegment(trimmed)) {
-            return Result.failure(IllegalArgumentException("文件名包含非法字符"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_illegal, "文件名包含非法字符")))
         }
         return Result.success(trimmed)
     }
@@ -381,14 +387,14 @@ object A7cPluginProtocol {
     fun validateBinImportFileName(rawName: String): Result<String> {
         val trimmed = rawName.trim()
         if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("文件名不能为空"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_empty, "文件名不能为空")))
         }
         if (!trimmed.lowercase().endsWith(".bin")) {
-            return Result.failure(IllegalArgumentException("仅支持导入 .bin 文件"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_bin_ext, "仅支持导入 .bin 文件")))
         }
         val stem = trimmed.dropLast(4)
         if (stem.isEmpty() || !isValidFatFileNameSegment(trimmed)) {
-            return Result.failure(IllegalArgumentException("文件名包含非法字符"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_illegal, "文件名包含非法字符")))
         }
         return Result.success(trimmed)
     }
@@ -405,7 +411,7 @@ object A7cPluginProtocol {
     ): Result<String> {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("请输入文件名"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_empty, "请输入文件名")))
         }
         val normalized = if (trimmed.lowercase().endsWith(".bin")) {
             trimmed.dropLast(4) + ".bin"
@@ -414,18 +420,18 @@ object A7cPluginProtocol {
         }
         val stem = normalized.dropLast(4).trim()
         if (stem.isEmpty()) {
-            return Result.failure(IllegalArgumentException("文件名不能为空"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_empty, "文件名不能为空")))
         }
         val finalName = "$stem.bin"
         if (!isValidFatFileNameSegment(finalName)) {
-            return Result.failure(IllegalArgumentException("文件名不能包含 \\ / : * ? \" < > | 等字符"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_illegal, "文件名包含非法字符")))
         }
         val conflict = existingNames.any { existing ->
             existing.equals(finalName, ignoreCase = true) &&
                 (currentName == null || !existing.equals(currentName, ignoreCase = true))
         }
         if (conflict) {
-            return Result.failure(IllegalArgumentException("已存在同名文件：$finalName"))
+            return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_name_duplicate, "已存在同名文件：%1\$s", finalName)))
         }
         return Result.success(finalName)
     }
@@ -498,17 +504,17 @@ class A7cPluginRepository(
             ) { tree ->
                 if (enableSafeMode) {
                     tree.writeRootEmptyFile(A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
-                    "已开启原厂安全模式（A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                    AppStrings.get(R.string.plugin_op_safe_enabled, "已开启原厂安全模式（A7C_OFF），%1\$s", A7cPluginProtocol.coldBootHint())
                 } else {
                     if (tree.rootFileExists(A7cPluginProtocol.SAFE_MODE_FLAG_FILE) &&
                         !tree.deleteRootFile(A7cPluginProtocol.SAFE_MODE_FLAG_FILE)
                     ) {
-                        throw IOException("无法删除 A7C_OFF，请检查 SD 卡写保护或写入权限")
+                        throw IOException(AppStrings.get(R.string.plugin_val_write_failed, "无法删除 A7C_OFF，请检查 SD 卡写保护或写入权限"))
                     }
                     if (tree.rootFileExists(A7cPluginProtocol.SAFE_MODE_FLAG_FILE)) {
-                        throw IOException("删除 A7C_OFF 后校验失败")
+                        throw IOException(AppStrings.get(R.string.plugin_val_write_failed, "删除 A7C_OFF 后校验失败"))
                     }
-                    "已恢复插件模式（已移除 A7C_OFF），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                    AppStrings.get(R.string.plugin_op_safe_disabled, "已恢复插件模式，%1\$s", A7cPluginProtocol.coldBootHint())
                 }
             }
         }
@@ -537,7 +543,7 @@ class A7cPluginRepository(
                         created.add("$dirName/")
                     }
                 }
-                if (created.isEmpty()) "目录已完整" else "已创建 ${created.joinToString("、")}"
+                if (created.isEmpty()) AppStrings.get(R.string.plugin_op_dirs_already_ok, "目录已完整") else AppStrings.get(R.string.plugin_op_dirs_created, "已创建 %1\$s", created.joinToString(if (AppStrings.isZh()) "、" else ", "))
             }
         }
     }
@@ -584,8 +590,8 @@ class A7cPluginRepository(
                 ).getOrThrow()
 
                 tree.writeFileStrict(modsDirName, validName, modBytes)
-                val prefix = if (existing != null) "已覆盖更新 $validName" else "已导入 $validName"
-                "$prefix，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                val prefix = if (existing != null) AppStrings.get(R.string.plugin_op_overwrote, "已更新 %1\$s", validName) else AppStrings.get(R.string.plugin_op_imported, "已导入 %1\$s", validName)
+                "$prefix. ${A7cPluginProtocol.coldBootHint()}"
             }
         }
     }
@@ -726,8 +732,8 @@ class A7cPluginRepository(
                     }
                 }
 
-                val cleanSuffix = if (removedCount > 0) "、清理 $removedCount 个旧模块" else ""
-                "已更新至 $tagLabel（写入 ${validated.size} 个 .mod$cleanSuffix），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                val cleanSuffix = if (removedCount > 0) AppStrings.get(R.string.plugin_op_cleaned_suffix, "、清理 %1\$d 个旧模块", removedCount) else ""
+                AppStrings.get(R.string.plugin_op_updated_release, "已更新至 %1\$s（写入 %2\$d 个 .mod%3\$s），%4\$s", tagLabel, validated.size, cleanSuffix, A7cPluginProtocol.coldBootHint())
             }
         }
     }
@@ -839,7 +845,7 @@ class A7cPluginRepository(
                 for ((_, bakName) in stagedExtras) {
                     tree.finalizeRemoveStagedMod(modsDirName, bakName)
                 }
-                "已回滚至上一版备份（恢复 ${validated.size} 个 .mod），${A7cPluginProtocol.COLD_BOOT_HINT}"
+                AppStrings.get(R.string.plugin_op_rolled_back, "已回滚至上一版备份（恢复 %1\$d 个 .mod），%2\$s", validated.size, A7cPluginProtocol.coldBootHint())
             }
         }
     }
@@ -855,7 +861,7 @@ class A7cPluginRepository(
         if (A7cPluginProtocol.isProtectedCoreMod(fileName)) {
             return@withContext PluginOperationResult(
                 success = false,
-                message = "「$fileName」为核心基础模块，受保护不允许删除"
+                message = AppStrings.get(R.string.plugin_core_protected_msg, "「%1\$s」为核心基础模块，不可删除", fileName)
             )
         }
         OtgThumbnailLoader.withHighPriorityOtg {
@@ -1036,8 +1042,8 @@ class A7cPluginRepository(
                 if (deleted == 0) {
                     throw IOException("未找到可删除的文件")
                 }
-                val label = if (deleted == 1) "已卸载 ${fileNames.first()}" else "已卸载 $deleted 个文件"
-                "$label，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                val label = if (deleted == 1) AppStrings.get(R.string.plugin_op_uninstalled_one, "已卸载 %1\$s", fileNames.first()) else AppStrings.get(R.string.plugin_op_uninstalled_many, "已卸载 %1\$d 个文件", deleted)
+                "$label. ${A7cPluginProtocol.coldBootHint()}"
             }
         }
     }
@@ -1061,7 +1067,7 @@ class A7cPluginRepository(
             return@withContext PluginOperationResult(false, err.message ?: "文件名无效")
         }
         if (normalizedNew == oldName) {
-            return@withContext PluginOperationResult(true, "文件名未变更")
+            return@withContext PluginOperationResult(true, AppStrings.get(R.string.plugin_op_name_unchanged, "文件名未变更"))
         }
         OtgThumbnailLoader.withHighPriorityOtg {
             executeWriteLocked(
@@ -1075,7 +1081,7 @@ class A7cPluginRepository(
                 val actualDir = tree.findDirCaseInsensitive(targetDirName)
                     ?: throw IOException("未找到目录 $targetDirName/")
                 tree.renameFile(actualDir, oldName, normalizedNew)
-                "已重命名为 $normalizedNew，${A7cPluginProtocol.COLD_BOOT_HINT}"
+                AppStrings.get(R.string.plugin_op_renamed, "已重命名为 %1\$s，%2\$s", normalizedNew, A7cPluginProtocol.coldBootHint())
             }
         }
     }
@@ -1112,12 +1118,12 @@ class A7cPluginRepository(
         targetDirName: String
     ): String {
         val core = when {
-            count == 1 && overwrittenCount > 0 -> "已覆盖更新 $targetDirName/$firstName"
-            count == 1 -> "已导入 $targetDirName/$firstName"
-            overwrittenCount > 0 -> "已写入 $count 个文件到 $targetDirName/（含覆盖 $overwrittenCount 个）"
-            else -> "已批量导入 $count 个文件到 $targetDirName/"
+            count == 1 && overwrittenCount > 0 -> AppStrings.get(R.string.plugin_op_asset_overwrote, "已更新 %1\$s/%2\$s", targetDirName, firstName)
+            count == 1 -> AppStrings.get(R.string.plugin_op_asset_imported, "已导入 %1\$s/%2\$s", targetDirName, firstName)
+            overwrittenCount > 0 -> AppStrings.get(R.string.plugin_op_asset_batch_overwrote, "已写入 %1\$d 个文件到 %2\$s/（含覆盖 %3\$d 个）", count, targetDirName, overwrittenCount)
+            else -> AppStrings.get(R.string.plugin_op_asset_batch_imported, "已批量导入 %1\$d 个文件到 %2\$s/", count, targetDirName)
         }
-        return "$core，${A7cPluginProtocol.COLD_BOOT_HINT}"
+        return "$core. ${A7cPluginProtocol.coldBootHint()}"
     }
 
     private fun inspectCardLocked(
@@ -1494,7 +1500,7 @@ class A7cPluginRepository(
         folderName: String,
         writeMode: UsbDirectWriteMode = UsbDirectWriteMode.HANDOFF_ONLY
     ): PluginOperationResult {
-        val suffix = if (appendColdBootHint) "，${A7cPluginProtocol.COLD_BOOT_HINT}" else ""
+        val suffix = if (appendColdBootHint) (if (AppStrings.isZh()) "，${A7cPluginProtocol.coldBootHint()}" else ". ${A7cPluginProtocol.coldBootHint()}") else ""
         return executeWriteLocked(
             isUsbDirectActive = isUsbDirectActive,
             autoDir = autoDir,
@@ -1509,9 +1515,9 @@ class A7cPluginRepository(
                 throw IOException("未找到文件 $fileName")
             }
             if (!tree.deleteFile(actualDir, fileName)) {
-                throw IOException("删除失败，请检查 SD 卡写保护或写入权限")
+                throw IOException(AppStrings.get(R.string.plugin_val_write_failed, "删除失败，请检查 SD 卡写保护或写入权限"))
             }
-            "已删除 $fileName$suffix"
+            AppStrings.get(R.string.plugin_op_deleted, "已删除 %1\$s%2\$s", fileName, suffix)
         }
     }
 
@@ -1937,9 +1943,9 @@ class A7cPluginRepository(
                     }
                     PluginOperationResult(success = true, message = msg)
                 } catch (wp: UsbWriteProtectedException) {
-                    PluginOperationResult(false, wp.message ?: "SD 卡已开启物理写保护开关")
+                    PluginOperationResult(false, wp.message ?: AppStrings.get(R.string.plugin_val_write_protect, "SD 卡处于写保护状态"))
                 } catch (e: Exception) {
-                    PluginOperationResult(false, e.message ?: "USB 直写 SD 卡失败")
+                    PluginOperationResult(false, e.message ?: AppStrings.get(R.string.plugin_val_write_failed, "写入 SD 卡失败"))
                 }
                 val refreshed = inspectCardLocked(
                     isUsbDirectActive = true,
@@ -1953,7 +1959,7 @@ class A7cPluginRepository(
             if (!photoRepository.hasAllFilesAccess()) {
                 return PluginOperationResult(
                     success = false,
-                    message = "USB 直驱交接写入需先开启「全部文件访问权限」，或在设置中开启直连校验直写"
+                    message = AppStrings.get(R.string.plugin_val_handoff_perm, "USB 直连写入需开启文件访问权限，或在设置中开启校验直写")
                 )
             }
             val card = photoRepository.handoffToSystemMountForWrite()
@@ -1961,14 +1967,14 @@ class A7cPluginRepository(
                 if (card == null) {
                     PluginOperationResult(
                         success = false,
-                        message = "安全交接系统挂载超时，请确认 SD 卡未开启写保护"
+                        message = AppStrings.get(R.string.plugin_val_handoff_timeout, "交接系统挂载超时，请检查 SD 卡写保护开关")
                     )
                 } else {
                     try {
                         val msg = action(JavaFileTreeMutator(card.rootDir))
                         PluginOperationResult(success = true, message = msg)
                     } catch (e: Exception) {
-                        PluginOperationResult(false, e.message ?: "写入 SD 卡失败")
+                        PluginOperationResult(false, e.message ?: AppStrings.get(R.string.plugin_val_write_failed, "写入 SD 卡失败"))
                     }
                 }
             } finally {
@@ -1990,7 +1996,7 @@ class A7cPluginRepository(
                 val msg = action(JavaFileTreeMutator(fileRoot))
                 PluginOperationResult(success = true, message = msg)
             } catch (e: Exception) {
-                PluginOperationResult(false, e.message ?: "写入 SD 卡失败")
+                PluginOperationResult(false, e.message ?: AppStrings.get(R.string.plugin_val_write_failed, "写入 SD 卡失败"))
             }
             val refreshed = inspectCardLocked(false, autoDir, treeUri, folderName)
             return result.copy(snapshot = refreshed)
@@ -2000,7 +2006,7 @@ class A7cPluginRepository(
         if (treeUri != null) {
             val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
             if (rootDoc == null || !rootDoc.exists() || !rootDoc.canWrite()) {
-                return PluginOperationResult(false, "当前目录无写入权限，请重新授权 SD 卡根目录")
+                return PluginOperationResult(false, AppStrings.get(R.string.plugin_val_no_write_perm, "当前目录无写入权限，请重新授权 SD 卡根目录"))
             }
             val safVolId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }
                 .getOrNull()
@@ -2009,13 +2015,13 @@ class A7cPluginRepository(
                 val msg = action(SafTreeMutator(rootDoc, safVolId))
                 PluginOperationResult(success = true, message = msg)
             } catch (e: Exception) {
-                PluginOperationResult(false, e.message ?: "写入 SD 卡失败")
+                PluginOperationResult(false, e.message ?: AppStrings.get(R.string.plugin_val_write_failed, "写入 SD 卡失败"))
             }
             val refreshed = inspectCardLocked(false, autoDir, treeUri, folderName)
             return result.copy(snapshot = refreshed)
         }
 
-        return PluginOperationResult(false, "未检测到可写入的 SD 卡")
+        return PluginOperationResult(false, AppStrings.get(R.string.plugin_val_no_writable_card, "未检测到可写入的 SD 卡"))
     }
 
     private fun readUriBytesBounded(uri: Uri, maxBytes: Int): Result<ByteArray> = runCatching {

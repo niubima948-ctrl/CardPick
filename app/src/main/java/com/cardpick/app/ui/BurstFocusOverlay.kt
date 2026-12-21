@@ -1,5 +1,7 @@
 package com.cardpick.app.ui
 
+import androidx.compose.ui.res.stringResource
+import com.cardpick.app.R
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -73,9 +75,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -142,14 +146,22 @@ internal fun BurstFocusOverlay(
     val openProgress = remember(group.groupId) { Animatable(if (skipOpenAnim) 1f else 0f) }
     var isClosing by remember(group.groupId) { mutableStateOf(false) }
     var predictiveBackProgress by remember(group.groupId) { mutableFloatStateOf(0f) }
+    var predictiveReboundJob by remember(group.groupId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var isComparePickingInBurst by remember(group.groupId) { mutableStateOf(false) }
     val pickedCompareKeys = remember(group.groupId) { mutableStateListOf<String>() }
     val cardTargetRects = remember(group.groupId) { mutableStateMapOf<String, Rect>() }
 
-    // Effective progress combines open/close animation with live predictive back gesture
-    val effectiveProgress = (openProgress.value * (1f - predictiveBackProgress * 0.45f)).coerceIn(0f, 1f)
-    LaunchedEffect(effectiveProgress) {
-        onProgressChanged(effectiveProgress)
+    // Effective progress combines open/close animation with live predictive back gesture.
+    // Stream to parent via snapshotFlow instead of restarting LaunchedEffect every frame.
+    LaunchedEffect(group.groupId) {
+        snapshotFlow {
+            (openProgress.value * (1f - predictiveBackProgress * 0.45f)).coerceIn(0f, 1f)
+        }.collect { p ->
+            onProgressChanged(p)
+        }
+    }
+    val effectiveProgressProvider: () -> Float = {
+        (openProgress.value * (1f - predictiveBackProgress * 0.45f)).coerceIn(0f, 1f)
     }
 
     LaunchedEffect(group.groupId) {
@@ -164,6 +176,8 @@ internal fun BurstFocusOverlay(
     fun triggerSmoothDismiss(fromPredictive: Boolean = false) {
         if (isClosing) return
         isClosing = true
+        predictiveReboundJob?.cancel()
+        predictiveReboundJob = null
         // Read live state values directly (avoid stale recomposition-captured `effectiveProgress` inside PredictiveBackHandler)
         val liveProgress = (openProgress.value * (1f - predictiveBackProgress * 0.45f)).coerceIn(0f, 1f)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -185,6 +199,8 @@ internal fun BurstFocusOverlay(
 
     // Keep enabled = backHandlerEnabled while mounted (never tie to !isClosing so committing back never self-cancels)
     PredictiveBackHandler(enabled = backHandlerEnabled) { progressFlow ->
+        predictiveReboundJob?.cancel()
+        predictiveReboundJob = null
         try {
             progressFlow.collect { backEvent ->
                 if (!isClosing) {
@@ -202,15 +218,17 @@ internal fun BurstFocusOverlay(
         } catch (_: CancellationException) {
             if (!isClosing) {
                 val startP = predictiveBackProgress
-                val rebound = Animatable(startP)
-                rebound.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                ) {
-                    predictiveBackProgress = value
+                predictiveReboundJob = scope.launch {
+                    val rebound = Animatable(startP)
+                    rebound.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMedium
+                        )
+                    ) {
+                        predictiveBackProgress = value
+                    }
                 }
             }
         }
@@ -243,7 +261,12 @@ internal fun BurstFocusOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.86f * effectiveProgress))
+            .drawBehind {
+                drawRect(
+                    color = Color.Black,
+                    alpha = (0.86f * effectiveProgressProvider()).coerceIn(0f, 1f)
+                )
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -270,8 +293,9 @@ internal fun BurstFocusOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .graphicsLayer {
-                        alpha = ((effectiveProgress - 0.15f) / 0.85f).coerceIn(0f, 1f)
-                        translationY = lerp(-18f, 0f, effectiveProgress)
+                        val ep = effectiveProgressProvider()
+                        alpha = ((ep - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                        translationY = lerp(-18f, 0f, ep)
                     }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -300,7 +324,7 @@ internal fun BurstFocusOverlay(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "连拍 · ${group.size} 张",
+                                text = stringResource(R.string.burst_header_title, group.size),
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
@@ -309,7 +333,7 @@ internal fun BurstFocusOverlay(
                     }
 
                     AnimatedVisibility(
-                        visible = isRefiningOriginal,
+                        visible = autoScoringEnabled && isRefiningOriginal,
                         enter = fadeIn(tween(200)),
                         exit = fadeOut(tween(180))
                     ) {
@@ -329,7 +353,7 @@ internal fun BurstFocusOverlay(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                                 Text(
-                                    text = "1:1 眼部精算中",
+                                    text = stringResource(R.string.burst_analyzing_eyes),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     fontWeight = FontWeight.Medium
@@ -348,7 +372,7 @@ internal fun BurstFocusOverlay(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "收起连拍"
+                        contentDescription = stringResource(R.string.burst_collapse_cd)
                     )
                 }
             }
@@ -368,9 +392,9 @@ internal fun BurstFocusOverlay(
                 ) {
                     Text(
                         text = when (pickedCompareKeys.size) {
-                            0 -> "点选 2 张对比"
-                            1 -> "已选图 A，再选 1 张"
-                            else -> "已选 2 张"
+                            0 -> stringResource(R.string.burst_pick_2_hint)
+                            1 -> stringResource(R.string.burst_pick_2_one_selected)
+                            else -> stringResource(R.string.burst_pick_2_done)
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -402,14 +426,8 @@ internal fun BurstFocusOverlay(
                         val isSelected = photo.key in selectedKeys
                         val comparePickSlot = pickedCompareKeys.indexOf(photo.key) // -1, 0 (A), 1 (B)
 
-                        // Staggered sequential fly-out progress per card (smoothly reversed on close)
+                        // Staggered sequential fly-out progress per card (deferred to graphicsLayer)
                         val staggerFraction = (index.coerceAtMost(7) * 0.055f)
-                        val cardT = if (staggerFraction <= 0.001f) {
-                            effectiveProgress
-                        } else {
-                            ((effectiveProgress - staggerFraction) / (1f - staggerFraction)).coerceIn(0f, 1f)
-                        }
-
                         val targetRect = cardTargetRects[photo.key]
                         val srcCenterX = sourceRect?.center?.x ?: (rootSize.width * 0.5f)
                         val srcCenterY = sourceRect?.center?.y ?: (rootSize.height * 0.5f)
@@ -434,9 +452,12 @@ internal fun BurstFocusOverlay(
                             thumbLoader = thumbLoader,
                             isInspection = isInspection,
                             onBoundsMeasured = { rawRect ->
-                                val rect = rawRect.translate(-rootOffset.x, -rootOffset.y)
-                                cardTargetRects[photo.key] = rect
-                                onPhotoBoundsChanged(photo.key, rect)
+                                // Only record settled target bounds (or initial unmeasured slot) to avoid feedback drift during fly-out
+                                if (effectiveProgressProvider() >= 0.99f || !cardTargetRects.containsKey(photo.key)) {
+                                    val rect = rawRect.translate(-rootOffset.x, -rootOffset.y)
+                                    cardTargetRects[photo.key] = rect
+                                    onPhotoBoundsChanged(photo.key, rect)
+                                }
                             },
                             onAspectRatio = { ratio -> onPhotoAspectRatio(photo.key, ratio) },
                             onClick = {
@@ -465,12 +486,18 @@ internal fun BurstFocusOverlay(
                             modifier = Modifier
                                 .aspectRatio(1f)
                                 .graphicsLayer {
+                                    val ep = effectiveProgressProvider()
+                                    val cardT = if (staggerFraction <= 0.001f) {
+                                        ep
+                                    } else {
+                                        ((ep - staggerFraction) / (1f - staggerFraction)).coerceIn(0f, 1f)
+                                    }
                                     translationX = lerp(deltaX, 0f, cardT)
                                     translationY = lerp(deltaY, 0f, cardT)
                                     val s = lerp(srcScaleX, 1f, cardT)
                                     scaleX = s
                                     scaleY = s
-                                    alpha = ((cardT * 1.45f)).coerceIn(0f, 1f)
+                                    alpha = (cardT * 1.45f).coerceIn(0f, 1f)
                                 }
                         )
                     }
@@ -488,8 +515,9 @@ internal fun BurstFocusOverlay(
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
                     .graphicsLayer {
-                        alpha = ((effectiveProgress - 0.2f) / 0.8f).coerceIn(0f, 1f)
-                        translationY = lerp(36f, 0f, effectiveProgress)
+                        val ep = effectiveProgressProvider()
+                        alpha = ((ep - 0.2f) / 0.8f).coerceIn(0f, 1f)
+                        translationY = lerp(36f, 0f, ep)
                     }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -521,7 +549,7 @@ internal fun BurstFocusOverlay(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text(
-                                text = "对比前 2 张",
+                                text = stringResource(R.string.burst_compare_top2),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -540,7 +568,7 @@ internal fun BurstFocusOverlay(
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Text(
-                                text = if (isComparePickingInBurst) "取消" else "任挑 2 张",
+                                text = if (isComparePickingInBurst) stringResource(R.string.common_cancel) else stringResource(R.string.burst_pick_any2),
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false
@@ -560,7 +588,7 @@ internal fun BurstFocusOverlay(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = if (allGroupSelected) "取消" else "全选",
+                            text = if (allGroupSelected) stringResource(R.string.common_cancel) else stringResource(R.string.common_select_all),
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                             softWrap = false
@@ -699,12 +727,12 @@ private fun BurstFocusPhotoCard(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "推荐",
+                            contentDescription = stringResource(R.string.burst_badge_best),
                             tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(11.dp)
                         )
                         Text(
-                            text = if (score.isOriginalRefined) "推荐 · 1:1" else "推荐",
+                            text = if (score.isOriginalRefined) stringResource(R.string.burst_badge_best_1to1) else stringResource(R.string.burst_badge_best),
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -724,12 +752,12 @@ private fun BurstFocusPhotoCard(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.VisibilityOff,
-                            contentDescription = "闭眼",
+                            contentDescription = stringResource(R.string.burst_badge_blink),
                             tint = Color.White,
                             modifier = Modifier.size(11.dp)
                         )
                         Text(
-                            text = "闭眼",
+                            text = stringResource(R.string.burst_badge_blink),
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
@@ -745,7 +773,7 @@ private fun BurstFocusPhotoCard(
                 ) {
                     Icon(
                         imageVector = if (isPicked) Icons.Rounded.Flag else Icons.Rounded.Block,
-                        contentDescription = if (isPicked) "选取" else "弃用",
+                        contentDescription = if (isPicked) stringResource(R.string.preview_flag_pick_cd) else stringResource(R.string.preview_flag_reject_cd),
                         tint = Color.White,
                         modifier = Modifier
                             .padding(4.dp)
@@ -805,7 +833,7 @@ private fun BurstFocusPhotoCard(
                 ) { sel ->
                     Icon(
                         imageVector = if (sel) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                        contentDescription = if (sel) "已选" else "未选",
+                        contentDescription = if (sel) stringResource(R.string.grid_selected_cd) else stringResource(R.string.grid_unselected_cd),
                         tint = if (sel) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.92f),
                         modifier = Modifier
                             .size(22.dp)
@@ -859,7 +887,7 @@ private fun BurstFocusPhotoCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.DownloadDone,
-                        contentDescription = "已导入相册",
+                        contentDescription = stringResource(R.string.grid_imported_cd),
                         tint = Color.White,
                         modifier = Modifier
                             .padding(3.dp)

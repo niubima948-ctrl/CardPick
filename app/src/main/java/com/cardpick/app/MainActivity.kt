@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -23,19 +24,36 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.core.content.ContextCompat
+import com.cardpick.app.data.AppLocaleHelper
+import com.cardpick.app.data.AppStrings
 import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.ui.CardPickScreen
 import com.cardpick.app.ui.CardPickViewModel
+import com.cardpick.app.ui.ExpressiveShapes
+import com.cardpick.app.ui.ExpressiveTypography
 
 class MainActivity : ComponentActivity() {
 
     private val vm: CardPickViewModel by viewModels()
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLocaleHelper.wrapContext(newBase))
+    }
 
     private val mediaReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -53,35 +71,76 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppStrings.init(applicationContext)
         enableEdgeToEdge()
         setContent {
-            val uiState by vm.uiState.collectAsState()
-            CardPickTheme(themeMode = uiState.settings.themeMode) {
-                val dirLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.OpenDocumentTree()
-                ) { uri ->
-                    if (uri != null) {
-                        val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                        runCatching {
-                            contentResolver.takePersistableUriPermission(uri, rwFlags)
-                        }.onFailure {
-                            runCatching {
-                                contentResolver.takePersistableUriPermission(
-                                    uri,
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                )
-                            }
-                        }
-                        vm.onDirectorySelected(uri)
+            val chromeSettingsFlow = remember(vm) {
+                vm.uiState
+                    .map { Triple(it.settings.themeMode, it.settings.keepScreenOn, it.settings.enableHapticFeedback) }
+                    .distinctUntilChanged()
+            }
+            val chromeSettings by chromeSettingsFlow.collectAsState(
+                initial = vm.uiState.value.settings.let {
+                    Triple(it.themeMode, it.keepScreenOn, it.enableHapticFeedback)
+                }
+            )
+            val (themeMode, keepScreenOn, enableHapticFeedback) = chromeSettings
+            val currentConfig = LocalConfiguration.current
+            val currentLanguage = remember(currentConfig) {
+                AppLocaleHelper.getCurrentLanguage(this@MainActivity)
+            }
+            DisposableEffect(keepScreenOn) {
+                if (keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            val systemHaptic = LocalHapticFeedback.current
+            val effectiveHaptic = remember(systemHaptic, enableHapticFeedback) {
+                if (enableHapticFeedback) {
+                    systemHaptic
+                } else {
+                    object : HapticFeedback {
+                        override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) = Unit
                     }
                 }
+            }
+            CompositionLocalProvider(LocalHapticFeedback provides effectiveHaptic) {
+                CardPickTheme(themeMode = themeMode) {
+                    val dirLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenDocumentTree()
+                    ) { uri ->
+                        if (uri != null) {
+                            val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            runCatching {
+                                contentResolver.takePersistableUriPermission(uri, rwFlags)
+                            }.onFailure {
+                                runCatching {
+                                    contentResolver.takePersistableUriPermission(
+                                        uri,
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                                }
+                            }
+                            vm.onDirectorySelected(uri)
+                        }
+                    }
 
-                CardPickScreen(
-                    viewModel = vm,
-                    onPickDirectory = { dirLauncher.launch(null) },
-                    onRequestAllFilesAccess = { openAllFilesAccessSettings() }
-                )
+                    CardPickScreen(
+                        viewModel = vm,
+                        currentLanguage = currentLanguage,
+                        onChangeLanguage = { lang ->
+                            AppLocaleHelper.applyLanguage(this@MainActivity, lang)
+                        },
+                        onPickDirectory = { dirLauncher.launch(null) },
+                        onRequestAllFilesAccess = { openAllFilesAccessSettings() }
+                    )
+                }
             }
         }
     }
@@ -168,13 +227,17 @@ internal fun CardPickTheme(
     }
     val context = LocalContext.current
     val useDynamic = !LocalInspectionMode.current && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val colorScheme = if (useDynamic) {
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        if (darkTheme) FallbackDarkColors else FallbackLightColors
+    val colorScheme = remember(context, useDynamic, darkTheme) {
+        if (useDynamic) {
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        } else {
+            if (darkTheme) FallbackDarkColors else FallbackLightColors
+        }
     }
     MaterialTheme(
         colorScheme = colorScheme,
+        typography = ExpressiveTypography,
+        shapes = ExpressiveShapes,
         content = content
     )
 }

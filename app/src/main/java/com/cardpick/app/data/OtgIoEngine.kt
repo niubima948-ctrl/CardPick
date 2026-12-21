@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import androidx.annotation.VisibleForTesting
 
 import java.io.File
@@ -327,10 +329,10 @@ object OtgIoEngine {
         }
         if (verifyJpeg) {
             if (!hasJpegSoi(head, headFilled)) {
-                return OtgCopyResult.CorruptJpeg("缺少 JPEG 文件头")
+                return OtgCopyResult.CorruptJpeg(AppStrings.get(R.string.io_err_corrupt_header, "缺少 JPEG 文件头"))
             }
             if (!hasJpegEoi(tailRing, tailValidLen)) {
-                return OtgCopyResult.CorruptJpeg("JPEG 数据截断（缺少结束标记）")
+                return OtgCopyResult.CorruptJpeg(AppStrings.get(R.string.io_err_corrupt_eof, "JPEG 数据不完整"))
             }
         }
         return OtgCopyResult.Success(totalRead)

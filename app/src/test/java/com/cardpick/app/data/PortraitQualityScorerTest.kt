@@ -175,4 +175,105 @@ class PortraitQualityScorerTest {
         assertTrue(s3.isOriginalRefined && s2.isOriginalRefined && s1.isOriginalRefined)
         assertEquals(70, s3.displayScore100)
     }
+
+    @Test
+    fun deferredImageReleaseKeepsBitmapAliveUntilAfterSharpnessComputation() {
+        var bitmapRecycled = false
+        var closeCount = 0
+        var recycleCount = 0
+        val events = mutableListOf<String>()
+
+        val result = PortraitQualityScorer.withDeferredImageRelease(
+            createImage = {
+                events.add("create")
+                "fake-mp-image"
+            },
+            closeImage = {
+                events.add("close")
+                closeCount++
+                // Mirrors MediaPipe BitmapImageContainer.close() recycling the caller bitmap
+                bitmapRecycled = true
+            },
+            recycleBitmap = {
+                events.add("recycle")
+                if (!bitmapRecycled) {
+                    bitmapRecycled = true
+                    recycleCount++
+                }
+            },
+            detect = {
+                events.add("detect")
+                PortraitFaceSignals.NoFace
+            },
+            fallbackSignals = PortraitFaceSignals.NoFace,
+            computeSharpness = {
+                check(!bitmapRecycled) { "Bitmap was recycled before sharpness calculation" }
+                events.add("sharpness")
+                0.73f
+            },
+            buildResult = { signals, sharpness -> signals to sharpness }
+        )
+
+        assertEquals(0.73f, result.second, 0.001f)
+        assertEquals(listOf("create", "detect", "sharpness", "close", "recycle"), events)
+        assertEquals(1, closeCount)
+        assertTrue(bitmapRecycled)
+        assertEquals(0, recycleCount)
+
+        // Detection failure must still keep bitmap alive for fallback sharpness, then release once
+        bitmapRecycled = false
+        closeCount = 0
+        events.clear()
+        val fallbackResult = PortraitQualityScorer.withDeferredImageRelease(
+            createImage = {
+                events.add("create")
+                "fake-mp-image"
+            },
+            closeImage = {
+                events.add("close")
+                closeCount++
+                bitmapRecycled = true
+            },
+            recycleBitmap = {
+                events.add("recycle")
+                bitmapRecycled = true
+            },
+            detect = {
+                events.add("detect-throw")
+                throw IllegalStateException("detector failed")
+            },
+            fallbackSignals = PortraitFaceSignals.NoFace,
+            computeSharpness = {
+                check(!bitmapRecycled) { "Bitmap was recycled before fallback sharpness calculation" }
+                events.add("sharpness")
+                0.42f
+            },
+            buildResult = { _, sharpness -> sharpness }
+        )
+        assertEquals(0.42f, fallbackResult, 0.001f)
+        assertEquals(listOf("create", "detect-throw", "sharpness", "close", "recycle"), events)
+        assertEquals(1, closeCount)
+        assertTrue(bitmapRecycled)
+
+        // Sharpness failure must still close MPImage and recycle bitmap in finally
+        bitmapRecycled = false
+        closeCount = 0
+        val sharpnessFailure = runCatching {
+            PortraitQualityScorer.withDeferredImageRelease(
+                createImage = { "fake-mp-image" },
+                closeImage = {
+                    closeCount++
+                    bitmapRecycled = true
+                },
+                recycleBitmap = { bitmapRecycled = true },
+                detect = { PortraitFaceSignals.NoFace },
+                fallbackSignals = PortraitFaceSignals.NoFace,
+                computeSharpness = { throw IllegalArgumentException("bad roi") },
+                buildResult = { _, sharpness -> sharpness }
+            )
+        }
+        assertTrue(sharpnessFailure.isFailure)
+        assertEquals(1, closeCount)
+        assertTrue(bitmapRecycled)
+    }
 }

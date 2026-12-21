@@ -1,5 +1,6 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -83,7 +84,7 @@ data class PhotoMetadata(
             }
             val eq = focalLength35mm
             return if (eq != null && eq > 0 && abs(eq - fl.roundToInt()) >= 2) {
-                "$main (等效 ${eq}mm)"
+                AppStrings.get(R.string.meta_focal_equiv, "$main (等效 ${eq}mm)", main, eq)
             } else {
                 main
             }
@@ -362,8 +363,8 @@ object SonyMetadataParser {
                     0xA403 -> {
                         val v = readIntScalar(buf, tiffBase, limit, type, count, ep, isLe)
                         exifWhiteBalance = when (v) {
-                            0 -> "自动"
-                            1 -> "手动"
+                            0 -> AppStrings.get(R.string.meta_wb_auto, "自动")
+                            1 -> AppStrings.get(R.string.meta_wb_manual, "手动")
                             else -> null
                         }
                     }
@@ -686,7 +687,7 @@ object SonyMetadataParser {
                 normHeight = dispNh,
                 isFaceOrEye = isFaceOrEye,
                 label = when {
-                    isFaceOrEye -> "人眼/人脸对焦"
+                    isFaceOrEye -> AppStrings.get(R.string.meta_af_face_eye, "人眼/人脸对焦")
                     afAreaMode != null -> afAreaMode
                     else -> afPointLabel
                 }
@@ -1080,82 +1081,82 @@ object SonyMetadataParser {
     }
 
     private fun mapMeteringMode(code: Int?): String? = when (code) {
-        1 -> "平均测光"
-        2 -> "中央重点测光"
-        3 -> "点测光"
-        4 -> "多点测光"
-        5 -> "多重测光"
-        6 -> "局部测光"
+        1 -> AppStrings.get(R.string.meta_meter_average, "平均测光")
+        2 -> AppStrings.get(R.string.meta_meter_center, "中央重点测光")
+        3 -> AppStrings.get(R.string.meta_meter_spot, "点测光")
+        4 -> AppStrings.get(R.string.meta_meter_multispot, "多点测光")
+        5 -> AppStrings.get(R.string.meta_meter_multi, "多重测光")
+        6 -> AppStrings.get(R.string.meta_meter_partial, "局部测光")
         else -> null
     }
 
     private fun mapSonyWhiteBalance(code: Int?): String? = when (code) {
-        0x00 -> "自动"
-        0x01 -> "色温 / 滤光片"
-        0x10 -> "日光"
-        0x11 -> "阴影"
-        0x12 -> "阴天"
-        0x13 -> "白炽灯"
-        0x14 -> "荧光灯 · 暖白"
-        0x15 -> "荧光灯 · 冷白"
-        0x16 -> "荧光灯 · 日白"
-        0x17 -> "荧光灯 · 日光"
-        0x20 -> "闪光灯"
-        0x23 -> "水下自动"
-        0x30 -> "自定义 1"
-        0x31 -> "自定义 2"
-        0x32 -> "自定义 3"
-        0x40 -> "自定义设置"
+        0x00 -> AppStrings.get(R.string.meta_wb_auto, "自动")
+        0x01 -> AppStrings.get(R.string.meta_wb_ctemp, "色温 / 滤光片")
+        0x10 -> AppStrings.get(R.string.meta_wb_daylight, "日光")
+        0x11 -> AppStrings.get(R.string.meta_wb_shade, "阴影")
+        0x12 -> AppStrings.get(R.string.meta_wb_cloudy, "阴天")
+        0x13 -> AppStrings.get(R.string.meta_wb_incandescent, "白炽灯")
+        0x14 -> AppStrings.get(R.string.meta_wb_fluor_warm, "荧光灯 · 暖白")
+        0x15 -> AppStrings.get(R.string.meta_wb_fluor_cool, "荧光灯 · 冷白")
+        0x16 -> AppStrings.get(R.string.meta_wb_fluor_daywhite, "荧光灯 · 日白")
+        0x17 -> AppStrings.get(R.string.meta_wb_fluor_daylight, "荧光灯 · 日光")
+        0x20 -> AppStrings.get(R.string.meta_wb_flash, "闪光灯")
+        0x23 -> AppStrings.get(R.string.meta_wb_underwater, "水下自动")
+        0x30 -> AppStrings.get(R.string.meta_wb_custom_1, "自定义 1")
+        0x31 -> AppStrings.get(R.string.meta_wb_custom_2, "自定义 2")
+        0x32 -> AppStrings.get(R.string.meta_wb_custom_3, "自定义 3")
+        0x40 -> AppStrings.get(R.string.meta_wb_custom_setup, "自定义设置")
         else -> null
     }
 
     private fun mapSonyFocusMode(code: Int?): String? = when (code) {
-        0 -> "MF 手动对焦"
-        1 -> "AF-S 单次对焦"
-        2 -> "AF-C 连续对焦"
-        3 -> "AF-A 自动切换"
-        4, 6 -> "DMF 直接手动"
+        0 -> AppStrings.get(R.string.meta_focus_mf, "MF 手动对焦")
+        1 -> AppStrings.get(R.string.meta_focus_afs, "AF-S 单次对焦")
+        2 -> AppStrings.get(R.string.meta_focus_afc, "AF-C 连续对焦")
+        3 -> AppStrings.get(R.string.meta_focus_afa, "AF-A 自动切换")
+        4, 6 -> AppStrings.get(R.string.meta_focus_dmf, "DMF 直接手动")
         else -> null
     }
 
     private fun mapSonyAfAreaMode(code: Int?): String? = when (code) {
-        0 -> "默认"
-        1 -> "广域"
-        2 -> "区"
-        3 -> "中间"
-        4 -> "自由点"
-        5 -> "扩展自由点"
-        6 -> "追踪"
-        14 -> "追踪 · 广域"
-        15 -> "追踪 · 区"
-        16 -> "追踪 · 自由点"
+        0 -> AppStrings.get(R.string.meta_af_default, "默认")
+        1 -> AppStrings.get(R.string.meta_af_wide, "广域")
+        2 -> AppStrings.get(R.string.meta_af_zone, "区")
+        3 -> AppStrings.get(R.string.meta_af_center, "中间")
+        4 -> AppStrings.get(R.string.meta_af_flexible_spot, "自由点")
+        5 -> AppStrings.get(R.string.meta_af_expand_spot, "扩展自由点")
+        6 -> AppStrings.get(R.string.meta_af_tracking, "追踪")
+        14 -> AppStrings.get(R.string.meta_af_tracking_wide, "追踪 · 广域")
+        15 -> AppStrings.get(R.string.meta_af_tracking_zone, "追踪 · 区")
+        16 -> AppStrings.get(R.string.meta_af_tracking_spot, "追踪 · 自由点")
         else -> null
     }
 
     private fun mapSonyCreativeStyle(raw: String?): String? {
         val s = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return when (s.lowercase(Locale.US)) {
-            "standard" -> "标准 (Standard)"
-            "vivid" -> "鲜明 (Vivid)"
-            "neutral" -> "中性 (Neutral)"
-            "clear" -> "清澈 (Clear)"
-            "deep" -> "深色 (Deep)"
-            "light" -> "轻淡 (Light)"
-            "portrait" -> "肖像 (Portrait)"
-            "landscape" -> "风景 (Landscape)"
-            "sunset" -> "落日 (Sunset)"
-            "night" -> "夜景 (Night)"
-            "autumnleaves" -> "红叶 (Autumn)"
-            "b&w", "bw" -> "黑白 (B&W)"
-            "sepia", "se" -> "棕褐色 (Sepia)"
-            "st" -> "ST 标准"
-            "pt" -> "PT 肖像"
-            "nt" -> "NT 中性"
-            "vv" -> "VV 鲜明"
-            "vv2" -> "VV2 鲜明 2"
-            "fl" -> "FL 胶片"
-            "in" -> "IN 瞬间"
-            "sh" -> "SH 柔和日光"
+            "standard" -> AppStrings.get(R.string.meta_cs_standard, "标准 (Standard)")
+            "vivid" -> AppStrings.get(R.string.meta_cs_vivid, "鲜明 (Vivid)")
+            "neutral" -> AppStrings.get(R.string.meta_cs_neutral, "中性 (Neutral)")
+            "clear" -> AppStrings.get(R.string.meta_cs_clear, "清澈 (Clear)")
+            "deep" -> AppStrings.get(R.string.meta_cs_deep, "深色 (Deep)")
+            "light" -> AppStrings.get(R.string.meta_cs_light, "轻淡 (Light)")
+            "portrait" -> AppStrings.get(R.string.meta_cs_portrait, "肖像 (Portrait)")
+            "landscape" -> AppStrings.get(R.string.meta_cs_landscape, "风景 (Landscape)")
+            "sunset" -> AppStrings.get(R.string.meta_cs_sunset, "落日 (Sunset)")
+            "night" -> AppStrings.get(R.string.meta_cs_night, "夜景 (Night)")
+            "autumnleaves" -> AppStrings.get(R.string.meta_cs_autumn, "红叶 (Autumn)")
+            "b&w", "bw" -> AppStrings.get(R.string.meta_cs_bw, "黑白 (B&W)")
+            "sepia", "se" -> AppStrings.get(R.string.meta_cs_sepia, "棕褐色 (Sepia)")
+            "st" -> AppStrings.get(R.string.meta_cs_st, "ST 标准")
+            "pt" -> AppStrings.get(R.string.meta_cs_pt, "PT 肖像")
+            "nt" -> AppStrings.get(R.string.meta_cs_nt, "NT 中性")
+            "vv" -> AppStrings.get(R.string.meta_cs_vv, "VV 鲜明")
+            "vv2" -> AppStrings.get(R.string.meta_cs_vv2, "VV2 鲜明 2")
+            "fl" -> AppStrings.get(R.string.meta_cs_fl, "FL 胶片")
+            "in" -> AppStrings.get(R.string.meta_cs_in, "IN 瞬间")
+            "sh" -> AppStrings.get(R.string.meta_cs_sh, "SH 柔和日光")
             else -> s
         }
     }

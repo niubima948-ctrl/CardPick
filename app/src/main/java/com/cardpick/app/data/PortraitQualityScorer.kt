@@ -1,6 +1,8 @@
 package com.cardpick.app.data
 
 import android.content.Context
+import com.cardpick.app.FeatureFlags
+import com.cardpick.app.R
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
@@ -126,6 +128,7 @@ object PortraitQualityScorer {
     private const val EYE_BLINK_CLOSED_THRESHOLD = 0.55f
     private const val CLOSED_EYE_TOTAL_PENALTY = 0.52f
     private const val STAGE2_PATCH_SIZE = 512
+    private const val INIT_RETRY_COOLDOWN_MS = 30_000L
     const val DEFAULT_STAGE2_CLOSENESS_THRESHOLD = 0.12f
 
     // MediaPipe FaceMesh iris & eye contour indices
@@ -141,9 +144,23 @@ object PortraitQualityScorer {
     private var landmarker: FaceLandmarker? = null
 
     @Volatile
-    private var landmarkerInitFailed = false
+    private var landmarkerInitFailedAtMs = 0L
 
     private val landmarkerLock = Any()
+
+    /**
+     * Releases the native MediaPipe [FaceLandmarker] model memory when portrait scoring is disabled
+     * or the hosting ViewModel is cleared. Safe to call concurrently from any thread.
+     */
+    fun release() {
+        val toClose: FaceLandmarker?
+        synchronized(landmarkerLock) {
+            toClose = landmarker
+            landmarker = null
+            landmarkerInitFailedAtMs = 0L
+        }
+        runCatching { toClose?.close() }
+    }
 
     /**
      * Pure JVM-testable Gaussian-denoised combined Tenengrad (Sobel) + Laplacian sharpness metric.
@@ -229,9 +246,9 @@ object PortraitQualityScorer {
         // No-face fallback: rely purely on AF-point / center sharpness
         if (!faceSignals.faceDetected) {
             val tag = when {
-                isOriginalRefined -> "1:1 精算"
-                sharp >= 0.72f -> "主体清晰"
-                else -> "场景评估"
+                isOriginalRefined -> AppStrings.get(R.string.scorer_tag_1to1, "1:1 精算")
+                sharp >= 0.72f -> AppStrings.get(R.string.scorer_tag_sharp, "主体清晰")
+                else -> AppStrings.get(R.string.scorer_tag_scene, "场景评估")
             }
             return BurstPhotoScore(
                 photoKey = photoKey,
@@ -274,11 +291,11 @@ object PortraitQualityScorer {
         }
 
         val tag = when {
-            eyesClosed -> "疑似闭眼"
-            isOriginalRefined -> "1:1 眼部精算"
-            avgSmile >= 0.45f && sharp >= 0.65f -> "神态佳"
-            sharp >= 0.72f -> "眼部锐利"
-            else -> "已评估"
+            eyesClosed -> AppStrings.get(R.string.scorer_tag_blink, "疑似闭眼")
+            isOriginalRefined -> AppStrings.get(R.string.scorer_tag_1to1, "1:1 眼部精算")
+            avgSmile >= 0.45f && sharp >= 0.65f -> AppStrings.get(R.string.scorer_tag_great_expr, "神态佳")
+            sharp >= 0.72f -> AppStrings.get(R.string.scorer_tag_eye_sharp, "眼部锐利")
+            else -> AppStrings.get(R.string.scorer_tag_scored, "已评估")
         }
 
         return BurstPhotoScore(
@@ -379,6 +396,15 @@ object PortraitQualityScorer {
     }
 
     /**
+     * Returns whether AI scoring execution is permitted by both the global feature flag
+     * and the user's persisted preference.
+     */
+    internal fun isScoringExecutionAllowed(
+        featureFlagEnabled: Boolean = FeatureFlags.ENABLE_AI_SCORING,
+        userSettingEnabled: Boolean = true
+    ): Boolean = featureFlagEnabled && userSettingEnabled
+
+    /**
      * Computes raw 1:1 original patch sharpness for a single finalist without mutating Stage 1 scale.
      * Call [calibrateStage2Finalists] once all finalists finish to commit atomically.
      */
@@ -386,17 +412,55 @@ object PortraitQualityScorer {
         context: Context,
         photo: SdPhoto,
         existing: RawPortraitEvaluation
-    ): Float? = withContext(Dispatchers.IO) {
-        coroutineContext.ensureActive()
-        val loadResult = OtgThumbnailLoader.ensureOriginalCached(context, photo)
-        val origFile = (loadResult as? OriginalLoadResult.Success)?.file ?: return@withContext null
-        withContext(inferenceDispatcher) {
+    ): Float? {
+        if (!isScoringExecutionAllowed()) return null
+        return withContext(Dispatchers.IO) {
             coroutineContext.ensureActive()
-            computeOriginalPatchSharpness(
-                file = origFile,
-                normDisplayX = existing.targetCropNormX,
-                normDisplayY = existing.targetCropNormY
-            )
+            val loadResult = OtgThumbnailLoader.ensureOriginalCached(context, photo)
+            val origFile = (loadResult as? OriginalLoadResult.Success)?.file ?: return@withContext null
+            withContext(inferenceDispatcher) {
+                coroutineContext.ensureActive()
+                computeOriginalPatchSharpness(
+                    file = origFile,
+                    normDisplayX = existing.targetCropNormX,
+                    normDisplayY = existing.targetCropNormY
+                )
+            }
+        }
+    }
+
+    /**
+     * Runs face detection and sharpness scoring against the same decoded bitmap while deferring
+     * [closeImage] until after [computeSharpness] completes. MediaPipe's
+     * `BitmapImageContainer.close()` calls `bitmap.recycle()` directly on the wrapped caller
+     * bitmap, so closing the `MPImage` immediately after detection breaks subsequent `getPixels()`.
+     */
+    internal inline fun <Image, Signals, Result> withDeferredImageRelease(
+        enableDetection: Boolean = true,
+        createImage: () -> Image,
+        closeImage: (Image) -> Unit,
+        recycleBitmap: () -> Unit,
+        detect: (Image) -> Signals,
+        fallbackSignals: Signals,
+        computeSharpness: (Signals) -> Float,
+        buildResult: (Signals, Float) -> Result
+    ): Result {
+        var image: Image? = null
+        return try {
+            val signals = if (enableDetection) {
+                runCatching {
+                    val created = createImage()
+                    image = created
+                    detect(created)
+                }.getOrDefault(fallbackSignals)
+            } else {
+                fallbackSignals
+            }
+            val sharpness = computeSharpness(signals)
+            buildResult(signals, sharpness)
+        } finally {
+            image?.let { img -> runCatching { closeImage(img) } }
+            recycleBitmap()
         }
     }
 
@@ -408,44 +472,51 @@ object PortraitQualityScorer {
         context: Context,
         photo: SdPhoto,
         cachedMetadata: PhotoMetadata? = OtgThumbnailLoader.getCachedMetadata(photo)
-    ): RawPortraitEvaluation? = withContext(inferenceDispatcher) {
+    ): RawPortraitEvaluation? {
+        if (!isScoringExecutionAllowed()) return null
+        return withContext(inferenceDispatcher) {
         coroutineContext.ensureActive()
         val previewFile = OtgThumbnailLoader.getCachedPreviewFile(context, photo)
             ?: return@withContext null
 
         val bitmap = decodePreviewForScoring(previewFile) ?: return@withContext null
+        val focusPoint = cachedMetadata?.focusPoint
         try {
             coroutineContext.ensureActive()
             val detector = getOrCreateLandmarker(context)
-            val faceSignals = if (detector != null) {
-                runCatching {
-                    val mpImage = BitmapImageBuilder(bitmap).build()
-                    val result = detector.detect(mpImage)
+            withDeferredImageRelease(
+                enableDetection = detector != null,
+                createImage = { BitmapImageBuilder(bitmap).build() },
+                closeImage = { it.close() },
+                recycleBitmap = { if (!bitmap.isRecycled) bitmap.recycle() },
+                detect = { mpImage ->
+                    val result = detector!!.detect(mpImage)
                     extractPrimaryFaceSignals(result)
-                }.getOrDefault(PortraitFaceSignals.NoFace)
-            } else {
-                PortraitFaceSignals.NoFace
-            }
-
-            val focusPoint = cachedMetadata?.focusPoint
-            val sharpness = if (faceSignals.faceDetected) {
-                computeEyeRoiSharpness(bitmap, faceSignals)
-            } else {
-                val fx = focusPoint?.normX ?: 0.5f
-                val fy = focusPoint?.normY ?: 0.5f
-                computeCenteredRoiSharpness(bitmap, fx, fy, roiFraction = 0.28f)
-            }
-
-            RawPortraitEvaluation(
-                photoKey = photo.key,
-                mpfSharpnessNorm = sharpness,
-                originalSharpnessNorm = null,
-                faceSignals = faceSignals,
-                fallbackFocusNormX = focusPoint?.normX,
-                fallbackFocusNormY = focusPoint?.normY
+                },
+                fallbackSignals = PortraitFaceSignals.NoFace,
+                computeSharpness = { faceSignals ->
+                    if (faceSignals.faceDetected) {
+                        computeEyeRoiSharpness(bitmap, faceSignals)
+                    } else {
+                        val fx = focusPoint?.normX ?: 0.5f
+                        val fy = focusPoint?.normY ?: 0.5f
+                        computeCenteredRoiSharpness(bitmap, fx, fy, roiFraction = 0.28f)
+                    }
+                },
+                buildResult = { faceSignals, sharpness ->
+                    RawPortraitEvaluation(
+                        photoKey = photo.key,
+                        mpfSharpnessNorm = sharpness,
+                        originalSharpnessNorm = null,
+                        faceSignals = faceSignals,
+                        fallbackFocusNormX = focusPoint?.normX,
+                        fallbackFocusNormY = focusPoint?.normY
+                    )
+                }
             )
         } finally {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
         }
     }
 
@@ -459,31 +530,40 @@ object PortraitQualityScorer {
         context: Context,
         photo: SdPhoto,
         raw: RawPortraitEvaluation
-    ): RawPortraitEvaluation? = withContext(Dispatchers.IO) {
-        coroutineContext.ensureActive()
-        val origFile = when (val res = OtgThumbnailLoader.ensureOriginalCached(context, photo)) {
-            is OriginalLoadResult.Success -> res.file
-            is OriginalLoadResult.Failed -> return@withContext null
-        }
-
-        withContext(inferenceDispatcher) {
+    ): RawPortraitEvaluation? {
+        if (!isScoringExecutionAllowed()) return null
+        return withContext(Dispatchers.IO) {
             coroutineContext.ensureActive()
-            val refinedSharpness = computeOriginalPatchSharpness(
-                file = origFile,
-                normDisplayX = raw.targetCropNormX,
-                normDisplayY = raw.targetCropNormY
-            ) ?: return@withContext null
+            val origFile = when (val res = OtgThumbnailLoader.ensureOriginalCached(context, photo)) {
+                is OriginalLoadResult.Success -> res.file
+                is OriginalLoadResult.Failed -> return@withContext null
+            }
 
-            raw.copy(originalSharpnessNorm = refinedSharpness)
+            withContext(inferenceDispatcher) {
+                coroutineContext.ensureActive()
+                val refinedSharpness = computeOriginalPatchSharpness(
+                    file = origFile,
+                    normDisplayX = raw.targetCropNormX,
+                    normDisplayY = raw.targetCropNormY
+                ) ?: return@withContext null
+
+                raw.copy(originalSharpnessNorm = refinedSharpness)
+            }
         }
     }
 
     private fun getOrCreateLandmarker(context: Context): FaceLandmarker? {
+        if (!isScoringExecutionAllowed()) return null
         landmarker?.let { return it }
-        if (landmarkerInitFailed) return null
+        val nowMs = System.currentTimeMillis()
+        val failedAt = landmarkerInitFailedAtMs
+        if (failedAt > 0L && nowMs - failedAt < INIT_RETRY_COOLDOWN_MS) return null
         synchronized(landmarkerLock) {
             landmarker?.let { return it }
-            if (landmarkerInitFailed) return null
+            val lockedFailedAt = landmarkerInitFailedAtMs
+            if (lockedFailedAt > 0L && System.currentTimeMillis() - lockedFailedAt < INIT_RETRY_COOLDOWN_MS) {
+                return null
+            }
             return runCatching {
                 val baseOptions = BaseOptions.builder()
                     .setModelAssetPath(MODEL_ASSET_PATH)
@@ -498,9 +578,10 @@ object PortraitQualityScorer {
                     .build()
                 FaceLandmarker.createFromOptions(context.applicationContext, options).also {
                     landmarker = it
+                    landmarkerInitFailedAtMs = 0L
                 }
             }.onFailure {
-                landmarkerInitFailed = true
+                landmarkerInitFailedAtMs = System.currentTimeMillis()
             }.getOrNull()
         }
     }

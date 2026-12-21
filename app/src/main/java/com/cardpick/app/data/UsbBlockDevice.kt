@@ -1,5 +1,7 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
+
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -14,7 +16,7 @@ import java.io.IOException
  * physical/logical write protection (MODE SENSE WP=1 or SCSI SK=0x07 / ASC=0x27).
  */
 class UsbWriteProtectedException(
-    message: String = "SD 卡处于写保护状态"
+    message: String = AppStrings.get(R.string.usb_err_write_protected, "SD 卡处于写保护状态")
 ) : IOException(message)
 
 /**
@@ -56,8 +58,8 @@ data class UsbBotTarget(
             val mfg = runCatching { device.manufacturerName }.getOrNull()?.trim().orEmpty()
             return when {
                 prod.isNotEmpty() && !prod.equals("USB Storage", ignoreCase = true) && !prod.equals("Mass Storage", ignoreCase = true) -> prod
-                mfg.isNotEmpty() && !mfg.equals("Generic", ignoreCase = true) -> "$mfg SD 卡"
-                else -> "SD 卡"
+                mfg.isNotEmpty() && !mfg.equals("Generic", ignoreCase = true) -> "$mfg ${AppStrings.get(R.string.common_sd_card, "SD 卡")}"
+                else -> AppStrings.get(R.string.common_sd_card, "SD 卡")
             }
         }
 }

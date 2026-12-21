@@ -29,7 +29,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -41,6 +43,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +61,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -94,6 +98,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -145,12 +150,19 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -197,6 +209,11 @@ import androidx.compose.ui.util.lerp as lerpFloat
 import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import androidx.compose.ui.res.stringResource
+import com.cardpick.app.R
+import com.cardpick.app.data.A7cLookMatch
+import com.cardpick.app.FeatureFlags
+import com.cardpick.app.data.AppLanguage
 import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.data.BurstDetectionMode
 import com.cardpick.app.data.BurstExifHint
@@ -219,6 +236,11 @@ import com.cardpick.app.data.PhotoDateGroup
 import com.cardpick.app.data.PhotoFlag
 import com.cardpick.app.data.PhotoMetadata
 import com.cardpick.app.data.SdPhoto
+import com.cardpick.app.data.WatermarkExportMode
+import com.cardpick.app.data.WatermarkExportResolution
+import com.cardpick.app.data.WatermarkInfoBuilder
+import com.cardpick.app.data.WatermarkLookNameLanguage
+import com.cardpick.app.data.WatermarkStyle
 import com.cardpick.app.data.computeQuickRatingTarget
 import com.cardpick.app.data.formatSelectedStarsSummary
 import com.cardpick.app.data.shouldAutoAdvanceAfterRating
@@ -240,10 +262,9 @@ private val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 private val HeroOpenEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
 private val HeroCloseEasing = CubicBezierEasing(0.20f, 0.90f, 0.25f, 1.0f)
 
-private val TOP_BAR_HEIGHT = 56.dp
-private val PAGE0_TOOLBAR_HEIGHT = 48.dp
-private val FLOATING_BAR_HEIGHT = 38.dp
-private val GRID_TOP_SPACER_HEIGHT = TOP_BAR_HEIGHT + PAGE0_TOOLBAR_HEIGHT
+private val PAGE0_TOOLBAR_HEIGHT = 54.dp
+private val FLOATING_BAR_HEIGHT = 40.dp
+private val GRID_TOP_SPACER_HEIGHT = PAGE0_TOOLBAR_HEIGHT
 
 private fun Context.findActivity(): Activity? {
     var ctx: Context? = this
@@ -273,11 +294,22 @@ private fun findGridItemIndex(sections: List<DateGridSection>, photoKey: String)
     return -1
 }
 
-private enum class MainContentStage {
+internal enum class MainContentStage {
     NO_SOURCE,
     SCANNING,
     EMPTY_FILTERED,
     PHOTO_GRID
+}
+
+internal fun resolveMainContentStage(
+    hasSource: Boolean,
+    isScanning: Boolean,
+    hasVisiblePhotos: Boolean
+): MainContentStage = when {
+    isScanning -> MainContentStage.SCANNING
+    !hasSource -> MainContentStage.NO_SOURCE
+    !hasVisiblePhotos -> MainContentStage.EMPTY_FILTERED
+    else -> MainContentStage.PHOTO_GRID
 }
 
 private fun computeHeroFittedRect(containerSize: IntSize, aspectRatio: Float): Rect {
@@ -306,11 +338,15 @@ private fun computeHeroFittedRect(containerSize: IntSize, aspectRatio: Float): R
 fun CardPickScreen(
     viewModel: CardPickViewModel,
     onPickDirectory: () -> Unit,
-    onRequestAllFilesAccess: () -> Unit
+    onRequestAllFilesAccess: () -> Unit,
+    currentLanguage: AppLanguage = AppLanguage.SYSTEM,
+    onChangeLanguage: (AppLanguage) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     CardPickMainContent(
         state = state,
+        currentLanguage = currentLanguage,
+        onChangeLanguage = onChangeLanguage,
         volumeNavigateEvents = viewModel.volumeNavigateEvents,
         fallbackRecommendationEvents = viewModel.fallbackRecommendationEvents,
         onEnableUsbDirectDriveFromRecommendation = { viewModel.enableUsbDirectDriveFromRecommendation() },
@@ -318,11 +354,10 @@ fun CardPickScreen(
         onRefresh = { viewModel.refresh() },
         onPickDirectory = onPickDirectory,
         onRequestAllFilesAccess = onRequestAllFilesAccess,
-        onOpenSettings = { viewModel.openSettings() },
-        onCloseSettings = { viewModel.closeSettings() },
         onSetImportFilter = { viewModel.setImportFilter(it) },
         onToggleFlagFilter = { viewModel.toggleFlagFilter(it) },
         onToggleStarFilter = { viewModel.toggleStarFilter(it) },
+        onSetLookFilter = { viewModel.setLookFilter(it) },
         onResetFilters = { viewModel.resetFilters() },
         onToggleSelectAll = { viewModel.selectAllVisible() },
         onOpenPreview = { viewModel.openPreview(it) },
@@ -333,10 +368,13 @@ fun CardPickScreen(
         onClearSelection = { viewModel.clearSelection() },
         onRequestDeleteSelected = { viewModel.requestDeleteSelected() },
         onImportSelected = { viewModel.importSelected() },
+        onExportSelectedWithWatermark = { viewModel.exportSelectedWithWatermark(it) },
         onToggleRotateLandscape = { viewModel.toggleRotateLandscapeInPortrait() },
         onSetRating = { photo, stars -> viewModel.setPhotoRating(photo, stars) },
         onToggleFlag = { photo, flag -> viewModel.togglePhotoFlag(photo, flag) },
         onImportSingle = { photo, importCrop -> viewModel.importSingle(photo, importCrop) },
+        onExportSingleWithWatermark = { photo, style, meta -> viewModel.exportSingleWithWatermark(photo, style, meta) },
+        resolveLookMatch = { photo, meta -> viewModel.resolveLookMatch(photo, meta) },
         onRequestDeleteSingle = { viewModel.requestDeleteSingle(it) },
         onShowMessage = { viewModel.showMessage(it) },
         onRefreshCacheSize = { viewModel.refreshCacheSize() },
@@ -382,20 +420,33 @@ fun CardPickScreen(
         onBindAssetLibraryTree = { uri, dir -> viewModel.bindAssetLibraryTree(uri, dir) },
         onResetAssetLibraryToDefault = { viewModel.resetAssetLibraryToDefault(it) },
         onImportAssetLibraryItems = { dir, items, overwrite -> viewModel.importAssetLibraryItems(dir, items, overwrite) },
+        onSaveConvertedSoundToLibrary = { name, bytes -> viewModel.saveConvertedSoundToLibrary(name, bytes) },
+        onWriteConvertedSoundToSdCard = { name, bytes, overwrite -> viewModel.writeConvertedSoundToSdCard(name, bytes, overwrite) },
         onImportPluginBinsBatch = { dir, entries, overwrite -> viewModel.importPluginBinsBatch(dir, entries, overwrite) },
         onResolvePickedFileName = { viewModel.resolvePickedFileName(it) },
         onImportPluginMod = { uri, name, overwrite -> viewModel.importPluginMod(uri, name, overwrite) },
         onDeletePluginMod = { viewModel.deletePluginMod(it) },
         onImportPluginBin = { dir, uri, name, overwrite -> viewModel.importPluginBin(dir, uri, name, overwrite) },
         onRenamePluginBin = { dir, oldName, newInput -> viewModel.renamePluginBin(dir, oldName, newInput) },
-        onDeletePluginBin = { dir, name -> viewModel.deletePluginBin(dir, name) }
+        onDeletePluginBin = { dir, name -> viewModel.deletePluginBin(dir, name) },
+        onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) },
+        onOpenAppUpdateDialog = { viewModel.openAppUpdateDialog() },
+        onDismissAppUpdateDialog = { viewModel.dismissAppUpdateDialog() },
+        onIgnoreAppUpdate = { viewModel.ignoreCurrentAppUpdate() },
+        onStartAppUpdateDownload = { viewModel.startAppUpdateDownload() },
+        onCancelAppUpdateDownload = { viewModel.cancelAppUpdateDownload() },
+        onRequestInstallAppUpdate = { onOpenSettings, onLaunchInstaller ->
+            viewModel.requestInstallAppUpdate(onOpenSettings, onLaunchInstaller)
+        }
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun CardPickMainContent(
     state: CardPickUiState,
+    currentLanguage: AppLanguage = AppLanguage.SYSTEM,
+    onChangeLanguage: (AppLanguage) -> Unit = {},
     volumeNavigateEvents: SharedFlow<Int> = remember { MutableSharedFlow() },
     fallbackRecommendationEvents: SharedFlow<com.cardpick.app.data.OtgFallbackRecommendation> = remember { MutableSharedFlow() },
     onEnableUsbDirectDriveFromRecommendation: () -> Unit = {},
@@ -403,11 +454,10 @@ internal fun CardPickMainContent(
     onRefresh: () -> Unit = {},
     onPickDirectory: () -> Unit = {},
     onRequestAllFilesAccess: () -> Unit = {},
-    onOpenSettings: () -> Unit = {},
-    onCloseSettings: () -> Unit = {},
     onSetImportFilter: (ImportFilter) -> Unit = {},
     onToggleFlagFilter: (FlagFilter) -> Unit = {},
     onToggleStarFilter: (Int) -> Unit = {},
+    onSetLookFilter: (String?) -> Unit = {},
     onResetFilters: () -> Unit = {},
     onToggleSelectAll: () -> Unit = {},
     onOpenPreview: (String) -> Unit = {},
@@ -418,10 +468,13 @@ internal fun CardPickMainContent(
     onClearSelection: () -> Unit = {},
     onRequestDeleteSelected: () -> Unit = {},
     onImportSelected: () -> Unit = {},
+    onExportSelectedWithWatermark: (WatermarkStyle) -> Unit = {},
     onToggleRotateLandscape: () -> Unit = {},
     onSetRating: (SdPhoto, Int) -> Unit = { _, _ -> },
     onToggleFlag: (SdPhoto, PhotoFlag) -> Unit = { _, _ -> },
     onImportSingle: (SdPhoto, Boolean) -> Unit = { _, _ -> },
+    onExportSingleWithWatermark: (SdPhoto, WatermarkStyle, PhotoMetadata?) -> Unit = { _, _, _ -> },
+    resolveLookMatch: (SdPhoto, PhotoMetadata?) -> A7cLookMatch? = { _, _ -> null },
     onRequestDeleteSingle: (SdPhoto) -> Unit = {},
     onShowMessage: (String) -> Unit = {},
     onRefreshCacheSize: () -> Unit = {},
@@ -455,7 +508,7 @@ internal fun CardPickMainContent(
     onCreateMissingPluginDirs: () -> Unit = {},
     onCheckPluginUpdate: () -> Unit = {},
     onConfirmMirrorChecksum: () -> Unit = {},
-    onInstallPluginUpdate: (Boolean) -> Unit = {},
+    onInstallPluginUpdate: (Set<String>) -> Unit = {},
     onConfirmPluginUpdatePlan: (Set<String>) -> Unit = {},
     onDismissPluginUpdatePlan: () -> Unit = {},
     onRollbackPluginMods: () -> Unit = {},
@@ -465,20 +518,33 @@ internal fun CardPickMainContent(
     onBindAssetLibraryTree: (android.net.Uri, String) -> Unit = { _, _ -> },
     onResetAssetLibraryToDefault: (String) -> Unit = {},
     onImportAssetLibraryItems: (String, List<com.cardpick.app.data.AssetLibraryItem>, Boolean) -> Unit = { _, _, _ -> },
+    onSaveConvertedSoundToLibrary: suspend (String, ByteArray) -> Result<com.cardpick.app.data.AssetLibraryWriteResult> = { _, _ ->
+        Result.failure(UnsupportedOperationException("Not wired"))
+    },
+    onWriteConvertedSoundToSdCard: (String, ByteArray, Boolean) -> Unit = { _, _, _ -> },
     onImportPluginBinsBatch: (String, List<Pair<android.net.Uri, String>>, Boolean) -> Unit = { _, _, _ -> },
     onResolvePickedFileName: (android.net.Uri) -> String? = { null },
     onImportPluginMod: (android.net.Uri, String, Boolean) -> Unit = { _, _, _ -> },
     onDeletePluginMod: (String) -> Unit = {},
     onImportPluginBin: (String, android.net.Uri, String, Boolean) -> Unit = { _, _, _, _ -> },
     onRenamePluginBin: (String, String, String) -> Unit = { _, _, _ -> },
-    onDeletePluginBin: (String, String) -> Unit = { _, _ -> }
+    onDeletePluginBin: (String, String) -> Unit = { _, _ -> },
+    onCheckAppUpdate: () -> Unit = {},
+    onOpenAppUpdateDialog: () -> Unit = {},
+    onDismissAppUpdateDialog: () -> Unit = {},
+    onIgnoreAppUpdate: () -> Unit = {},
+    onStartAppUpdateDownload: () -> Unit = {},
+    onCancelAppUpdateDownload: () -> Unit = {},
+    onRequestInstallAppUpdate: (() -> Unit, (java.io.File) -> Unit) -> Unit = { _, _ -> }
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val comparePicking = state.compareMode as? CompareModeState.PickingSecond
     val compareActive = state.compareMode as? CompareModeState.Active
     val showBottomPill = comparePicking == null && (state.selectedKeys.isNotEmpty() || state.isImporting || state.isDeleting)
     val density = LocalDensity.current
-    val gridState = rememberLazyGridState()
+    val gridState = rememberLazyGridState(
+        prefetchStrategy = remember { SafeLazyGridPrefetchStrategy() }
+    )
     val systemDarkTheme = isSystemInDarkTheme()
     val isDarkTheme = when (state.settings.themeMode) {
         AppThemeMode.SYSTEM -> systemDarkTheme
@@ -490,16 +556,41 @@ internal fun CardPickMainContent(
 
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
 
-    // Live grid cell bounds & aspect ratios for true one-shot hero photo open/close transitions
+    // Cache visible/grouped photos across unrelated state updates (progress ticks, selection, scanning)
+    val visiblePhotos = remember(
+        state.allPhotos,
+        state.importFilter,
+        state.flagFilter,
+        state.selectedStarFilters,
+        state.selectedLookFilter,
+        state.lookLogSnapshot,
+        state.settings.enableRatingTools
+    ) {
+        computeVisiblePhotos(
+            allPhotos = state.allPhotos,
+            importFilter = state.importFilter,
+            flagFilter = state.flagFilter,
+            selectedStarFilters = state.selectedStarFilters,
+            selectedLookFilter = state.selectedLookFilter,
+            lookLogSnapshot = state.lookLogSnapshot,
+            enableRatingTools = state.settings.enableRatingTools
+        )
+    }
+    val groupedPhotos = remember(visiblePhotos) {
+        com.cardpick.app.data.groupPhotosByDate(visiblePhotos)
+    }
+
+    // Live grid cell bounds (plain HashMap — never read in composition, zero scroll-frame snapshot churn)
     var rootOffset by remember { mutableStateOf(Offset.Zero) }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
-    val photoBoundsMap = remember { mutableStateMapOf<String, Rect>() }
-    val burstPhotoBoundsMap = remember { mutableStateMapOf<String, Rect>() }
+    val photoBoundsMap = remember { HashMap<String, Rect>() }
+    val burstPhotoBoundsMap = remember { HashMap<String, Rect>() }
     val photoAspectRatios = remember { mutableStateMapOf<String, Float>() }
     var hiddenGridPhotoKey by remember { mutableStateOf<String?>(null) }
     var isPreviewDarkActive by remember { mutableStateOf(false) }
     var isCompareDarkActive by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
+    var showBatchWatermarkSheet by remember { mutableStateOf(false) }
     var compareAnchorDockRect by remember { mutableStateOf<Rect?>(null) }
     var compareSecondStartRect by remember { mutableStateOf<Rect?>(null) }
     var previewReturnFromDockRect by remember { mutableStateOf<Rect?>(null) }
@@ -521,8 +612,8 @@ internal fun CardPickMainContent(
 
     val burstDetectionMode = state.settings.burstDetectionMode
     val enableBurstStacking = state.settings.enableBurstStacking
-    val enableBurstAutoScoring = state.settings.enableBurstAutoScoring
-    val enableBurstOriginalEyeRefine = state.settings.enableBurstOriginalEyeRefine
+    val enableBurstAutoScoring = FeatureFlags.ENABLE_AI_SCORING && state.settings.enableBurstAutoScoring
+    val enableBurstOriginalEyeRefine = FeatureFlags.ENABLE_AI_SCORING && state.settings.enableBurstOriginalEyeRefine
     val portraitWeights = state.settings.portraitScoringWeights
 
     // Instant reactive weighted scores whenever raw evaluations or user weight sliders change
@@ -538,41 +629,52 @@ internal fun CardPickMainContent(
         }
     }
 
-    // Lightweight targeted 128KB EXIF probe ONLY for time-based burst candidates (never full-card scan)
+    val visiblePhotoKeys = remember(visiblePhotos) { visiblePhotos.map { it.key } }
+    val latestVisiblePhotos by rememberUpdatedState(visiblePhotos)
+
+    // Lightweight targeted 128KB EXIF probe ONLY for time-based burst candidates (keyed by stable photo keys, batched commits)
     LaunchedEffect(
         enableBurstStacking || comparePicking != null || compareActive != null,
         burstDetectionMode,
-        state.visiblePhotos,
+        visiblePhotoKeys,
         isInspection
     ) {
         if (isInspection) return@LaunchedEffect
         if (!enableBurstStacking && comparePicking == null && compareActive == null) return@LaunchedEffect
         if (burstDetectionMode != BurstDetectionMode.STRICT_BURST_ONLY) return@LaunchedEffect
-        val candidates = BurstTimeGrouper.findBurstExifProbeCandidates(state.visiblePhotos)
+        val candidates = BurstTimeGrouper.findBurstExifProbeCandidates(latestVisiblePhotos)
+        val pendingHints = HashMap<String, BurstExifHint>()
         for (photo in candidates) {
-            if (burstExifHints.containsKey(photo.key)) continue
+            if (burstExifHints.containsKey(photo.key) || pendingHints.containsKey(photo.key)) continue
             val meta = OtgThumbnailLoader.getCachedMetadata(photo)
                 ?: OtgThumbnailLoader.loadPhotoMetadata(view.context, photo)
             if (meta != null) {
-                burstExifHints[photo.key] = BurstExifHint(
+                pendingHints[photo.key] = BurstExifHint(
                     isContinuousBurst = meta.isContinuousBurst,
                     sequenceNumber = meta.burstSequenceNumber
                 )
+                if (pendingHints.size >= 8) {
+                    burstExifHints.putAll(pendingHints)
+                    pendingHints.clear()
+                }
             }
+        }
+        if (pendingHints.isNotEmpty()) {
+            burstExifHints.putAll(pendingHints)
         }
     }
 
-    // Stage 1: Zero-OTG background dHash & MediaPipe Face Landmarker scoring from locally cached MPF/thumbnails
+    // Stage 1: Zero-OTG background dHash & MediaPipe Face Landmarker scoring from locally cached MPF/thumbnails.
+    // Decoupled from burstExifHints.size so EXIF probes NEVER cancel/restart MediaPipe; commits batched every 8 photos.
     LaunchedEffect(
         enableBurstStacking,
         enableBurstAutoScoring,
         burstDetectionMode,
-        state.visiblePhotos,
-        burstExifHints.size,
+        visiblePhotoKeys,
         isInspection
     ) {
         if (isInspection || !enableBurstStacking) return@LaunchedEffect
-        val candidates = BurstTimeGrouper.findBurstExifProbeCandidates(state.visiblePhotos, maxCandidates = 64)
+        val candidates = BurstTimeGrouper.findBurstExifProbeCandidates(latestVisiblePhotos, maxCandidates = 64)
         if (candidates.isEmpty()) return@LaunchedEffect
 
         // Run up to 3 gentle passes so thumbnails that finish caching shortly after grid mount get picked up
@@ -580,30 +682,51 @@ internal fun CardPickMainContent(
         for (passIdx in passDelays.indices) {
             if (passDelays[passIdx] > 0L) delay(passDelays[passIdx])
             var anyMissingCache = false
+            val pendingHashes = HashMap<String, Long>()
+            val pendingEvals = HashMap<String, RawPortraitEvaluation>()
             for (photo in candidates) {
-                val cachedFile = OtgThumbnailLoader.getCachedPreviewFile(view.context, photo)
+                val cachedFile = withContext(Dispatchers.IO) {
+                    OtgThumbnailLoader.getCachedPreviewFile(view.context, photo)
+                }
                 if (cachedFile == null) {
                     anyMissingCache = true
                     continue
                 }
-                if (!burstDHashes.containsKey(photo.key)) {
-                    val hash = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                if (!burstDHashes.containsKey(photo.key) && !pendingHashes.containsKey(photo.key)) {
+                    val hash = withContext(Dispatchers.Default) {
                         BurstGrouper.computeDHashFromFile(cachedFile)
                     }
                     if (hash != null) {
-                        burstDHashes[photo.key] = hash
+                        pendingHashes[photo.key] = hash
                     }
                 }
-                if (enableBurstAutoScoring && !rawPortraitEvals.containsKey(photo.key)) {
+                if (enableBurstAutoScoring &&
+                    !rawPortraitEvals.containsKey(photo.key) &&
+                    !pendingEvals.containsKey(photo.key)
+                ) {
                     val eval = PortraitQualityScorer.evaluateFromCachedPreview(
                         context = view.context,
                         photo = photo,
                         cachedMetadata = OtgThumbnailLoader.getCachedMetadata(photo)
                     )
                     if (eval != null) {
-                        rawPortraitEvals[photo.key] = eval
+                        pendingEvals[photo.key] = eval
                     }
                 }
+                if (pendingHashes.size >= 8) {
+                    burstDHashes.putAll(pendingHashes)
+                    pendingHashes.clear()
+                }
+                if (pendingEvals.size >= 8) {
+                    rawPortraitEvals.putAll(pendingEvals)
+                    pendingEvals.clear()
+                }
+            }
+            if (pendingHashes.isNotEmpty()) {
+                burstDHashes.putAll(pendingHashes)
+            }
+            if (pendingEvals.isNotEmpty()) {
+                rawPortraitEvals.putAll(pendingEvals)
             }
             if (!anyMissingCache) break
         }
@@ -634,7 +757,7 @@ internal fun CardPickMainContent(
     }
 
     val compareBurstBadges by remember(
-        state.visiblePhotos,
+        visiblePhotos,
         effectiveComparePickingKey,
         burstDetectionMode,
         burstExifHints.size,
@@ -643,7 +766,7 @@ internal fun CardPickMainContent(
         derivedStateOf {
             if (effectiveComparePickingKey != null) {
                 BurstGrouper.detectFusedBurstGroups(
-                    photos = state.visiblePhotos,
+                    photos = visiblePhotos,
                     mode = burstDetectionMode,
                     exifHints = burstExifHints.toMap(),
                     dHashes = burstDHashes.toMap()
@@ -655,7 +778,9 @@ internal fun CardPickMainContent(
     }
 
     // Synchronize system status/navigation bar icon appearance with active theme, dark viewer, compare, and burst scrim
-    val isBurstDarkActive = openBurstGroupId != null && burstFocusProgress > 0.35f
+    val isBurstDarkActive by remember {
+        derivedStateOf { openBurstGroupId != null && burstFocusProgress > 0.35f }
+    }
     if (!isInspection) {
         SideEffect {
             val window = view.context.findActivity()?.window ?: return@SideEffect
@@ -666,12 +791,11 @@ internal fun CardPickMainContent(
         }
     }
 
-    val contentStage = when {
-        !state.hasSource -> MainContentStage.NO_SOURCE
-        state.isScanning -> MainContentStage.SCANNING
-        state.visiblePhotos.isEmpty() -> MainContentStage.EMPTY_FILTERED
-        else -> MainContentStage.PHOTO_GRID
-    }
+    val contentStage = resolveMainContentStage(
+        hasSource = state.hasSource,
+        isScanning = state.isScanning,
+        hasVisiblePhotos = visiblePhotos.isNotEmpty()
+    )
 
     val isGridScrolled by remember(contentStage) {
         derivedStateOf {
@@ -681,11 +805,8 @@ internal fun CardPickMainContent(
     }
 
     val gridBottomPadding by animateDpAsState(
-        targetValue = if (showBottomPill) 112.dp else 24.dp,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        targetValue = if (showBottomPill) 116.dp else 104.dp,
+        animationSpec = ExpressiveMotion.SpatialDpDefault,
         label = "gridBottom"
     )
 
@@ -698,8 +819,8 @@ internal fun CardPickMainContent(
     LaunchedEffect(fallbackRecommendationEvents) {
         fallbackRecommendationEvents.collect {
             val result = snackbarHostState.showSnackbar(
-                message = "系统读卡异常，建议开启 USB 直连",
-                actionLabel = "开启",
+                message = view.context.getString(R.string.snack_otg_unstable),
+                actionLabel = view.context.getString(R.string.snack_otg_enable_action),
                 withDismissAction = true,
                 duration = SnackbarDuration.Long
             )
@@ -710,7 +831,7 @@ internal fun CardPickMainContent(
     }
 
     val effectivePreviewKey = state.previewPhotoKey ?: compareExitUnderlayPreviewKey
-    val showPreview = effectivePreviewKey != null && state.visiblePhotos.isNotEmpty()
+    val showPreview = effectivePreviewKey != null && visiblePhotos.isNotEmpty()
     val isPreviewPreMountedUnderCompare = state.previewPhotoKey == null && compareExitUnderlayPreviewKey != null
 
     // Track preview open sessions synchronously so promoting compareExitUnderlayPreviewKey -> previewPhotoKey
@@ -739,7 +860,7 @@ internal fun CardPickMainContent(
 
     // True Predictive Back while picking Photo B: tracks live swipe progress on anchor dock & prompt bar,
     // and expands Photo A directly out of the left-edge anchor dock back into fullscreen on commit
-    PredictiveBackHandler(enabled = comparePicking != null && !state.showSettings) { progressFlow ->
+    PredictiveBackHandler(enabled = comparePicking != null) { progressFlow ->
         comparePickingBackReboundJob?.cancel()
         try {
             progressFlow.collect { backEvent ->
@@ -765,113 +886,55 @@ internal fun CardPickMainContent(
         }
     }
 
-    // Full opaque Settings slide + true Predictive Back (underlying home stays full-bleed during predictive swipe)
-    var keepSettingsMounted by remember { mutableStateOf(state.showSettings) }
-    val settingsOpenProgress = remember { Animatable(if (state.showSettings) 1f else 0f) }
-    val settingsPredictiveProgress = remember { Animatable(0f) }
-    var settingsPredictiveEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
-    var settingsExitViaPredictive by remember { mutableStateOf(false) }
-
-    LaunchedEffect(state.showSettings) {
-        if (state.showSettings) {
-            keepSettingsMounted = true
-            settingsExitViaPredictive = false
-            settingsPredictiveProgress.snapTo(0f)
-            settingsOpenProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 320, easing = EmphasizedDecelerate)
-            )
-        } else {
-            val exitDuration = if (settingsExitViaPredictive) 220 else 280
-            settingsOpenProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = tween(durationMillis = exitDuration, easing = FastOutSlowInEasing)
-            )
-            settingsPredictiveProgress.snapTo(0f)
-            settingsExitViaPredictive = false
-            keepSettingsMounted = false
-        }
+    // Top-level peer 3-tab state: 0 = 选片, 1 = A7C 插件, 2 = 设置
+    // AnimatedContent + SaveableStateHolder avoids flashing intermediate Page 1 when jumping directly between 选片 and 设置
+    var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var isSettingsInSubPage by remember { mutableStateOf(false) }
+    LaunchedEffect(activeTab) {
+        if (activeTab != 2) isSettingsInSubPage = false
     }
-
-    PredictiveBackHandler(enabled = state.showSettings && !state.isRunningDiagnostics) { progressFlow ->
-        try {
-            progressFlow.collect { backEvent ->
-                settingsPredictiveEdge = backEvent.swipeEdge
-                settingsPredictiveProgress.snapTo(backEvent.progress.coerceIn(0f, 1f))
-            }
-            settingsExitViaPredictive = true
-            onCloseSettings()
-        } catch (_: CancellationException) {
-            settingsPredictiveProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = 0.85f,
-                    stiffness = Spring.StiffnessMedium
-                )
-            )
-        }
-    }
-
-    val predPNow = settingsPredictiveProgress.value.coerceIn(0f, 1f)
-    val effectiveSettingsProgress = (
-        settingsOpenProgress.value * (1f - predPNow * 0.45f)
-        ).coerceIn(0f, 1f)
 
     // Root-level snackbar bottom offset adapts to whichever surface is currently on top
     val rootSnackbarBottomPadding by animateDpAsState(
         targetValue = when {
-            keepSettingsMounted && effectiveSettingsProgress > 0.3f -> 16.dp
+            activeTab == 2 && isSettingsInSubPage -> 16.dp
             showPreview || compareActive != null -> 92.dp
-            showBottomPill -> 96.dp
-            else -> 16.dp
+            showBottomPill -> 104.dp
+            else -> 92.dp
         },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        animationSpec = ExpressiveMotion.SpatialDpDefault,
         label = "rootSnackbarBottom"
     )
 
-    // Top-level peer 2-page HorizontalPager: Page 0 = Home (选片 / 空态), Page 1 = A7C 插件箱
-    val topPagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
-    val topPagePosition by remember {
-        derivedStateOf {
-            (topPagerState.currentPage + topPagerState.currentPageOffsetFraction).coerceIn(0f, 1f)
-        }
-    }
-    val allowTopPagerScroll = !showPreview &&
+    val tabStateHolder = rememberSaveableStateHolder()
+    val allowTopTabSwitch = !showPreview &&
         compareActive == null &&
         comparePicking == null &&
         openBurstGroupId == null &&
         state.selectedKeys.isEmpty() &&
         !showFilterSheet &&
-        !state.showSettings &&
-        !keepSettingsMounted &&
+        !showBatchWatermarkSheet &&
+        !state.showDirectCommitSheet &&
+        state.pendingDeletePhotos.isEmpty() &&
+        !state.isRunningDiagnostics &&
+        state.otgHealthState !is OtgHealthUiState.Running &&
+        !isSettingsInSubPage &&
         !state.isBusy
 
-    val topBarElevated = (topPagePosition < 0.5f && isGridScrolled) || topPagePosition >= 0.5f
-
     var pluginBackProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = topPagerState.currentPage == 1 && allowTopPagerScroll) { progressFlow ->
+    PredictiveBackHandler(enabled = activeTab != 0 && allowTopTabSwitch && !state.isRunningDiagnostics && !isSettingsInSubPage) { progressFlow ->
         try {
             progressFlow.collect { backEvent ->
                 pluginBackProgress = backEvent.progress.coerceIn(0f, 1f)
             }
             pluginBackProgress = 0f
-            topPagerState.animateScrollToPage(
-                page = 0,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            )
+            activeTab = 0
         } catch (_: CancellationException) {
             pluginBackProgress = 0f
         }
     }
 
     // Build date-grouped grid sections (pre-expanding bursts behind fullscreen curtain when folding to compare)
-    val groupedPhotos = state.groupedPhotos
     val shouldStackBurstsInGrid = enableBurstStacking && effectiveComparePickingKey == null
     val dateGridSections = remember(
         groupedPhotos,
@@ -1002,17 +1065,11 @@ internal fun CardPickMainContent(
                 rootSize = coords.size
             }
     ) {
-        // Primary home layer: parallax shift only during standard edge-to-edge slide;
-        // stays full-bleed (translationX = 0) during Predictive Back so neither left nor right edge ever reveals a gap!
-        val usePredictiveMotion = predPNow > 0.001f || settingsExitViaPredictive
+        // Primary home layer
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val p = effectiveSettingsProgress
-                    if (!usePredictiveMotion && p > 0.001f && rootSize.width > 0) {
-                        translationX = -rootSize.width * 0.18f * p
-                    }
                     val bp = burstFocusProgress.coerceIn(0f, 1f)
                     if (bp > 0.001f) {
                         val sinkScale = lerpFloat(1f, 0.94f, bp)
@@ -1026,18 +1083,36 @@ internal fun CardPickMainContent(
                 contentWindowInsets = WindowInsets(0, 0, 0, 0)
             ) { innerPadding ->
                 Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    HorizontalPager(
-                        state = topPagerState,
-                        userScrollEnabled = allowTopPagerScroll,
-                        beyondViewportPageCount = 1,
+                    AnimatedContent(
+                        targetState = activeTab,
+                        transitionSpec = {
+                            val forward = targetState > initialState
+                            val enterSlide = slideInHorizontally(
+                                initialOffsetX = { fullWidth ->
+                                    val delta = (fullWidth * 0.14f).roundToInt()
+                                    if (forward) delta else -delta
+                                },
+                                animationSpec = ExpressiveMotion.SpatialIntOffset
+                            ) + fadeIn(tween(220, easing = EmphasizedDecelerate))
+                            val exitSlide = slideOutHorizontally(
+                                targetOffsetX = { fullWidth ->
+                                    val delta = (fullWidth * 0.10f).roundToInt()
+                                    if (forward) -delta else delta
+                                },
+                                animationSpec = tween(150, easing = EmphasizedAccelerate)
+                            ) + fadeOut(tween(130, easing = EmphasizedAccelerate))
+                            (enterSlide togetherWith exitSlide).using(SizeTransform(clip = false))
+                        },
+                        label = "topLevelTabContent",
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                if (topPagerState.currentPage == 1 && pluginBackProgress > 0.001f && rootSize.width > 0) {
+                                if (activeTab != 0 && pluginBackProgress > 0.001f && rootSize.width > 0) {
                                     translationX = rootSize.width * 0.08f * pluginBackProgress
                                 }
                             }
                     ) { pageIndex ->
+                        tabStateHolder.SaveableStateProvider(key = "cardpick_tab_$pageIndex") {
                         if (pageIndex == 0) {
                             Box(modifier = Modifier.fillMaxSize()) {
                     AnimatedContent(
@@ -1058,7 +1133,7 @@ internal fun CardPickMainContent(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(top = statusBarTop + TOP_BAR_HEIGHT)
+                                        .padding(top = statusBarTop)
                                 ) {
                                     EmptySdCardView(
                                         hasAllFilesAccess = state.hasAllFilesAccess,
@@ -1073,24 +1148,25 @@ internal fun CardPickMainContent(
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .padding(top = statusBarTop + TOP_BAR_HEIGHT),
+                                        .padding(top = statusBarTop),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Surface(
-                                        shape = RoundedCornerShape(28.dp),
+                                        shape = RoundedCornerShape(32.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                                         tonalElevation = 2.dp,
                                         modifier = Modifier.padding(24.dp)
                                     ) {
                                         Column(
-                                            modifier = Modifier.padding(horizontal = 32.dp, vertical = 28.dp),
+                                            modifier = Modifier.padding(horizontal = 36.dp, vertical = 30.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
-                                            CircularProgressIndicator(strokeCap = StrokeCap.Round)
-                                            Spacer(Modifier.height(16.dp))
+                                            ExpressiveWavyLoadingIndicator(size = 52.dp)
+                                            Spacer(Modifier.height(18.dp))
                                             Text(
-                                                text = "扫描中…",
+                                                text = stringResource(R.string.scanning_sd_card),
                                                 style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
                                         }
@@ -1119,9 +1195,9 @@ internal fun CardPickMainContent(
                                         val hasActiveFilter = state.allPhotos.isNotEmpty() && state.hasActiveFilters
                                         Text(
                                             text = when {
-                                                state.allPhotos.isEmpty() -> "无 JPG 照片"
-                                                state.hasActiveFilters -> "当前筛选下无照片"
-                                                else -> "无照片"
+                                                state.allPhotos.isEmpty() -> stringResource(R.string.empty_no_jpg)
+                                                state.hasActiveFilters -> stringResource(R.string.empty_no_matching_photos)
+                                                else -> stringResource(R.string.empty_no_photos)
                                             },
                                             style = MaterialTheme.typography.titleMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1132,11 +1208,11 @@ internal fun CardPickMainContent(
                                                 onClick = onResetFilters,
                                                 shape = CircleShape
                                             ) {
-                                                Text("显示全部")
+                                                Text(stringResource(R.string.action_show_all))
                                             }
                                         } else {
                                             FilledTonalButton(onClick = onPickDirectory, shape = CircleShape) {
-                                                Text("更换目录")
+                                                Text(stringResource(R.string.action_change_folder))
                                             }
                                         }
                                     }
@@ -1148,7 +1224,7 @@ internal fun CardPickMainContent(
                                     gridState = gridState,
                                     gridColumns = state.settings.safeGridColumns,
                                     folderName = state.folderName,
-                                    visibleCount = state.visiblePhotos.size,
+                                    visibleCount = visiblePhotos.size,
                                     sections = dateGridSections,
                                     selectedKeys = state.selectedKeys,
                                     showRatingBadges = state.settings.enableRatingTools,
@@ -1203,105 +1279,109 @@ internal fun CardPickMainContent(
 
 
 
-                    // Opaque sticky Page 0 toolbar docked cleanly right below the 56dp TopBar (zero photo bleed / overlap)
-                    val stickyBarBg by animateColorAsState(
-                        targetValue = if (isGridScrolled) {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
-                        },
-                        animationSpec = tween(180),
-                        label = "page0StickyBarBg"
+                    // Seamless edge-to-edge progressive top gradient scrim (static Brush + deferred graphicsLayer alpha)
+                    val topScrimIntensity = animateFloatAsState(
+                        targetValue = if (isGridScrolled) 1f else 0.30f,
+                        animationSpec = tween(260, easing = EmphasizedDecelerate),
+                        label = "page0TopScrimIntensity"
                     )
+                    val topSurfaceColor = MaterialTheme.colorScheme.surface
+                    val topScrimBrush = remember(topSurfaceColor) {
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.00f to topSurfaceColor.copy(alpha = 0.94f),
+                                0.30f to topSurfaceColor.copy(alpha = 0.78f),
+                                0.56f to topSurfaceColor.copy(alpha = 0.44f),
+                                0.78f to topSurfaceColor.copy(alpha = 0.14f),
+                                1.00f to Color.Transparent
+                            )
+                        )
+                    }
                     AnimatedVisibility(
                         visible = state.hasSource && !state.isScanning,
                         enter = fadeIn(tween(220, easing = EmphasizedDecelerate)),
                         exit = fadeOut(tween(150)),
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .padding(top = statusBarTop + TOP_BAR_HEIGHT)
                             .fillMaxWidth()
-                            .background(stickyBarBg)
-                            .height(PAGE0_TOOLBAR_HEIGHT)
-                            .padding(horizontal = 16.dp)
                     ) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            AnimatedContent(
-                                targetState = effectiveComparePickingKey != null,
-                                transitionSpec = {
-                                    // Mutually-exclusive crossfade (exit finishes before enter starts) -> zero overlapping text!
-                                    fadeIn(tween(140, delayMillis = 80, easing = EmphasizedDecelerate)) togetherWith
-                                        fadeOut(tween(80, easing = EmphasizedAccelerate))
-                                },
-                                label = "topFloatingBarCompareMorph"
-                            ) { isPickingCompare ->
-                                val activeAnchorKey = effectiveComparePickingKey
-                                if (isPickingCompare && activeAnchorKey != null) {
-                                    ComparePickingPromptBar(
-                                        hasSameBurstHint = compareBurstBadges[activeAnchorKey] != null,
-                                        hasAnyBurstHint = compareBurstBadges.isNotEmpty(),
-                                        onCancel = {
-                                            previewReturnFromDockRect = compareAnchorDockRect
-                                            comparePickingBackProgress = 0f
-                                            onCancelComparePicking()
-                                        },
-                                        modifier = Modifier.graphicsLayer {
-                                            alpha = (1f - comparePickingBackProgress * 1.4f).coerceIn(0f, 1f)
-                                        }
-                                    )
-                                } else {
-                                    FloatingFilterAndSelectRow(
-                                        importFilter = state.importFilter,
-                                        enableRatingTools = state.settings.enableRatingTools,
-                                        flagFilter = state.flagFilter,
-                                        selectedStarFilters = state.selectedStarFilters,
-                                        allSelected = state.visiblePhotos.isNotEmpty() &&
-                                            state.visiblePhotos.all { it.key in state.selectedKeys },
-                                        hasVisiblePhotos = state.visiblePhotos.isNotEmpty(),
-                                        onOpenFilterSheet = { showFilterSheet = true },
-                                        onToggleSelectAll = onToggleSelectAll
-                                    )
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(statusBarTop + PAGE0_TOOLBAR_HEIGHT + 38.dp)
+                                    .graphicsLayer {
+                                        alpha = topScrimIntensity.value.coerceIn(0f, 1f)
+                                    }
+                                    .background(topScrimBrush)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .height(PAGE0_TOOLBAR_HEIGHT)
+                                    .padding(horizontal = 16.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedContent(
+                                    targetState = effectiveComparePickingKey != null,
+                                    transitionSpec = {
+                                        (scaleIn(
+                                            initialScale = 0.92f,
+                                            animationSpec = ExpressiveMotion.SpatialFast
+                                        ) + slideInVertically(
+                                            initialOffsetY = { -it / 4 },
+                                            animationSpec = ExpressiveMotion.SpatialIntOffset
+                                        ) + fadeIn(tween(170, delayMillis = 50, easing = EmphasizedDecelerate))) togetherWith
+                                            (scaleOut(
+                                                targetScale = 0.94f,
+                                                animationSpec = tween(110, easing = EmphasizedAccelerate)
+                                            ) + fadeOut(tween(90, easing = EmphasizedAccelerate)))
+                                    },
+                                    label = "topFloatingBarCompareMorph"
+                                ) { isPickingCompare ->
+                                    val activeAnchorKey = effectiveComparePickingKey
+                                    if (isPickingCompare && activeAnchorKey != null) {
+                                        ComparePickingPromptBar(
+                                            hasSameBurstHint = compareBurstBadges[activeAnchorKey] != null,
+                                            hasAnyBurstHint = compareBurstBadges.isNotEmpty(),
+                                            onCancel = {
+                                                previewReturnFromDockRect = compareAnchorDockRect
+                                                comparePickingBackProgress = 0f
+                                                onCancelComparePicking()
+                                            },
+                                            modifier = Modifier.graphicsLayer {
+                                                alpha = (1f - comparePickingBackProgress * 1.4f).coerceIn(0f, 1f)
+                                            }
+                                        )
+                                    } else {
+                                        FloatingFilterAndSelectRow(
+                                            importFilter = state.importFilter,
+                                            enableRatingTools = state.settings.enableRatingTools,
+                                            flagFilter = state.flagFilter,
+                                            selectedStarFilters = state.selectedStarFilters,
+                                            allSelected = visiblePhotos.isNotEmpty() &&
+                                                visiblePhotos.all { it.key in state.selectedKeys },
+                                            hasVisiblePhotos = visiblePhotos.isNotEmpty(),
+                                            showSyncXmpButton = state.hasPendingDirectCommit || state.isSyncingXmp,
+                                            isSyncingXmp = state.isSyncingXmp,
+                                            pendingCommitSummary = state.pendingCommitSummary,
+                                            hasStagedDeletes = state.stagedDeleteCount > 0,
+                                            isScanning = state.isScanning,
+                                            isScrolled = isGridScrolled,
+                                            onOpenFilterSheet = { showFilterSheet = true },
+                                            onToggleSelectAll = onToggleSelectAll,
+                                            onOpenDirectCommit = onOpenDirectCommitSheet,
+                                            onRefresh = onRefresh
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
 
-                    AnimatedVisibility(
-                        visible = showBottomPill,
-                        enter = slideInVertically(
-                            initialOffsetY = { it + 48 },
-                            animationSpec = spring(
-                                dampingRatio = 0.85f,
-                                stiffness = Spring.StiffnessMediumLow
-                            )
-                        ) + fadeIn(tween(200)),
-                        exit = slideOutVertically(
-                            targetOffsetY = { it + 48 },
-                            animationSpec = tween(200, easing = EmphasizedAccelerate)
-                        ) + fadeOut(tween(160)),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 16.dp)
-                    ) {
-                        FloatingActionPillBar(
-                            selectedCount = state.selectedKeys.size,
-                            isImporting = state.isImporting,
-                            importCompleted = state.importCompleted,
-                            importTotal = state.importTotal,
-                            isDeleting = state.isDeleting,
-                            deleteCompleted = state.deleteCompleted,
-                            deleteTotal = state.deleteTotal,
-                            onClear = onClearSelection,
-                            onDelete = onRequestDeleteSelected,
-                            onImport = onImportSelected
-                        )
-                    }
                             }
-                        } else {
+                        } else if (pageIndex == 1) {
                             PluginToolboxScreen(
                                 snapshot = state.pluginSnapshot,
                                 hasAllFilesAccess = state.hasAllFilesAccess,
@@ -1318,7 +1398,7 @@ internal fun CardPickMainContent(
                                 pendingUpdatePlan = state.pluginPendingUpdatePlan,
                                 assetLibraryScan = state.assetLibraryScan,
                                 isLoadingAssetLibrary = state.isLoadingAssetLibrary,
-                                topPadding = statusBarTop + TOP_BAR_HEIGHT,
+                                topPadding = statusBarTop,
                                 onRequestAllFilesAccess = onRequestAllFilesAccess,
                                 onPickDirectory = onPickDirectory,
                                 onRefresh = {
@@ -1338,6 +1418,8 @@ internal fun CardPickMainContent(
                                 onBindAssetLibraryTree = onBindAssetLibraryTree,
                                 onResetAssetLibraryToDefault = onResetAssetLibraryToDefault,
                                 onImportAssetLibraryItems = onImportAssetLibraryItems,
+                                onSaveConvertedSoundToLibrary = onSaveConvertedSoundToLibrary,
+                                onWriteConvertedSoundToSdCard = onWriteConvertedSoundToSdCard,
                                 onImportBinsBatch = onImportPluginBinsBatch,
                                 onResolvePickedFileName = onResolvePickedFileName,
                                 onImportMod = onImportPluginMod,
@@ -1347,52 +1429,116 @@ internal fun CardPickMainContent(
                                 onDeleteBin = onDeletePluginBin,
                                 onShowMessage = onShowMessage
                             )
+                        } else {
+                            SettingsScreen(
+                                settings = state.settings,
+                                folderName = state.folderName,
+                                hasSource = state.hasSource,
+                                isUsbDirectActive = state.isUsbDirectActive,
+                                isSyncingXmp = state.isSyncingXmp,
+                                unsyncedXmpCount = state.effectivePendingXmpCount,
+                                stagedDeleteCount = state.stagedDeleteCount,
+                                pendingCommitSummary = state.pendingCommitSummary,
+                                hasAllFilesAccess = state.hasAllFilesAccess,
+                                cacheSizeBytes = state.cacheSizeBytes,
+                                onRefreshCacheSize = onRefreshCacheSize,
+                                onClearCache = onClearCache,
+                                onSyncRatingsToCardXmp = onSyncRatingsToCardXmp,
+                                onPickDirectory = onPickDirectory,
+                                onRequestAllFilesAccess = onRequestAllFilesAccess,
+                                onUpdateSettings = onUpdateSettings,
+                                isRunningDiagnostics = state.isRunningDiagnostics,
+                                diagProgress = state.diagProgress,
+                                diagReport = state.diagReport,
+                                diagReportKind = state.diagReportKind,
+                                onRunDiagnostics = onRunDiagnostics,
+                                onRunUsbRawProbe = onRunUsbRawProbe,
+                                onCancelDiagnostics = onCancelDiagnostics,
+                                otgHealthState = state.otgHealthState,
+                                lastOtgHealthRecord = state.lastOtgHealthRecord,
+                                onRunOtgHealthCheck = onRunOtgHealthCheck,
+                                onCancelOtgHealthCheck = onCancelOtgHealthCheck,
+                                onResetOtgHealthState = onResetOtgHealthState,
+                                currentLanguage = currentLanguage,
+                                onChangeLanguage = onChangeLanguage,
+                                appUpdateState = state.appUpdateState,
+                                onCheckAppUpdate = onCheckAppUpdate,
+                                onOpenAppUpdateDialog = onOpenAppUpdateDialog,
+                                onShowMessage = onShowMessage,
+                                onSubPageActiveChanged = { isSettingsInSubPage = it }
+                            )
+                        }
                         }
                     }
 
-                    SeamlessCollapsingHeader(
-                        hasSource = state.hasSource,
-                        isScanning = state.isScanning || (topPagerState.currentPage == 1 && state.isLoadingPluginCard),
-                        showSyncXmpButton = (state.hasPendingDirectCommit || state.isSyncingXmp) && topPagePosition < 0.5f,
-                        isSyncingXmp = state.isSyncingXmp,
-                        pendingCommitSummary = state.pendingCommitSummary,
-                        hasStagedDeletes = state.stagedDeleteCount > 0,
-                        isElevated = topBarElevated,
-                        topPagePosition = topPagePosition,
-                        canSwitchPage = allowTopPagerScroll,
-                        onSelectPage = { targetPage ->
-                            screenScope.launch {
-                                topPagerState.animateScrollToPage(
-                                    page = targetPage,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioNoBouncy,
-                                        stiffness = Spring.StiffnessMediumLow
+                    // Unified M3 Expressive bottom floating dock: morphs smoothly between 3-tab Nav Dock and Batch Action Pill
+                    val showFloatingNav = !showBottomPill && comparePicking == null && !(activeTab == 2 && isSettingsInSubPage)
+                    Box(
+                        contentAlignment = Alignment.BottomCenter,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                    ) {
+                        AnimatedVisibility(
+                            visible = showFloatingNav,
+                            enter = slideInVertically(
+                                initialOffsetY = { it + 40 },
+                                animationSpec = ExpressiveMotion.SpatialIntOffset
+                            ) + fadeIn(tween(180)),
+                            exit = slideOutVertically(
+                                targetOffsetY = { it + 40 },
+                                animationSpec = tween(160, easing = EmphasizedAccelerate)
+                            ) + fadeOut(tween(120))
+                        ) {
+                            ExpressiveFloatingNavDock(
+                                destinations = listOf(
+                                    ExpressiveNavDestination(stringResource(R.string.nav_photos), Icons.Rounded.PhotoLibrary),
+                                    ExpressiveNavDestination(stringResource(R.string.nav_plugins), Icons.Rounded.Extension),
+                                    ExpressiveNavDestination(
+                                        label = stringResource(R.string.nav_settings),
+                                        icon = Icons.Rounded.Settings,
+                                        badgeDot = state.hasPendingDirectCommit
                                     )
-                                )
-                            }
-                        },
-                        onOpenDirectCommit = onOpenDirectCommitSheet,
-                        onRefresh = {
-                            if (topPagerState.currentPage == 1) {
-                                if (state.hasSource) onRefreshPluginCard() else onRefresh()
-                            } else {
-                                onRefresh()
-                            }
-                        },
-                        onOpenSettings = onOpenSettings,
-                        modifier = Modifier.align(Alignment.TopCenter)
-                    )
+                                ),
+                                selectedIndex = activeTab,
+                                onSelect = { targetPage ->
+                                    if (allowTopTabSwitch) {
+                                        activeTab = targetPage
+                                    }
+                                }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = showBottomPill,
+                            enter = slideInVertically(
+                                initialOffsetY = { it + 48 },
+                                animationSpec = ExpressiveMotion.SpatialIntOffset
+                            ) + fadeIn(tween(200)),
+                            exit = slideOutVertically(
+                                targetOffsetY = { it + 48 },
+                                animationSpec = tween(200, easing = EmphasizedAccelerate)
+                            ) + fadeOut(tween(160))
+                        ) {
+                            FloatingActionPillBar(
+                                selectedCount = state.selectedKeys.size,
+                                isImporting = state.isImporting,
+                                importCompleted = state.importCompleted,
+                                importTotal = state.importTotal,
+                                isDeleting = state.isDeleting,
+                                deleteCompleted = state.deleteCompleted,
+                                deleteTotal = state.deleteTotal,
+                                onClear = onClearSelection,
+                                onDelete = onRequestDeleteSelected,
+                                onWatermarkExport = { showBatchWatermarkSheet = true },
+                                onImport = onImportSelected
+                            )
+                        }
+                    }
                 }
             }
 
-            // Subtle depth scrim over main screen as Settings slides in
-            if (effectiveSettingsProgress > 0.001f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.28f * effectiveSettingsProgress))
-                )
-            }
         }
 
         // Phase 3: Burst focus fly-out overlay (background sinks & dims, burst photos fly out from stack card)
@@ -1433,19 +1579,19 @@ internal fun CardPickMainContent(
                     burstPhotoBoundsMap.clear()
                 },
                 skipOpenAnim = skipNextBurstOpenAnim,
-                backHandlerEnabled = compareActive == null
+                backHandlerEnabled = compareActive == null && !showPreview
             )
         }
 
         // True one-shot shared-bounds hero preview overlay (session-keyed so deleting or exiting Compare never restarts Hero)
         if (showPreview) {
             val initialIndex = remember(previewSessionId) {
-                state.visiblePhotos.indexOfFirst { it.key == effectivePreviewKey }.coerceAtLeast(0)
+                visiblePhotos.indexOfFirst { it.key == effectivePreviewKey }.coerceAtLeast(0)
             }
             val skipHeroForSession = remember(previewSessionId) { isPreviewPreMountedUnderCompare }
             key(previewSessionId) {
                 FullScreenPreviewOverlay(
-                    photos = state.visiblePhotos,
+                    photos = visiblePhotos,
                     initialIndex = initialIndex,
                     rootSize = rootSize,
                     lookupPhotoBounds = { photoKey ->
@@ -1473,15 +1619,21 @@ internal fun CardPickMainContent(
                     quickRatingStar = state.settings.quickRatingStar,
                     autoAdvanceAfterRating = state.settings.autoAdvanceAfterRating,
                     focusPointDisplayMode = state.settings.focusPointDisplayMode,
+                    watermarkPreviewStyle = state.settings.watermarkPreviewStyle,
+                    watermarkExportMode = state.settings.watermarkExportMode,
+                    watermarkExportResolution = state.settings.watermarkExportResolution,
+                    watermarkLookNameLanguage = state.settings.watermarkLookNameLanguage,
+                    resolveLookMatch = resolveLookMatch,
                     volumeNavigateEvents = volumeNavigateEvents,
                     onToggleRotateLandscape = onToggleRotateLandscape,
                     onSetRating = onSetRating,
                     onToggleFlag = onToggleFlag,
                     onToggleSelect = onToggleSelect,
                     onImportSingle = onImportSingle,
+                    onExportSingleWithWatermark = onExportSingleWithWatermark,
                     onDeleteSingle = onRequestDeleteSingle,
                     onShowMessage = onShowMessage,
-                    canCompare = state.visiblePhotos.size >= 2,
+                    canCompare = visiblePhotos.size >= 2,
                     onPrepareCompareFold = { photoKey ->
                         // Pre-expand bursts & switch sticky bar behind the opaque black curtain BEFORE fold starts!
                         preparingCompareAnchorKey = photoKey
@@ -1506,7 +1658,7 @@ internal fun CardPickMainContent(
 
         // Left-edge folded Photo A anchor dock during grid compare-picking
         if (comparePicking != null && !showPreview) {
-            val anchorPhoto = state.visiblePhotos.firstOrNull { it.key == comparePicking.anchorPhotoKey }
+            val anchorPhoto = visiblePhotos.firstOrNull { it.key == comparePicking.anchorPhotoKey }
                 ?: state.allPhotos.firstOrNull { it.key == comparePicking.anchorPhotoKey }
             if (anchorPhoto != null) {
                 CompareAnchorEdgeDock(
@@ -1528,7 +1680,7 @@ internal fun CardPickMainContent(
 
         // Dual-photo top/bottom split-screen synchronized comparison overlay
         if (compareActive != null) {
-            val allCompareCandidates = state.visiblePhotos.ifEmpty { state.allPhotos }
+            val allCompareCandidates = visiblePhotos.ifEmpty { state.allPhotos }
             val topPhoto = allCompareCandidates.firstOrNull { it.key == compareActive.topPhotoKey }
                 ?: state.allPhotos.firstOrNull { it.key == compareActive.topPhotoKey }
             val bottomPhoto = allCompareCandidates.firstOrNull { it.key == compareActive.bottomPhotoKey }
@@ -1611,77 +1763,6 @@ internal fun CardPickMainContent(
             }
         }
 
-        // Full opaque horizontal slide-in/out Settings page with seamless left/right Predictive Back
-        if (state.showSettings || keepSettingsMounted) {
-            val openP = settingsOpenProgress.value.coerceIn(0f, 1f)
-            val predP = predPNow
-            val edgeDir = if (settingsPredictiveEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
-            val isPredExit = settingsExitViaPredictive
-            val cornerDp = if (isPredExit) 28.dp else (predP * 28f).dp
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val w = rootSize.width.toFloat().coerceAtLeast(1f)
-                        if (isPredExit) {
-                            val baseScale = 1f - predP * 0.08f
-                            val exitScale = lerpFloat(0.86f, baseScale, openP)
-                            scaleX = exitScale
-                            scaleY = exitScale
-                            translationX = edgeDir * w * (0.06f * predP + 0.14f * (1f - openP))
-                            alpha = openP
-                        } else if (predP > 0.001f) {
-                            val predScale = 1f - predP * 0.08f
-                            scaleX = predScale
-                            scaleY = predScale
-                            translationX = edgeDir * w * 0.05f * predP
-                            alpha = 1f
-                        } else {
-                            translationX = w * (1f - openP)
-                            scaleX = 1f
-                            scaleY = 1f
-                            alpha = 1f
-                        }
-                        shadowElevation = if (predP > 0.01f || openP < 0.999f) 24f else 0f
-                        shape = RoundedCornerShape(cornerDp)
-                        clip = cornerDp > 0.5.dp
-                    }
-            ) {
-                SettingsScreen(
-                    settings = state.settings,
-                    folderName = state.folderName,
-                    hasSource = state.hasSource,
-                    isUsbDirectActive = state.isUsbDirectActive,
-                    isSyncingXmp = state.isSyncingXmp,
-                    unsyncedXmpCount = state.effectivePendingXmpCount,
-                    stagedDeleteCount = state.stagedDeleteCount,
-                    pendingCommitSummary = state.pendingCommitSummary,
-                    hasAllFilesAccess = state.hasAllFilesAccess,
-                    cacheSizeBytes = state.cacheSizeBytes,
-                    onRefreshCacheSize = onRefreshCacheSize,
-                    onClearCache = onClearCache,
-                    onSyncRatingsToCardXmp = onSyncRatingsToCardXmp,
-                    onPickDirectory = onPickDirectory,
-                    onRequestAllFilesAccess = onRequestAllFilesAccess,
-                    onUpdateSettings = onUpdateSettings,
-                    isRunningDiagnostics = state.isRunningDiagnostics,
-                    diagProgress = state.diagProgress,
-                    diagReport = state.diagReport,
-                    onRunDiagnostics = onRunDiagnostics,
-                    onRunUsbRawProbe = onRunUsbRawProbe,
-                    onCancelDiagnostics = onCancelDiagnostics,
-                    otgHealthState = state.otgHealthState,
-                    lastOtgHealthRecord = state.lastOtgHealthRecord,
-                    onRunOtgHealthCheck = onRunOtgHealthCheck,
-                    onCancelOtgHealthCheck = onCancelOtgHealthCheck,
-                    onResetOtgHealthState = onResetOtgHealthState,
-                    onShowMessage = onShowMessage,
-                    onClose = onCloseSettings
-                )
-            }
-        }
-
         // Root-level M3 Expressive rounded SnackbarHost: always visible above Grid, FullScreen Preview, and Settings
         SnackbarHost(
             hostState = snackbarHostState,
@@ -1731,295 +1812,75 @@ internal fun CardPickMainContent(
                 enableRatingTools = state.settings.enableRatingTools,
                 flagFilter = state.flagFilter,
                 selectedStarFilters = state.selectedStarFilters,
+                availableLooks = state.availableLooks,
+                selectedLookFilter = state.selectedLookFilter,
                 visibleCount = state.visiblePhotos.size,
                 totalCount = state.allPhotos.size,
                 hasActiveFilters = state.hasActiveFilters,
                 onSetImportFilter = onSetImportFilter,
                 onToggleFlagFilter = onToggleFlagFilter,
                 onToggleStarFilter = onToggleStarFilter,
+                onSetLookFilter = onSetLookFilter,
                 onResetFilters = onResetFilters,
                 onDismiss = { showFilterSheet = false }
             )
         }
-    }
-}
 
-@Composable
-private fun SeamlessCollapsingHeader(
-    hasSource: Boolean,
-    isScanning: Boolean,
-    showSyncXmpButton: Boolean,
-    isSyncingXmp: Boolean,
-    pendingCommitSummary: String,
-    hasStagedDeletes: Boolean,
-    isElevated: Boolean,
-    topPagePosition: Float,
-    canSwitchPage: Boolean,
-    onSelectPage: (Int) -> Unit,
-    onOpenDirectCommit: () -> Unit,
-    onRefresh: () -> Unit,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    // 100% opaque tonal shift on scroll / page 1: eliminates photo ghosting behind status bar and capsule switcher
-    val bgColor by animateColorAsState(
-        targetValue = if (isElevated) {
-            MaterialTheme.colorScheme.surfaceContainer
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        animationSpec = tween(180),
-        label = "topBarBg"
-    )
-
-    // Smooth on-demand rotation for Refresh icon: only runs while scanning, finishes current turn gracefully
-    val refreshSpinAngle = remember { Animatable(0f) }
-    LaunchedEffect(isScanning) {
-        if (isScanning) {
-            while (true) {
-                val nextTurn = refreshSpinAngle.value + 360f
-                refreshSpinAngle.animateTo(
-                    targetValue = nextTurn,
-                    animationSpec = tween(durationMillis = 850, easing = LinearEasing)
-                )
-            }
-        } else if (refreshSpinAngle.value % 360f > 0.5f) {
-            val finishAngle = ceil(refreshSpinAngle.value / 360f) * 360f
-            val remRatio = ((finishAngle - refreshSpinAngle.value) / 360f).coerceIn(0.15f, 1f)
-            refreshSpinAngle.animateTo(
-                targetValue = finishAngle,
-                animationSpec = tween(
-                    durationMillis = (520 * remRatio).roundToInt().coerceAtLeast(140),
-                    easing = EmphasizedDecelerate
-                )
+        if (showBatchWatermarkSheet && state.selectedKeys.isNotEmpty()) {
+            WatermarkExportPickerSheet(
+                photoCount = state.selectedKeys.size,
+                initialStyle = state.settings.watermarkPreviewStyle,
+                exportMode = state.settings.watermarkExportMode,
+                resolution = state.settings.watermarkExportResolution,
+                onDismiss = { showBatchWatermarkSheet = false },
+                onConfirm = { style ->
+                    showBatchWatermarkSheet = false
+                    onExportSelectedWithWatermark(style)
+                }
             )
-            refreshSpinAngle.snapTo(0f)
-        } else {
-            refreshSpinAngle.snapTo(0f)
         }
-    }
 
-    // Smooth on-demand rotation for XMP Sync icon
-    val syncSpinAngle = remember { Animatable(0f) }
-    LaunchedEffect(isSyncingXmp) {
-        if (isSyncingXmp) {
-            while (true) {
-                syncSpinAngle.animateTo(
-                    targetValue = syncSpinAngle.value - 360f,
-                    animationSpec = tween(durationMillis = 900, easing = LinearEasing)
-                )
-            }
-        } else {
-            syncSpinAngle.snapTo(0f)
-        }
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(bgColor)
-            .statusBarsPadding()
-            .height(TOP_BAR_HEIGHT)
-    ) {
-        // Compact Material 3 dual-page capsule switcher anchored cleanly on the single top bar row
-        TopPageCapsuleSwitcher(
-            pagePosition = topPagePosition,
-            enabled = canSwitchPage,
-            onSelectPage = onSelectPage,
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .padding(start = 16.dp)
-        )
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 6.dp)
+        if (state.appUpdateState.showDialog &&
+            state.pendingDeletePhotos.isEmpty() &&
+            !state.showDirectCommitSheet
         ) {
-            // Compact unified direct-commit pill: softly expands when USB direct-drive has pending XMP or staged deletes
-            AnimatedVisibility(
-                visible = showSyncXmpButton,
-                enter = expandHorizontally(
-                    animationSpec = tween(240, easing = EmphasizedDecelerate),
-                    expandFrom = Alignment.End
-                ) + fadeIn(tween(200, easing = EmphasizedDecelerate)),
-                exit = shrinkHorizontally(
-                    animationSpec = tween(180, easing = EmphasizedAccelerate),
-                    shrinkTowards = Alignment.End
-                ) + fadeOut(tween(140))
-            ) {
-                val pillBg = if (hasStagedDeletes && !isSyncingXmp) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.secondaryContainer
-                }
-                val pillFg = if (hasStagedDeletes && !isSyncingXmp) {
-                    MaterialTheme.colorScheme.onErrorContainer
-                } else {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = pillBg,
-                    contentColor = pillFg,
-                    onClick = { if (!isSyncingXmp) onOpenDirectCommit() },
-                    modifier = Modifier
-                        .padding(end = 4.dp)
-                        .height(34.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.padding(horizontal = 10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Sync,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .graphicsLayer {
-                                    rotationZ = syncSpinAngle.value
-                                }
+            val updateContext = LocalContext.current
+            val openUnknownSources: () -> Unit = {
+                runCatching {
+                    updateContext.startActivity(com.cardpick.app.data.AppUpdater.buildUnknownSourcesIntent(updateContext))
+                }.onFailure { err ->
+                    onShowMessage(
+                        updateContext.getString(
+                            R.string.app_update_err_open_settings,
+                            err.message ?: err.javaClass.simpleName
                         )
-                        Text(
-                            text = if (isSyncingXmp) {
-                                "提交中…"
-                            } else {
-                                pendingCommitSummary.ifBlank { "待提交" }
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 128.dp)
-                        )
-                    }
-                }
-            }
-
-            AnimatedVisibility(
-                visible = hasSource || topPagePosition > 0.5f,
-                enter = expandHorizontally(
-                    animationSpec = tween(220, easing = EmphasizedDecelerate),
-                    expandFrom = Alignment.End
-                ) + fadeIn(tween(180)),
-                exit = shrinkHorizontally(
-                    animationSpec = tween(160, easing = EmphasizedAccelerate),
-                    shrinkTowards = Alignment.End
-                ) + fadeOut(tween(120))
-            ) {
-                IconButton(onClick = onRefresh) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "刷新",
-                        modifier = Modifier.graphicsLayer {
-                            rotationZ = refreshSpinAngle.value
-                        }
                     )
                 }
             }
-
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Rounded.Settings, contentDescription = "设置")
-            }
-        }
-    }
-}
-
-@Composable
-private fun TopPageCapsuleSwitcher(
-    pagePosition: Float,
-    enabled: Boolean,
-    onSelectPage: (Int) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val p = pagePosition.coerceIn(0f, 1f)
-    val tab0Width = 62.dp
-    val tab1Width = 84.dp
-    val innerPad = 3.dp
-    val indicatorOffsetX = lerpDp(0.dp, tab0Width, p)
-    val indicatorWidth = lerpDp(tab0Width, tab1Width, p)
-
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-        modifier = modifier.height(36.dp)
-    ) {
-        Box(
-            modifier = Modifier.padding(innerPad)
-        ) {
-            // Sliding M3 Expressive capsule indicator synced 1:1 with HorizontalPager swipe
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier
-                    .offset(x = indicatorOffsetX)
-                    .width(indicatorWidth)
-                    .fillMaxHeight()
-            ) {}
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxHeight()
-            ) {
-                val tab0Color = lerpColor(
-                    start = MaterialTheme.colorScheme.onSecondaryContainer,
-                    stop = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fraction = p
-                )
-                val tab1Color = lerpColor(
-                    start = MaterialTheme.colorScheme.onSurfaceVariant,
-                    stop = MaterialTheme.colorScheme.onSecondaryContainer,
-                    fraction = p
-                )
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .width(tab0Width)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .clickable(
-                            enabled = enabled,
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onSelectPage(0) }
+            val launchApkInstaller: (java.io.File) -> Unit = { apkFile ->
+                runCatching {
+                    updateContext.startActivity(com.cardpick.app.data.AppUpdater.buildInstallApkIntent(updateContext, apkFile))
+                }.onFailure { err ->
+                    onShowMessage(
+                        updateContext.getString(
+                            R.string.app_update_err_launch_installer,
+                            err.message ?: err.javaClass.simpleName
                         )
-                ) {
-                    Text(
-                        text = "选片",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (p < 0.5f) FontWeight.SemiBold else FontWeight.Medium,
-                        color = tab0Color,
-                        maxLines = 1
-                    )
-                }
-
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .width(tab1Width)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .clickable(
-                            enabled = enabled,
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = { onSelectPage(1) }
-                        )
-                ) {
-                    Text(
-                        text = "A7C 插件",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (p >= 0.5f) FontWeight.SemiBold else FontWeight.Medium,
-                        color = tab1Color,
-                        maxLines = 1
                     )
                 }
             }
+            AppUpdateDialog(
+                updateState = state.appUpdateState,
+                onStartDownload = onStartAppUpdateDownload,
+                onCancelDownload = onCancelAppUpdateDownload,
+                onRequestInstall = {
+                    onRequestInstallAppUpdate(openUnknownSources, launchApkInstaller)
+                },
+                onOpenPermissionSettings = openUnknownSources,
+                onRetryCheck = onCheckAppUpdate,
+                onIgnoreVersion = onIgnoreAppUpdate,
+                onDismiss = onDismissAppUpdateDialog
+            )
         }
     }
 }
@@ -2031,19 +1892,21 @@ private fun ComparePickingPromptBar(
     onCancel: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        shadowElevation = 3.dp,
-        tonalElevation = 2.dp,
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+        shadowElevation = 8.dp,
+        tonalElevation = 6.dp,
         modifier = modifier
             .fillMaxWidth()
-            .height(FLOATING_BAR_HEIGHT)
+            .height(42.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = 14.dp, end = 6.dp),
+                .padding(start = 15.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -2059,28 +1922,39 @@ private fun ComparePickingPromptBar(
                     modifier = Modifier.size(18.dp)
                 )
                 val promptText = when {
-                    hasSameBurstHint -> "选择对比照片 · 已标出同组连拍"
-                    hasAnyBurstHint -> "选择对比照片 · 已标出连拍组"
-                    else -> "轻点选择第二张对比照片"
+                    hasSameBurstHint -> stringResource(R.string.compare_pick_same_burst)
+                    hasAnyBurstHint -> stringResource(R.string.compare_pick_any_burst)
+                    else -> stringResource(R.string.compare_pick_second)
                 }
                 Text(
                     text = promptText,
                     style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            TextButton(
-                onClick = onCancel,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+            Surface(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onCancel()
+                },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.45f),
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.height(34.dp)
             ) {
-                Text(
-                    text = "取消",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 14.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.common_cancel),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
     }
@@ -2094,12 +1968,18 @@ private fun FloatingFilterAndSelectRow(
     selectedStarFilters: Set<Int>,
     allSelected: Boolean,
     hasVisiblePhotos: Boolean,
+    showSyncXmpButton: Boolean,
+    isSyncingXmp: Boolean,
+    pendingCommitSummary: String,
+    hasStagedDeletes: Boolean,
+    isScanning: Boolean,
+    isScrolled: Boolean,
     onOpenFilterSheet: () -> Unit,
-    onToggleSelectAll: () -> Unit
+    onToggleSelectAll: () -> Unit,
+    onOpenDirectCommit: () -> Unit,
+    onRefresh: () -> Unit
 ) {
-    val pillContainer = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
-    val pillBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
+    val haptic = LocalHapticFeedback.current
     val activeFilterParts = buildList {
         if (importFilter != ImportFilter.ALL) add(importFilter.label)
         if (enableRatingTools) {
@@ -2109,25 +1989,11 @@ private fun FloatingFilterAndSelectRow(
         }
     }
     val hasActiveFilter = activeFilterParts.isNotEmpty()
-    val filterSummary = if (hasActiveFilter) activeFilterParts.joinToString(" · ") else "筛选"
-
-    val filterBg by animateColorAsState(
-        targetValue = if (hasActiveFilter) {
-            MaterialTheme.colorScheme.primaryContainer
-        } else {
-            pillContainer
-        },
-        animationSpec = tween(220),
-        label = "unifiedFilterBg"
-    )
-    val filterFg by animateColorAsState(
-        targetValue = if (hasActiveFilter) {
-            MaterialTheme.colorScheme.onPrimaryContainer
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        animationSpec = tween(220),
-        label = "unifiedFilterFg"
+    val filterSummary = if (hasActiveFilter) activeFilterParts.joinToString(" · ") else stringResource(R.string.filter_button)
+    val floatingShadow by animateDpAsState(
+        targetValue = if (isScrolled) 8.dp else 2.dp,
+        animationSpec = ExpressiveMotion.SpatialDpDefault,
+        label = "topPillFloatingShadow"
     )
 
     Row(
@@ -2135,101 +2001,164 @@ private fun FloatingFilterAndSelectRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Surface(
-            onClick = onOpenFilterSheet,
-            shape = CircleShape,
-            color = filterBg,
-            contentColor = filterFg,
-            border = pillBorder,
-            tonalElevation = 1.dp,
-            shadowElevation = 0.dp,
-            modifier = Modifier.height(FLOATING_BAR_HEIGHT)
+        ExpressiveMorphingActionPill(
+            label = filterSummary,
+            icon = Icons.Rounded.FilterList,
+            active = hasActiveFilter,
+            floating = true,
+            elevated = isScrolled,
+            onClick = onOpenFilterSheet
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMedium
-                        )
-                    )
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            AnimatedVisibility(
+                visible = showSyncXmpButton,
+                enter = scaleIn(
+                    initialScale = 0.85f,
+                    animationSpec = ExpressiveMotion.SpatialFast
+                ) + fadeIn(tween(160)),
+                exit = scaleOut(targetScale = 0.85f, animationSpec = tween(120)) + fadeOut(tween(120))
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.FilterList,
-                    contentDescription = "筛选照片",
-                    modifier = Modifier.size(17.dp)
-                )
-                Text(
-                    text = filterSummary,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (hasActiveFilter) FontWeight.SemiBold else FontWeight.Medium,
-                    maxLines = 1
-                )
+                val commitBg = if (hasStagedDeletes) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.tertiaryContainer
+                }
+                val commitFg = if (hasStagedDeletes) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                }
+                Surface(
+                    onClick = onOpenDirectCommit,
+                    enabled = !isSyncingXmp,
+                    shape = CircleShape,
+                    color = commitBg,
+                    contentColor = commitFg,
+                    tonalElevation = 4.dp,
+                    shadowElevation = floatingShadow,
+                    modifier = Modifier.height(42.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 13.dp)
+                    ) {
+                        if (isSyncingXmp) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = commitFg,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Sync,
+                                contentDescription = stringResource(R.string.topbar_write_to_card_cd),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Text(
+                            text = if (isSyncingXmp) stringResource(R.string.topbar_writing) else pendingCommitSummary.ifBlank { stringResource(R.string.topbar_pending_write) },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
-        }
 
-        val selectBg by animateColorAsState(
-            targetValue = if (allSelected) {
-                MaterialTheme.colorScheme.secondaryContainer
-            } else {
-                pillContainer
-            },
-            animationSpec = tween(220),
-            label = "selectAllBg"
-        )
-        val selectFg by animateColorAsState(
-            targetValue = if (allSelected) {
-                MaterialTheme.colorScheme.onSecondaryContainer
-            } else {
-                MaterialTheme.colorScheme.onSurface
-            },
-            animationSpec = tween(220),
-            label = "selectAllFg"
-        )
-
-        Surface(
-            onClick = onToggleSelectAll,
-            enabled = hasVisiblePhotos,
-            shape = CircleShape,
-            color = selectBg,
-            contentColor = selectFg,
-            border = pillBorder,
-            tonalElevation = 1.dp,
-            shadowElevation = 0.dp,
-            modifier = Modifier.height(FLOATING_BAR_HEIGHT)
-        ) {
-            Row(
-                modifier = Modifier
-                    .animateContentSize(
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioNoBouncy,
-                            stiffness = Spring.StiffnessMedium
-                        )
-                    )
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // M3 Expressive Floating Action Capsule echoing the bottom nav dock materiality
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.95f),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.36f)
+                ),
+                tonalElevation = 6.dp,
+                shadowElevation = floatingShadow,
+                modifier = Modifier.height(42.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.DoneAll,
-                    contentDescription = null,
-                    modifier = Modifier.size(17.dp)
-                )
-                Spacer(Modifier.width(5.dp))
-                AnimatedContent(
-                    targetState = allSelected,
-                    transitionSpec = {
-                        fadeIn(tween(180)) togetherWith fadeOut(tween(140))
-                    },
-                    label = "selectAllLabel"
-                ) { isAll ->
-                    Text(
-                        text = if (isAll) "取消全选" else "全选",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Medium
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(3.dp)
+                ) {
+                    val selectBg by animateColorAsState(
+                        targetValue = if (allSelected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            Color.Transparent
+                        },
+                        animationSpec = ExpressiveMotion.EffectsColor,
+                        label = "topSelectInnerBg"
                     )
+                    val selectFg by animateColorAsState(
+                        targetValue = if (allSelected) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        animationSpec = ExpressiveMotion.EffectsColor,
+                        label = "topSelectInnerFg"
+                    )
+                    Surface(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleSelectAll()
+                        },
+                        enabled = hasVisiblePhotos,
+                        shape = CircleShape,
+                        color = selectBg,
+                        contentColor = selectFg,
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier
+                                .animateContentSize(animationSpec = ExpressiveMotion.SpatialIntSize)
+                                .padding(horizontal = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DoneAll,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (allSelected) stringResource(R.string.common_deselect_all) else stringResource(R.string.common_select_all),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (allSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRefresh()
+                        },
+                        enabled = !isScanning,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        if (isScanning) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.common_refresh),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2243,12 +2172,15 @@ private fun FilterBottomSheet(
     enableRatingTools: Boolean,
     flagFilter: FlagFilter,
     selectedStarFilters: Set<Int>,
+    availableLooks: List<String> = emptyList(),
+    selectedLookFilter: String? = null,
     visibleCount: Int,
     totalCount: Int,
     hasActiveFilters: Boolean,
     onSetImportFilter: (ImportFilter) -> Unit,
     onToggleFlagFilter: (FlagFilter) -> Unit,
     onToggleStarFilter: (Int) -> Unit,
+    onSetLookFilter: (String?) -> Unit = {},
     onResetFilters: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -2269,37 +2201,52 @@ private fun FilterBottomSheet(
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(verticalArrangement = Arrangement.Center) {
                     Text(
-                        text = "筛选照片",
+                        text = stringResource(R.string.filter_sheet_title),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "当前匹配 $visibleCount / $totalCount 张",
+                        text = stringResource(R.string.filter_match_count, visibleCount, totalCount),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 AnimatedVisibility(
                     visible = hasActiveFilters,
-                    enter = fadeIn(tween(160)),
-                    exit = fadeOut(tween(120))
+                    enter = scaleIn(
+                        initialScale = 0.85f,
+                        animationSpec = ExpressiveMotion.SpatialFast
+                    ) + fadeIn(tween(160)),
+                    exit = scaleOut(
+                        targetScale = 0.85f,
+                        animationSpec = tween(120)
+                    ) + fadeOut(tween(120))
                 ) {
-                    TextButton(onClick = onResetFilters) {
-                        Text("重置")
+                    TextButton(
+                        onClick = onResetFilters,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.common_reset),
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "导入状态",
+                    text = stringResource(R.string.filter_import_status),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary
@@ -2345,7 +2292,7 @@ private fun FilterBottomSheet(
                     val starSummary = formatSelectedStarsSummary(selectedStarFilters)
                     if (starSummary.isNotEmpty()) add(starSummary)
                 }
-                val evalSummaryText = if (evalSummaryParts.isEmpty()) "不限" else evalSummaryParts.joinToString(" · ")
+                val evalSummaryText = if (evalSummaryParts.isEmpty()) stringResource(R.string.filter_any) else evalSummaryParts.joinToString(" · ")
                 val hasEvalSelection = evalSummaryParts.isNotEmpty()
 
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2355,7 +2302,7 @@ private fun FilterBottomSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "星级与标记",
+                            text = stringResource(R.string.filter_rating_and_flag),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
@@ -2439,7 +2386,7 @@ private fun FilterBottomSheet(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Block,
-                                        contentDescription = "筛选弃用照片",
+                                        contentDescription = stringResource(R.string.filter_rejected_cd),
                                         tint = rejFg,
                                         modifier = Modifier.size(20.dp)
                                     )
@@ -2455,7 +2402,7 @@ private fun FilterBottomSheet(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Flag,
-                                        contentDescription = "筛选选取照片",
+                                        contentDescription = stringResource(R.string.filter_picked_cd),
                                         tint = pickFg,
                                         modifier = Modifier.size(20.dp)
                                     )
@@ -2540,7 +2487,7 @@ private fun FilterBottomSheet(
                                     ) {
                                         Icon(
                                             imageVector = if (selected) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                            contentDescription = "筛选 $star 星照片",
+                                            contentDescription = stringResource(R.string.filter_star_cd, star),
                                             tint = starTint,
                                             modifier = Modifier
                                                 .size(22.dp)
@@ -2557,6 +2504,50 @@ private fun FilterBottomSheet(
                 }
             }
 
+            if (availableLooks.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.filter_look_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        availableLooks.forEach { lookName ->
+                            val selected = selectedLookFilter.equals(lookName, ignoreCase = true)
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetLookFilter(lookName) },
+                                shape = CircleShape,
+                                label = {
+                                    Text(
+                                        text = lookName,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                },
+                                leadingIcon = if (selected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else null,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
             Button(
                 onClick = onDismiss,
                 shape = CircleShape,
@@ -2565,7 +2556,7 @@ private fun FilterBottomSheet(
                     .height(48.dp)
             ) {
                 Text(
-                    text = if (visibleCount > 0) "查看 $visibleCount 张照片" else "完成",
+                    text = if (visibleCount > 0) stringResource(R.string.filter_view_count, visibleCount) else stringResource(R.string.common_done),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -2584,6 +2575,7 @@ private fun DeleteConfirmDialog(
     onStageForCommit: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val photoCount = photos.size
     val rawCount = if (linkedDeleteRelated) photos.sumOf { p -> p.relatedFiles.count { it.isRaw } } else 0
     val cropCount = if (linkedDeleteRelated) photos.count { it.hasCrop } else 0
@@ -2593,38 +2585,43 @@ private fun DeleteConfirmDialog(
     } else {
         photos.sumOf { it.sizeBytes }
     }
+    val sep = context.getString(R.string.common_list_separator)
 
-    val title = if (photoCount == 1) "删除这张照片？" else "删除 $photoCount 张照片？"
+    val title = if (photoCount == 1) {
+        stringResource(R.string.delete_dialog_title_single)
+    } else {
+        stringResource(R.string.delete_dialog_title_multi, photoCount)
+    }
 
     val bodyText = buildString {
         if (photoCount == 1) {
             val single = photos.first()
-            append("将从 SD 卡永久删除 ${single.name}")
+            append(context.getString(R.string.delete_dialog_single_body, single.name))
             if (linkedDeleteRelated) {
                 val relatedParts = buildList {
                     single.relatedFiles.forEach { add(it.name) }
                     single.croppedVariant?.let { add("CROP/${it.name}") }
                 }
                 if (relatedParts.isNotEmpty()) {
-                    append("，并一并删除关联文件 ${relatedParts.joinToString("、")}")
+                    append(context.getString(R.string.delete_dialog_single_related, relatedParts.joinToString(sep)))
                 }
             }
-            append("（共 ${formatSize(totalBytes)}）。")
+            append(context.getString(R.string.delete_dialog_size_paren, formatSize(totalBytes)))
         } else {
-            append("将从 SD 卡永久删除 $photoCount 张 JPG")
+            append(context.getString(R.string.delete_dialog_multi_body, photoCount))
             val extras = buildList {
-                if (rawCount > 0) add("$rawCount 个 RAW")
-                if (cropCount > 0) add("$cropCount 张裁切图")
-                if (sidecarCount > 0) add("$sidecarCount 个关联文件")
+                if (rawCount > 0) add(context.getString(R.string.delete_extra_raw, rawCount))
+                if (cropCount > 0) add(context.getString(R.string.delete_extra_crop, cropCount))
+                if (sidecarCount > 0) add(context.getString(R.string.delete_extra_sidecar, sidecarCount))
             }
             if (extras.isNotEmpty()) {
-                append("，以及关联的 ${extras.joinToString("、")}")
+                append(context.getString(R.string.delete_dialog_multi_related, extras.joinToString(sep)))
             }
-            append("（共释放 ${formatSize(totalBytes)}）。")
+            append(context.getString(R.string.delete_dialog_free_size, formatSize(totalBytes)))
         }
-        append("\n\n删除后无法恢复。")
+        append(context.getString(R.string.delete_dialog_cannot_undo))
         if (hasSonyAvfInfo) {
-            append("\n相机回放若提示图像数据库错误，按机身提示点击恢复即可，不会影响照片。")
+            append(context.getString(R.string.delete_dialog_camera_db_note))
         }
     }
 
@@ -2657,14 +2654,14 @@ private fun DeleteConfirmDialog(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("加入待提交（稍后与评价一并写卡）")
+                        Text(stringResource(R.string.delete_action_queue))
                     }
                 }
             }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
-                Text("取消")
+                Text(stringResource(R.string.common_cancel))
             }
         },
         confirmButton = {
@@ -2676,7 +2673,7 @@ private fun DeleteConfirmDialog(
                     contentColor = MaterialTheme.colorScheme.onError
                 )
             ) {
-                Text(if (isUsbDirectActive) "立即删除" else "删除")
+                Text(stringResource(if (isUsbDirectActive) R.string.delete_action_now else R.string.common_delete))
             }
         }
     )
@@ -2717,14 +2714,16 @@ private fun DirectCommitBottomSheet(
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 24.dp)
         ) {
+            val context = LocalContext.current
+            val sep = stringResource(R.string.common_list_separator)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "提交待写回变更",
+                    text = stringResource(R.string.pending_dialog_title),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "将一次性切换至系统存储通道写入 SD 卡并自动恢复直连，请勿拔卡。",
+                    text = stringResource(R.string.pending_dialog_subtitle),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -2751,7 +2750,7 @@ private fun DirectCommitBottomSheet(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "写回 $effectivePendingXmpCount 项评价 (.xmp)",
+                                text = stringResource(R.string.pending_dialog_xmp_item, effectivePendingXmpCount),
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium
                             )
@@ -2777,19 +2776,19 @@ private fun DirectCommitBottomSheet(
                                 )
                                 Column {
                                     Text(
-                                        text = "永久删除 $delCount 张照片",
+                                        text = stringResource(R.string.pending_dialog_delete_item, delCount),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
                                         color = MaterialTheme.colorScheme.error
                                     )
                                     val extras = buildList {
-                                        if (delRawCount > 0) add("$delRawCount 个 RAW")
-                                        if (delCropCount > 0) add("$delCropCount 张裁切图")
+                                        if (delRawCount > 0) add(context.getString(R.string.delete_extra_raw, delRawCount))
+                                        if (delCropCount > 0) add(context.getString(R.string.delete_extra_crop, delCropCount))
                                     }
                                     val sub = if (extras.isNotEmpty()) {
-                                        "含 ${extras.joinToString("、")} · 释放 ${formatSize(delBytes)}，不可恢复"
+                                        stringResource(R.string.pending_dialog_delete_detail_with_extras, extras.joinToString(sep), formatSize(delBytes))
                                     } else {
-                                        "释放 ${formatSize(delBytes)}，删除后无法恢复"
+                                        stringResource(R.string.pending_dialog_delete_detail, formatSize(delBytes))
                                     }
                                     Text(
                                         text = sub,
@@ -2799,14 +2798,14 @@ private fun DirectCommitBottomSheet(
                                 }
                             }
                             TextButton(onClick = onClearStagedDeletes) {
-                                Text("清空")
+                                Text(stringResource(R.string.common_clear))
                             }
                         }
                     }
 
                     if (effectivePendingXmpCount == 0 && delCount == 0) {
                         Text(
-                            text = "当前没有待提交的评价或待删照片。",
+                            text = stringResource(R.string.pending_dialog_empty),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -2826,7 +2825,7 @@ private fun DirectCommitBottomSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text("将 $unstagedRejectedCount 张弃用照片加入待删")
+                    Text(stringResource(R.string.pending_dialog_stage_rejected, unstagedRejectedCount))
                 }
             }
 
@@ -2838,7 +2837,7 @@ private fun DirectCommitBottomSheet(
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
                 val canSubmit = effectivePendingXmpCount > 0 || delCount > 0
                 Button(
@@ -2854,7 +2853,7 @@ private fun DirectCommitBottomSheet(
                     },
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text(if (delCount > 0) "确认提交并删除" else "立即提交")
+                    Text(stringResource(if (delCount > 0) R.string.pending_dialog_confirm_delete else R.string.pending_dialog_confirm_write))
                 }
             }
         }
@@ -2901,45 +2900,46 @@ private fun EmptySdCardView(
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 20.dp),
+            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 92.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.weight(0.75f))
 
+        // M3 Expressive Hero Moment: 12-lobe soft-burst centerpiece
         Box(
-            modifier = Modifier.size(164.dp),
+            modifier = Modifier.size(180.dp),
             contentAlignment = Alignment.Center
         ) {
             Surface(
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(28.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier
-                    .size(width = 88.dp, height = 98.dp)
+                    .size(width = 96.dp, height = 104.dp)
                     .graphicsLayer {
                         rotationZ = backTilt
-                        translationX = -10f
+                        translationX = -16f
                         translationY = floatY * 0.5f
                     }
             ) {}
 
             Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier
-                    .size(width = 88.dp, height = 98.dp)
+                    .size(width = 96.dp, height = 104.dp)
                     .graphicsLayer {
                         rotationZ = midTilt
-                        translationX = 10f
+                        translationX = 16f
                         translationY = -floatY * 0.5f
                     }
             ) {}
 
             Surface(
-                shape = RoundedCornerShape(26.dp),
+                shape = ExpressiveSoftBurstShape(lobes = 12, depthFraction = 0.08f),
                 color = MaterialTheme.colorScheme.primaryContainer,
-                tonalElevation = 2.dp,
+                tonalElevation = 3.dp,
                 modifier = Modifier
-                    .size(width = 90.dp, height = 100.dp)
+                    .size(124.dp)
                     .graphicsLayer {
                         translationY = floatY
                     }
@@ -2949,7 +2949,7 @@ private fun EmptySdCardView(
                         imageVector = Icons.Rounded.SdCard,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(48.dp)
                     )
                 }
             }
@@ -2958,7 +2958,7 @@ private fun EmptySdCardView(
         Spacer(Modifier.height(24.dp))
 
         Text(
-            text = if (hasAllFilesAccess) "请插入 SD 卡" else "开启自动识别",
+            text = stringResource(if (hasAllFilesAccess) R.string.empty_insert_card_title else R.string.empty_enable_auto_read_title),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurface,
@@ -2968,11 +2968,7 @@ private fun EmptySdCardView(
         Spacer(Modifier.height(8.dp))
 
         Text(
-            text = if (hasAllFilesAccess) {
-                "连接读卡器后自动读取相机 JPG"
-            } else {
-                "授权后插卡自动识别 DCIM 目录"
-            },
+            text = stringResource(if (hasAllFilesAccess) R.string.empty_insert_card_subtitle else R.string.empty_enable_auto_read_subtitle),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -2991,7 +2987,7 @@ private fun EmptySdCardView(
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "重新检测",
+                    text = stringResource(R.string.action_redetect),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -3005,7 +3001,7 @@ private fun EmptySdCardView(
                     .height(54.dp)
             ) {
                 Text(
-                    text = "去授权",
+                    text = stringResource(R.string.action_grant_access),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -3028,7 +3024,7 @@ private fun EmptySdCardView(
             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "手动选目录",
+                text = stringResource(R.string.action_pick_folder),
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Medium
             )
@@ -3084,7 +3080,8 @@ private fun DateGroupedPhotoGrid(
     ) {
         item(
             key = "header_top_spacer",
-            span = { GridItemSpan(maxLineSpan) }
+            span = { GridItemSpan(maxLineSpan) },
+            contentType = "top_spacer"
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Spacer(
@@ -3102,9 +3099,9 @@ private fun DateGroupedPhotoGrid(
                     ) {
                         Text(
                             text = if (folderName.isNotBlank()) {
-                                "$folderName · $visibleCount 张"
+                                stringResource(R.string.folder_header_with_name, folderName, visibleCount)
                             } else {
-                                "$visibleCount 张"
+                                stringResource(R.string.photo_count_short, visibleCount)
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3120,7 +3117,8 @@ private fun DateGroupedPhotoGrid(
             val groupAllSelected = section.allPhotos.isNotEmpty() && section.allPhotos.all { it.key in selectedKeys }
             item(
                 key = "header_${section.date}",
-                span = { GridItemSpan(maxLineSpan) }
+                span = { GridItemSpan(maxLineSpan) },
+                contentType = "date_header"
             ) {
                 Row(
                     modifier = Modifier
@@ -3146,7 +3144,7 @@ private fun DateGroupedPhotoGrid(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "${section.totalPhotoCount} 张",
+                            text = stringResource(R.string.photo_count_short, section.totalPhotoCount),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -3166,7 +3164,7 @@ private fun DateGroupedPhotoGrid(
                                 label = "groupSelectLabel"
                             ) { allSel ->
                                 Text(
-                                    text = if (allSel) "取消" else "全选",
+                                    text = stringResource(if (allSel) R.string.common_cancel else R.string.common_select_all),
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
@@ -3176,7 +3174,11 @@ private fun DateGroupedPhotoGrid(
             }
 
             val anchorBurstGroupIdx = compareAnchorPhotoKey?.let { compareBurstBadges[it]?.groupIndex }
-            items(section.items, key = { it.stableKey }) { displayItem ->
+            items(
+                items = section.items,
+                key = { it.stableKey },
+                contentType = { if (it is GridDisplayItem.BurstStack) "burst_stack" else "photo_cell" }
+            ) { displayItem ->
                 val burstStack = (displayItem as? GridDisplayItem.BurstStack)?.group
                 val photo = displayItem.representativePhoto
                 val isComparePicking = compareAnchorPhotoKey != null
@@ -3198,95 +3200,35 @@ private fun DateGroupedPhotoGrid(
                 } else {
                     photo.key == hiddenPhotoKey
                 }
-                var cellRectInRoot by remember(displayItem.stableKey) { mutableStateOf<Rect?>(null) }
-                DisposableEffect(photo.key) {
-                    onDispose { onPhotoBoundsDisposed(photo.key) }
-                }
-                val inset by animateDpAsState(
-                    targetValue = if (selected) 8.dp else 0.dp,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    ),
-                    label = "photoInset"
-                )
-                val corner by animateDpAsState(
-                    targetValue = if (selected) 14.dp else 6.dp,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    ),
-                    label = "photoCorner"
-                )
-                val badgePadding by animateDpAsState(
-                    targetValue = if (selected) 12.dp else 6.dp,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    ),
-                    label = "badgePadding"
-                )
-                val cellBg by animateColorAsState(
-                    targetValue = if (selected) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    },
-                    animationSpec = tween(200),
-                    label = "cellBg"
-                )
-                val borderAlpha by animateFloatAsState(
-                    targetValue = if (selected) 1f else 0f,
-                    animationSpec = tween(180),
-                    label = "borderAlpha"
-                )
-                // Tactile pulse that always settles at 1.0f without ever clipping circular edges
-                val checkPulse = remember(photo.key) { Animatable(1f) }
-                var lastSelectedState by remember(photo.key) { mutableStateOf(selected) }
-                LaunchedEffect(selected) {
-                    if (selected != lastSelectedState) {
-                        lastSelectedState = selected
-                        checkPulse.snapTo(if (selected) 0.86f else 0.92f)
-                        checkPulse.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(
-                                dampingRatio = 0.58f,
-                                stiffness = Spring.StiffnessMedium
-                            )
-                        )
-                    }
-                }
-                val checkTint by animateColorAsState(
-                    targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.92f),
-                    animationSpec = tween(180),
-                    label = "checkTint"
-                )
-                val checkBg by animateColorAsState(
-                    targetValue = if (selected) MaterialTheme.colorScheme.surface else Color.Black.copy(alpha = 0.28f),
-                    animationSpec = tween(180),
-                    label = "checkBg"
-                )
+                val hasBestPickBadge = burstStack != null &&
+                    autoScoringEnabled &&
+                    burstStack.bestPhotoKey != null &&
+                    burstScores[burstStack.bestPhotoKey] != null &&
+                    photo.flag == PhotoFlag.NONE
 
-                val safeInset = inset.coerceAtLeast(0.dp)
-                val safeCorner = corner.coerceAtLeast(0.dp)
-                val safeBorderAlpha = borderAlpha.coerceIn(0f, 1f)
-
-                // Separate badge reveal from photo handoff: photo swaps pixel-instantly on landing,
-                // while selection circle & corner badges gently fade + scale in over 220ms (never pop harshly)
-                val badgeReveal = remember(photo.key) { Animatable(if (isHiddenForHero) 0f else 1f) }
-                LaunchedEffect(isHiddenForHero) {
-                    if (isHiddenForHero) {
-                        badgeReveal.snapTo(0f)
-                    } else if (badgeReveal.value < 0.99f) {
-                        badgeReveal.animateTo(
-                            targetValue = 1f,
-                            animationSpec = tween(durationMillis = 220, easing = EmphasizedDecelerate)
-                        )
-                    }
-                }
-                val badgeRevealVal = badgeReveal.value.coerceIn(0f, 1f)
-
-                Box(
+                PhotoGridCell(
+                    stableKey = displayItem.stableKey,
+                    photo = photo,
+                    burstStack = burstStack,
+                    selected = selected,
+                    burstSelectedCount = burstSelectedCount,
+                    isHiddenForHero = isHiddenForHero,
+                    isComparePicking = isComparePicking,
+                    isCompareAnchor = isCompareAnchor,
+                    burstBadge = burstBadge,
+                    isSameBurstAsAnchor = isSameBurstAsAnchor,
+                    showRatingBadges = showRatingBadges,
+                    hasBestPickBadge = hasBestPickBadge,
+                    thumbLoader = thumbLoader,
+                    isInspection = isInspection,
+                    rootOffset = rootOffset,
+                    onPhotoBoundsChanged = onPhotoBoundsChanged,
+                    onPhotoBoundsDisposed = onPhotoBoundsDisposed,
+                    onPhotoAspectRatio = onPhotoAspectRatio,
+                    onPhotoClick = onPhotoClick,
+                    onBurstStackClick = onBurstStackClick,
+                    onToggleSelect = onToggleSelect,
+                    onToggleSelectBurstGroup = onToggleSelectBurstGroup,
                     modifier = Modifier
                         .aspectRatio(1f)
                         .animateItem(
@@ -3297,425 +3239,546 @@ private fun DateGroupedPhotoGrid(
                                 stiffness = Spring.StiffnessMediumLow
                             )
                         )
-                        .onGloballyPositioned { coords ->
-                            if (coords.isAttached) {
-                                val r = coords.boundsInRoot().translate(-rootOffset.x, -rootOffset.y)
-                                cellRectInRoot = r
-                                onPhotoBoundsChanged(photo.key, r)
-                            }
-                        }
-                        .graphicsLayer {
-                            alpha = if (isHiddenForHero) 0f else 1f
-                        }
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(cellBg)
-                        .combinedClickable(
-                            onClick = {
-                                if (burstStack != null && !isComparePicking) {
-                                    onBurstStackClick(burstStack, cellRectInRoot)
-                                } else {
-                                    onPhotoClick(photo)
-                                }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhotoGridCell(
+    stableKey: String,
+    photo: SdPhoto,
+    burstStack: BurstGroup?,
+    selected: Boolean,
+    burstSelectedCount: Int,
+    isHiddenForHero: Boolean,
+    isComparePicking: Boolean,
+    isCompareAnchor: Boolean,
+    burstBadge: BurstPhotoBadge?,
+    isSameBurstAsAnchor: Boolean,
+    showRatingBadges: Boolean,
+    hasBestPickBadge: Boolean,
+    thumbLoader: coil.ImageLoader?,
+    isInspection: Boolean,
+    rootOffset: Offset,
+    onPhotoBoundsChanged: (String, Rect) -> Unit,
+    onPhotoBoundsDisposed: (String) -> Unit,
+    onPhotoAspectRatio: (String, Float) -> Unit,
+    onPhotoClick: (SdPhoto) -> Unit,
+    onBurstStackClick: (BurstGroup, Rect?) -> Unit,
+    onToggleSelect: (SdPhoto) -> Unit,
+    onToggleSelectBurstGroup: (BurstGroup) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val cellRectRef = remember(stableKey) { arrayOfNulls<Rect>(1) }
+    DisposableEffect(photo.key) {
+        onDispose { onPhotoBoundsDisposed(photo.key) }
+    }
+    val inset by animateDpAsState(
+        targetValue = if (selected) 8.dp else 0.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "photoInset"
+    )
+    val corner by animateDpAsState(
+        targetValue = if (selected) 14.dp else 6.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "photoCorner"
+    )
+    val badgePadding by animateDpAsState(
+        targetValue = if (selected) 12.dp else 6.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "badgePadding"
+    )
+    val cellBg by animateColorAsState(
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        animationSpec = tween(200),
+        label = "cellBg"
+    )
+    val borderAlpha by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = tween(180),
+        label = "borderAlpha"
+    )
+    // Tactile pulse that always settles at 1.0f without ever clipping circular edges
+    val checkPulse = remember(photo.key) { Animatable(1f) }
+    var lastSelectedState by remember(photo.key) { mutableStateOf(selected) }
+    LaunchedEffect(selected) {
+        if (selected != lastSelectedState) {
+            lastSelectedState = selected
+            checkPulse.snapTo(if (selected) 0.86f else 0.92f)
+            checkPulse.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.58f,
+                    stiffness = Spring.StiffnessMedium
+                )
+            )
+        }
+    }
+    val checkTint by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.92f),
+        animationSpec = tween(180),
+        label = "checkTint"
+    )
+    val checkBg by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.surface else Color.Black.copy(alpha = 0.28f),
+        animationSpec = tween(180),
+        label = "checkBg"
+    )
+
+    val safeInset = inset.coerceAtLeast(0.dp)
+    val safeCorner = corner.coerceAtLeast(0.dp)
+    val safeBorderAlpha = borderAlpha.coerceIn(0f, 1f)
+
+    // Separate badge reveal from photo handoff: photo swaps pixel-instantly on landing,
+    // while selection circle & corner badges gently fade + scale in over 220ms (never pop harshly)
+    val badgeReveal = remember(photo.key) { Animatable(if (isHiddenForHero) 0f else 1f) }
+    LaunchedEffect(isHiddenForHero) {
+        if (isHiddenForHero) {
+            badgeReveal.snapTo(0f)
+        } else if (badgeReveal.value < 0.99f) {
+            badgeReveal.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 220, easing = EmphasizedDecelerate)
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    val r = coords.boundsInRoot().translate(-rootOffset.x, -rootOffset.y)
+                    cellRectRef[0] = r
+                    onPhotoBoundsChanged(photo.key, r)
+                }
+            }
+            .graphicsLayer {
+                alpha = if (isHiddenForHero) 0f else 1f
+            }
+            .clip(RoundedCornerShape(8.dp))
+            .background(cellBg)
+            .combinedClickable(
+                onClick = {
+                    if (burstStack != null && !isComparePicking) {
+                        onBurstStackClick(burstStack, cellRectRef[0])
+                    } else {
+                        onPhotoClick(photo)
+                    }
+                },
+                onLongClick = {
+                    if (burstStack != null && !isComparePicking) {
+                        onToggleSelectBurstGroup(burstStack)
+                    } else {
+                        onToggleSelect(photo)
+                    }
+                }
+            )
+    ) {
+        val burstOutlineColor = when {
+            isCompareAnchor -> MaterialTheme.colorScheme.primary
+            isSameBurstAsAnchor -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+            burstBadge != null -> {
+                if (burstBadge.groupIndex % 2 == 0) {
+                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.68f)
+                } else {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.68f)
+                }
+            }
+            else -> Color.Transparent
+        }
+        // Subtle layered cardstock backing strips for collapsed burst stacks
+        if (burstStack != null && !selected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 7.dp, vertical = 0.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 3.5.dp, end = 3.5.dp, top = 2.5.dp, bottom = 0.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f))
+            )
+        }
+        val stackTopInset = if (burstStack != null && !selected) 5.dp else 0.dp
+        val cellImageModifier = Modifier
+            .fillMaxSize()
+            .padding(
+                start = safeInset,
+                end = safeInset,
+                top = safeInset + stackTopInset,
+                bottom = safeInset
+            )
+            .clip(RoundedCornerShape(safeCorner))
+            .graphicsLayer {
+                alpha = when {
+                    isCompareAnchor -> 0.42f
+                    showRatingBadges && photo.flag == PhotoFlag.REJECTED -> 0.48f
+                    else -> 1f
+                }
+            }
+            .then(
+                when {
+                    safeBorderAlpha > 0.01f -> Modifier.border(
+                        width = 2.dp,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = safeBorderAlpha),
+                        shape = RoundedCornerShape(safeCorner)
+                    )
+                    isCompareAnchor || burstBadge != null -> Modifier.border(
+                        width = if (isCompareAnchor || isSameBurstAsAnchor) 2.dp else 1.5.dp,
+                        color = burstOutlineColor,
+                        shape = RoundedCornerShape(safeCorner)
+                    )
+                    else -> Modifier
+                }
+            )
+
+        if (isInspection) {
+            PreviewSamplePhotoArt(
+                photo = photo,
+                modifier = cellImageModifier
+            )
+        } else {
+            var thumbRetryCount by remember(photo.key) { mutableIntStateOf(0) }
+            var thumbFailed by remember(photo.key) { mutableStateOf(false) }
+            LaunchedEffect(photo.key, thumbFailed, thumbRetryCount) {
+                if (thumbFailed && thumbRetryCount < 2) {
+                    delay(if (thumbRetryCount == 0) 900L else 1800L)
+                    thumbFailed = false
+                    thumbRetryCount += 1
+                }
+            }
+            val imageRequest = remember(context, photo.key, photo.lastModified, thumbRetryCount) {
+                ImageRequest.Builder(context)
+                    .data(OtgThumbRequest(photo, OtgImageQuality.GRID_THUMB))
+                    .setParameter("retry_attempt", thumbRetryCount)
+                    .crossfade(160)
+                    .build()
+            }
+            AsyncImage(
+                model = imageRequest,
+                imageLoader = thumbLoader!!,
+                contentDescription = photo.name,
+                contentScale = ContentScale.Crop,
+                onError = {
+                    if (thumbRetryCount < 2) {
+                        thumbFailed = true
+                    }
+                },
+                onSuccess = { result ->
+                    thumbFailed = false
+                    val d = result.result.drawable
+                    if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
+                        onPhotoAspectRatio(
+                            photo.key,
+                            d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
+                        )
+                    }
+                },
+                modifier = cellImageModifier
+            )
+        }
+
+        // Corner badges overlay: smoothly fades + scales in after Hero lands back on-slot (deferred read)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    alpha = badgeReveal.value.coerceIn(0f, 1f)
+                }
+        ) {
+            if (isCompareAnchor) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.grid_anchor_a),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            if (burstBadge != null && !isCompareAnchor) {
+                Surface(
+                    shape = CircleShape,
+                    color = if (isSameBurstAsAnchor) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
+                    } else {
+                        Color.Black.copy(alpha = 0.66f)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BurstMode,
+                            contentDescription = stringResource(R.string.grid_same_burst_cd),
+                            tint = if (isSameBurstAsAnchor) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                Color.White
                             },
-                            onLongClick = {
-                                if (burstStack != null && !isComparePicking) {
-                                    onToggleSelectBurstGroup(burstStack)
-                                } else {
-                                    onToggleSelect(photo)
-                                }
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = if (isSameBurstAsAnchor) {
+                                stringResource(R.string.grid_same_burst_badge, burstBadge.indexInGroup + 1, burstBadge.groupSize)
+                            } else {
+                                "${burstBadge.indexInGroup + 1}/${burstBadge.groupSize}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSameBurstAsAnchor) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                Color.White
+                            },
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            if (!isComparePicking) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            if (burstStack != null) {
+                                onToggleSelectBurstGroup(burstStack)
+                            } else {
+                                onToggleSelect(photo)
                             }
+                        }
+                        .padding(6.dp)
+                        .graphicsLayer {
+                            val revealScale = lerpFloat(0.88f, 1f, badgeReveal.value.coerceIn(0f, 1f))
+                            scaleX = checkPulse.value * revealScale
+                            scaleY = checkPulse.value * revealScale
+                        }
+                ) {
+                    AnimatedContent(
+                        targetState = selected,
+                        transitionSpec = {
+                            (fadeIn(tween(150)) + scaleIn(initialScale = 0.82f, animationSpec = tween(160))) togetherWith
+                                (fadeOut(tween(110)) + scaleOut(targetScale = 0.82f, animationSpec = tween(110))) using
+                                SizeTransform(clip = false)
+                        },
+                        label = "gridCheckIcon"
+                    ) { isSel ->
+                        Icon(
+                            imageVector = if (isSel) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                            contentDescription = stringResource(if (isSel) R.string.grid_selected_cd else R.string.grid_unselected_cd),
+                            tint = checkTint,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .background(color = checkBg, shape = CircleShape)
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showRatingBadges && photo.flag != PhotoFlag.NONE,
+                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
+                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(badgePadding.coerceAtLeast(0.dp))
+            ) {
+                val isPicked = photo.flag == PhotoFlag.PICKED
+                Surface(
+                    color = if (isPicked) Color(0xCC1B6E3C) else Color(0xCC7A1F24),
+                    shape = CircleShape
+                ) {
+                    Icon(
+                        imageVector = if (isPicked) Icons.Rounded.Flag else Icons.Rounded.Block,
+                        contentDescription = stringResource(if (isPicked) R.string.preview_flag_pick_cd else R.string.preview_flag_reject_cd),
+                        tint = Color.White,
+                        modifier = Modifier
+                            .padding(4.dp)
+                            .size(13.dp)
+                    )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(badgePadding.coerceAtLeast(0.dp))
+            ) {
+                AnimatedVisibility(
+                    visible = photo.imported,
+                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
+                    exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130))
+                ) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.62f),
+                        shape = CircleShape
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DownloadDone,
+                            contentDescription = stringResource(R.string.grid_imported_cd),
+                            tint = Color.White,
+                            modifier = Modifier
+                                .padding(4.dp)
+                                .size(13.dp)
+                        )
+                    }
+                }
+                if (photo.hasCrop || photo.isStandaloneCrop) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.68f),
+                        shape = CircleShape
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Crop,
+                                contentDescription = stringResource(R.string.grid_has_crop_cd),
+                                tint = Color.White,
+                                modifier = Modifier.size(10.dp)
+                            )
+                            Text(
+                                text = "CROP",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Collapsed burst stack: subtle AI recommended micro-badge at TopStart
+            if (hasBestPickBadge) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(
+                            start = badgePadding.coerceAtLeast(0.dp),
+                            top = (badgePadding + stackTopInset).coerceAtLeast(0.dp)
                         )
                 ) {
-                    val burstOutlineColor = when {
-                        isCompareAnchor -> MaterialTheme.colorScheme.primary
-                        isSameBurstAsAnchor -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                        burstBadge != null -> {
-                            if (burstBadge.groupIndex % 2 == 0) {
-                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.68f)
-                            } else {
-                                MaterialTheme.colorScheme.secondary.copy(alpha = 0.68f)
-                            }
-                        }
-                        else -> Color.Transparent
-                    }
-                    // Subtle layered cardstock backing strips for collapsed burst stacks
-                    if (burstStack != null && !selected) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 7.dp, vertical = 0.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f))
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(start = 3.5.dp, end = 3.5.dp, top = 2.5.dp, bottom = 0.dp)
-                                .clip(RoundedCornerShape(7.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f))
-                        )
-                    }
-                    val stackTopInset = if (burstStack != null && !selected) 5.dp else 0.dp
-                    val cellImageModifier = Modifier
-                        .fillMaxSize()
-                        .padding(
-                            start = safeInset,
-                            end = safeInset,
-                            top = safeInset + stackTopInset,
-                            bottom = safeInset
-                        )
-                        .clip(RoundedCornerShape(safeCorner))
-                        .graphicsLayer {
-                            alpha = when {
-                                isCompareAnchor -> 0.42f
-                                showRatingBadges && photo.flag == PhotoFlag.REJECTED -> 0.48f
-                                else -> 1f
-                            }
-                        }
-                        .then(
-                            when {
-                                safeBorderAlpha > 0.01f -> Modifier.border(
-                                    width = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary.copy(alpha = safeBorderAlpha),
-                                    shape = RoundedCornerShape(safeCorner)
-                                )
-                                isCompareAnchor || burstBadge != null -> Modifier.border(
-                                    width = if (isCompareAnchor || isSameBurstAsAnchor) 2.dp else 1.5.dp,
-                                    color = burstOutlineColor,
-                                    shape = RoundedCornerShape(safeCorner)
-                                )
-                                else -> Modifier
-                            }
-                        )
-
-                    if (isInspection) {
-                        PreviewSamplePhotoArt(
-                            photo = photo,
-                            modifier = cellImageModifier
-                        )
-                    } else {
-                        var thumbRetryCount by remember(photo.key) { mutableStateOf(0) }
-                        var thumbFailed by remember(photo.key) { mutableStateOf(false) }
-                        LaunchedEffect(photo.key, thumbFailed, thumbRetryCount) {
-                            if (thumbFailed && thumbRetryCount < 2) {
-                                delay(if (thumbRetryCount == 0) 900L else 1800L)
-                                thumbFailed = false
-                                thumbRetryCount += 1
-                            }
-                        }
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(OtgThumbRequest(photo, OtgImageQuality.GRID_THUMB))
-                                .setParameter("retry_attempt", thumbRetryCount)
-                                .crossfade(160)
-                                .build(),
-                            imageLoader = thumbLoader!!,
-                            contentDescription = photo.name,
-                            contentScale = ContentScale.Crop,
-                            onError = {
-                                if (thumbRetryCount < 2) {
-                                    thumbFailed = true
-                                }
-                            },
-                            onSuccess = { result ->
-                                thumbFailed = false
-                                val d = result.result.drawable
-                                if (d.intrinsicWidth > 0 && d.intrinsicHeight > 0) {
-                                    onPhotoAspectRatio(
-                                        photo.key,
-                                        d.intrinsicWidth.toFloat() / d.intrinsicHeight.toFloat()
-                                    )
-                                }
-                            },
-                            modifier = cellImageModifier
-                        )
-                    }
-
-                    // Corner badges overlay: smoothly fades + scales in after Hero lands back on-slot
-                    Box(
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = stringResource(R.string.grid_best_pick_cd),
+                        tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                alpha = badgeRevealVal
-                            }
+                            .padding(4.dp)
+                            .size(12.dp)
+                    )
+                }
+            }
+
+            // Collapsed burst stack: minimalist ×N pill at BottomEnd
+            if (burstStack != null) {
+                Surface(
+                    color = if (burstSelectedCount > 0 && !selected) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
+                    } else {
+                        Color.Black.copy(alpha = 0.72f)
+                    },
+                    shape = CircleShape,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(badgePadding.coerceAtLeast(0.dp))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
                     ) {
-                        if (isCompareAnchor) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(horizontal = 6.dp)
-                            ) {
-                                Text(
-                                    text = "图 A · 已锚定",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.BurstMode,
+                            contentDescription = stringResource(R.string.grid_burst_group_cd),
+                            tint = Color.White,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Text(
+                            text = if (burstSelectedCount in 1 until burstStack.size) {
+                                "$burstSelectedCount/${burstStack.size}"
+                            } else {
+                                "×${burstStack.size}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
 
-                        if (burstBadge != null && !isCompareAnchor) {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (isSameBurstAsAnchor) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
-                                } else {
-                                    Color.Black.copy(alpha = 0.66f)
-                                },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(5.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.BurstMode,
-                                        contentDescription = "同组连拍",
-                                        tint = if (isSameBurstAsAnchor) {
-                                            MaterialTheme.colorScheme.onPrimary
-                                        } else {
-                                            Color.White
-                                        },
-                                        modifier = Modifier.size(11.dp)
-                                    )
-                                    Text(
-                                        text = if (isSameBurstAsAnchor) {
-                                            "同组 ${burstBadge.indexInGroup + 1}/${burstBadge.groupSize}"
-                                        } else {
-                                            "${burstBadge.indexInGroup + 1}/${burstBadge.groupSize}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isSameBurstAsAnchor) {
-                                            MaterialTheme.colorScheme.onPrimary
-                                        } else {
-                                            Color.White
-                                        },
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                }
-                            }
-                        }
-
-                        if (!isComparePicking) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    if (burstStack != null) {
-                                        onToggleSelectBurstGroup(burstStack)
-                                    } else {
-                                        onToggleSelect(photo)
-                                    }
-                                }
-                                .padding(6.dp)
-                                .graphicsLayer {
-                                    val revealScale = lerpFloat(0.88f, 1f, badgeRevealVal)
-                                    scaleX = checkPulse.value * revealScale
-                                    scaleY = checkPulse.value * revealScale
-                                }
-                        ) {
-                            AnimatedContent(
-                                targetState = selected,
-                                transitionSpec = {
-                                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.82f, animationSpec = tween(160))) togetherWith
-                                        (fadeOut(tween(110)) + scaleOut(targetScale = 0.82f, animationSpec = tween(110))) using
-                                        SizeTransform(clip = false)
-                                },
-                                label = "gridCheckIcon"
-                            ) { isSel ->
-                                Icon(
-                                    imageVector = if (isSel) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                    contentDescription = if (isSel) "已选" else "未选",
-                                    tint = checkTint,
-                                    modifier = Modifier
-                                        .size(24.dp)
-                                        .background(color = checkBg, shape = CircleShape)
-                                )
-                            }
-                        }
-                        }
-
-                        AnimatedVisibility(
-                            visible = showRatingBadges && photo.flag != PhotoFlag.NONE,
-                            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
-                            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130)),
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(badgePadding.coerceAtLeast(0.dp))
-                        ) {
-                            val isPicked = photo.flag == PhotoFlag.PICKED
-                            Surface(
-                                color = if (isPicked) Color(0xCC1B6E3C) else Color(0xCC7A1F24),
-                                shape = CircleShape
-                            ) {
-                                Icon(
-                                    imageVector = if (isPicked) Icons.Rounded.Flag else Icons.Rounded.Block,
-                                    contentDescription = if (isPicked) "选取" else "弃用",
-                                    tint = Color.White,
-                                    modifier = Modifier
-                                        .padding(4.dp)
-                                        .size(13.dp)
-                                )
-                            }
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(badgePadding.coerceAtLeast(0.dp))
-                        ) {
-                            AnimatedVisibility(
-                                visible = photo.imported,
-                                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
-                                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130))
-                            ) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.62f),
-                                    shape = CircleShape
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.DownloadDone,
-                                        contentDescription = "已导入相册",
-                                        tint = Color.White,
-                                        modifier = Modifier
-                                            .padding(4.dp)
-                                            .size(13.dp)
-                                    )
-                                }
-                            }
-                            if (photo.hasCrop || photo.isStandaloneCrop) {
-                                Surface(
-                                    color = Color.Black.copy(alpha = 0.68f),
-                                    shape = CircleShape
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Crop,
-                                            contentDescription = "含裁切图",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(10.dp)
-                                        )
-                                        Text(
-                                            text = "CROP",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Collapsed burst stack: subtle AI recommended micro-badge at TopStart
-                        if (burstStack != null && autoScoringEnabled && burstStack.bestPhotoKey != null &&
-                            burstScores[burstStack.bestPhotoKey] != null && photo.flag == PhotoFlag.NONE
-                        ) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.88f),
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(
-                                        start = badgePadding.coerceAtLeast(0.dp),
-                                        top = (badgePadding + stackTopInset).coerceAtLeast(0.dp)
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
-                                    contentDescription = "已推荐最佳张",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier
-                                        .padding(4.dp)
-                                        .size(12.dp)
-                                )
-                            }
-                        }
-
-                        // Collapsed burst stack: minimalist ×N pill at BottomEnd
-                        if (burstStack != null) {
-                            Surface(
-                                color = if (burstSelectedCount > 0 && !selected) {
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.90f)
-                                } else {
-                                    Color.Black.copy(alpha = 0.72f)
-                                },
-                                shape = CircleShape,
-                                modifier = Modifier
-                                    .align(Alignment.BottomEnd)
-                                    .padding(badgePadding.coerceAtLeast(0.dp))
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.BurstMode,
-                                        contentDescription = "连拍组",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(11.dp)
-                                    )
-                                    Text(
-                                        text = if (burstSelectedCount in 1 until burstStack.size) {
-                                            "$burstSelectedCount/${burstStack.size}"
-                                        } else {
-                                            "×${burstStack.size}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
-
-                        AnimatedVisibility(
-                            visible = burstStack == null && showRatingBadges && photo.rating > 0,
-                            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
-                            exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130)),
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(badgePadding.coerceAtLeast(0.dp))
-                        ) {
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.68f),
-                                shape = CircleShape
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Star,
-                                        contentDescription = null,
-                                        tint = Color(0xFFFFC107),
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Spacer(Modifier.width(2.dp))
-                                    Text(
-                                        text = "${photo.rating}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
-                        }
+            AnimatedVisibility(
+                visible = burstStack == null && showRatingBadges && photo.rating > 0,
+                enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.76f, animationSpec = tween(180)),
+                exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.76f, animationSpec = tween(130)),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(badgePadding.coerceAtLeast(0.dp))
+            ) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.68f),
+                    shape = CircleShape
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Star,
+                            contentDescription = null,
+                            tint = Color(0xFFFFC107),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(2.dp))
+                        Text(
+                            text = "${photo.rating}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -3734,6 +3797,7 @@ private fun FloatingActionPillBar(
     deleteTotal: Int,
     onClear: () -> Unit,
     onDelete: () -> Unit,
+    onWatermarkExport: () -> Unit,
     onImport: () -> Unit
 ) {
     Surface(
@@ -3760,7 +3824,7 @@ private fun FloatingActionPillBar(
                 )
         ) { busy ->
             if (busy) {
-                val label = if (isDeleting) "删除中" else "导入中"
+                val label = stringResource(if (isDeleting) R.string.progress_deleting else R.string.progress_importing)
                 val completed = if (isDeleting) deleteCompleted else importCompleted
                 val total = if (isDeleting) deleteTotal else importTotal
                 val accentColor by animateColorAsState(
@@ -3798,28 +3862,29 @@ private fun FloatingActionPillBar(
                         )
                     }
                     Spacer(Modifier.height(10.dp))
-                    LinearProgressIndicator(
-                        progress = { animatedProgress },
+                    ExpressiveLinearWavyProgress(
+                        progress = animatedProgress,
                         color = accentColor,
-                        strokeCap = StrokeCap.Round,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
+                        trackColor = accentColor.copy(alpha = 0.2f),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             } else {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                        .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f, fill = false)
+                    ) {
                         IconButton(onClick = onClear) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "清空选择"
+                                contentDescription = stringResource(R.string.action_clear_selection_cd)
                             )
                         }
                         AnimatedContent(
@@ -3832,15 +3897,17 @@ private fun FloatingActionPillBar(
                             label = "selectedCountAnim"
                         ) { count ->
                             Text(
-                                text = "已选 $count 张",
+                                text = stringResource(R.string.selected_count, count),
                                 style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FilledTonalIconButton(
                             onClick = onDelete,
@@ -3851,22 +3918,36 @@ private fun FloatingActionPillBar(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除照片及关联文件"
+                                contentDescription = stringResource(R.string.action_delete_with_related_cd)
                             )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onWatermarkExport,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_watermark), maxLines = 1, softWrap = false)
                         }
 
                         Button(
                             onClick = onImport,
                             shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Download,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(17.dp)
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text("导入")
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_import), maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -3947,12 +4028,14 @@ internal fun OriginalStatusMorphBadge(
         }
     }
 
-    val labelDesc = when {
-        isError -> "原图加载失败，点击重试"
-        effectiveReady -> "已加载原图"
-        isLoading -> "正在加载原图"
-        else -> "点击加载原图"
-    }
+    val labelDesc = stringResource(
+        when {
+            isError -> R.string.hd_status_error
+            effectiveReady -> R.string.hd_status_ready
+            isLoading -> R.string.hd_status_loading
+            else -> R.string.hd_status_tap
+        }
+    )
 
     Box(
         modifier = modifier
@@ -4141,12 +4224,18 @@ internal fun FullScreenPreviewOverlay(
     quickRatingStar: Int = 5,
     autoAdvanceAfterRating: Boolean = false,
     focusPointDisplayMode: FocusPointDisplayMode = FocusPointDisplayMode.BREATHING,
+    watermarkPreviewStyle: WatermarkStyle = WatermarkStyle.MINIMAL_PILL,
+    watermarkExportMode: WatermarkExportMode = WatermarkExportMode.WATERMARK_ONLY,
+    watermarkExportResolution: WatermarkExportResolution = WatermarkExportResolution.ORIGINAL,
+    watermarkLookNameLanguage: WatermarkLookNameLanguage = WatermarkLookNameLanguage.ENGLISH,
+    resolveLookMatch: (SdPhoto, PhotoMetadata?) -> A7cLookMatch? = { _, _ -> null },
     volumeNavigateEvents: SharedFlow<Int>,
     onToggleRotateLandscape: () -> Unit,
     onSetRating: (SdPhoto, Int) -> Unit,
     onToggleFlag: (SdPhoto, PhotoFlag) -> Unit,
     onToggleSelect: (String) -> Unit,
     onImportSingle: (SdPhoto, Boolean) -> Unit,
+    onExportSingleWithWatermark: (SdPhoto, WatermarkStyle, PhotoMetadata?) -> Unit = { _, _, _ -> },
     onDeleteSingle: (SdPhoto) -> Unit,
     onShowMessage: (String) -> Unit,
     canCompare: Boolean = true,
@@ -4171,6 +4260,12 @@ internal fun FullScreenPreviewOverlay(
     val isInspection = LocalInspectionMode.current
     val density = LocalDensity.current
     val selectedInsetPx = with(density) { 8.dp.toPx() }
+    val statusBarTopPx = with(density) { WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx() }
+    val navBarBottomPx = with(density) { WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding().toPx() }
+    val isFramedWatermark = watermarkPreviewStyle == WatermarkStyle.GALLERY_FRAME ||
+        watermarkPreviewStyle == WatermarkStyle.AMBIENT_FRAME
+    var overlayRootOffset by remember { mutableStateOf(Offset.Zero) }
+    val measuredFramedPhotoRects = remember { mutableStateMapOf<String, Rect>() }
     val otgLoader = remember(context, isInspection) {
         if (isInspection) null else OtgThumbnailLoader.getImageLoader(context)
     }
@@ -4205,6 +4300,7 @@ internal fun FullScreenPreviewOverlay(
     val photoMetadataMap = remember { mutableStateMapOf<String, PhotoMetadata?>() }
     val loadingMetadataKeys = remember { mutableStateMapOf<String, Boolean>() }
     var infoSheetProgress by remember { mutableFloatStateOf(0f) }
+    var isInfoSheetOpen by remember { mutableStateOf(false) }
     var infoSheetAnimJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     LaunchedEffect(currentDisplayPhoto.key, isInspection) {
@@ -4227,11 +4323,13 @@ internal fun FullScreenPreviewOverlay(
 
     fun animateInfoSheetTo(target: Float) {
         infoSheetAnimJob?.cancel()
+        val clampedTarget = target.coerceIn(0f, 1f)
+        isInfoSheetOpen = clampedTarget >= 0.5f
         val start = infoSheetProgress
         infoSheetAnimJob = scope.launch {
             val anim = Animatable(start)
             anim.animateTo(
-                targetValue = target.coerceIn(0f, 1f),
+                targetValue = clampedTarget,
                 animationSpec = spring(
                     dampingRatio = 0.86f,
                     stiffness = Spring.StiffnessMediumLow
@@ -4239,7 +4337,7 @@ internal fun FullScreenPreviewOverlay(
             ) {
                 infoSheetProgress = value
             }
-            infoSheetProgress = target.coerceIn(0f, 1f)
+            infoSheetProgress = clampedTarget
         }
     }
 
@@ -4267,15 +4365,27 @@ internal fun FullScreenPreviewOverlay(
             initialOpenRectOverride != null -> 16.dp
             initialIsBurstCard -> 16.dp
             initialPhoto.key in selectedKeys -> 14.dp
-            else -> 8.dp
+            else -> 6.dp
         }
     }
+
+    val latestPhotos by rememberUpdatedState(photos)
+    val latestSelectedKeys by rememberUpdatedState(selectedKeys)
+    val latestRootSize by rememberUpdatedState(rootSize)
+    val latestLookupPhotoBounds by rememberUpdatedState(lookupPhotoBounds)
+    val latestIsBurstCardPhoto by rememberUpdatedState(isBurstCardPhoto)
+    val latestOnHiddenGridPhotoChanged by rememberUpdatedState(onHiddenGridPhotoChanged)
+    val latestOnEnsureGridPhotoVisible by rememberUpdatedState(onEnsureGridPhotoVisible)
+    val latestOnDarkBackdropChanged by rememberUpdatedState(onDarkBackdropChanged)
+    val latestOnClose by rememberUpdatedState(onClose)
 
     var closeStartCenter by remember { mutableStateOf<Offset?>(null) }
     var closeStartScale by remember { mutableFloatStateOf(1f) }
     var closeStartCornerDp by remember { mutableStateOf(0.dp) }
+    var closeStartBackdropAlpha by remember { mutableFloatStateOf(1f) }
+    var closeStartFramedRect by remember { mutableStateOf<Rect?>(null) }
     var closeTargetRect by remember { mutableStateOf<Rect?>(null) }
-    var closeTargetCornerDp by remember { mutableStateOf(8.dp) }
+    var closeTargetCornerDp by remember { mutableStateOf(6.dp) }
     var closePhoto by remember { mutableStateOf<SdPhoto?>(null) }
 
     // Synchronous frame-exact gesture states (zero coroutine lag during drag / predictive back)
@@ -4289,27 +4399,34 @@ internal fun FullScreenPreviewOverlay(
     LaunchedEffect(Unit) {
         if (isInspection || skipOpenHero) return@LaunchedEffect
         if (initialOpenRectOverride == null) {
-            onHiddenGridPhotoChanged(initialPhoto.key)
+            latestOnHiddenGridPhotoChanged(initialPhoto.key)
         }
         heroProgress.animateTo(
             targetValue = 1f,
-            animationSpec = tween(durationMillis = 340, easing = HeroOpenEasing)
+            animationSpec = spring(
+                dampingRatio = 0.84f,
+                stiffness = 420f,
+                visibilityThreshold = 0.004f
+            )
         )
-        onHiddenGridPhotoChanged(null)
+        if (!isClosing) {
+            latestOnHiddenGridPhotoChanged(null)
+        }
     }
 
     // Silently keep underlying grid aligned to settled photo so close ALWAYS flies back to exact cell
     LaunchedEffect(pagerState.settledPage, photos.size) {
         if (isInspection || isClosing) return@LaunchedEffect
-        val settled = photos.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
-        onEnsureGridPhotoVisible(settled.key)
+        val settled = latestPhotos.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
+        latestOnEnsureGridPhotoVisible(settled.key)
     }
 
     fun isRectOnScreen(rect: Rect?): Boolean {
+        val curRoot = latestRootSize
         return rect != null &&
             rect.width > 1f && rect.height > 1f &&
-            rect.bottom > 0f && rect.top < rootSize.height &&
-            rect.right > 0f && rect.left < rootSize.width
+            rect.bottom > 0f && rect.top < curRoot.height &&
+            rect.right > 0f && rect.left < curRoot.width
     }
 
     // While dragging down or predictive-backing, keep the underlying grid/burst slot hidden
@@ -4318,52 +4435,96 @@ internal fun FullScreenPreviewOverlay(
     LaunchedEffect(isGestureRevealingUnderlay, currentPhoto.key) {
         if (isClosing) return@LaunchedEffect
         if (isGestureRevealingUnderlay) {
-            if (isRectOnScreen(lookupPhotoBounds(currentPhoto.key))) {
-                onHiddenGridPhotoChanged(currentPhoto.key)
+            if (isRectOnScreen(latestLookupPhotoBounds(currentPhoto.key))) {
+                latestOnHiddenGridPhotoChanged(currentPhoto.key)
+            } else {
+                latestOnHiddenGridPhotoChanged(null)
             }
         } else if (heroProgress.value >= 0.999f) {
-            onHiddenGridPhotoChanged(null)
+            latestOnHiddenGridPhotoChanged(null)
         }
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { onHiddenGridPhotoChanged(null) }
+        onDispose { latestOnHiddenGridPhotoChanged(null) }
     }
 
     fun triggerClose() {
         if (isClosing) return
+        val livePhotos = latestPhotos
+        if (livePhotos.isEmpty()) {
+            isClosing = true
+            latestOnHiddenGridPhotoChanged(null)
+            latestOnDarkBackdropChanged(false)
+            latestOnClose()
+            return
+        }
         isClosing = true
         dismissReboundJob?.cancel()
+        dismissReboundJob = null
         predictiveReboundJob?.cancel()
+        predictiveReboundJob = null
 
-        val targetPhoto = photos.getOrNull(safePage) ?: currentPhoto
+        val livePage = pagerState.currentPage.coerceIn(0, livePhotos.lastIndex)
+        val targetPhoto = livePhotos[livePage]
         closePhoto = targetPhoto
 
+        val curRoot = latestRootSize
         val dy = dismissOffsetY
         val dragFrac = (dy / 700f).coerceIn(0f, 1f)
         val predP = predictiveBackProgress.coerceIn(0f, 1f)
         val edgeDir = if (predictiveBackEdge == BackEventCompat.EDGE_LEFT) 1f else -1f
-        val curTx = edgeDir * rootSize.width * 0.08f * predP
+        val curTx = edgeDir * curRoot.width * 0.08f * predP
         val curScale = ((1f - dragFrac * 0.22f) * (1f - predP * 0.16f)).coerceIn(0.65f, 1f)
         val curCornerDp = maxOf(dragFrac * 16f, predP * 22f).dp
 
         // Exact visual center/scale/corner where the photo currently sits on screen
         closeStartCenter = Offset(
-            x = rootSize.width / 2f + curTx,
-            y = rootSize.height / 2f + dy
+            x = curRoot.width / 2f + curTx,
+            y = curRoot.height / 2f + dy
         )
         closeStartScale = curScale
         closeStartCornerDp = curCornerDp
+        closeStartBackdropAlpha = (1f - maxOf(dragFrac, predP) * 1.8f).coerceIn(0f, 1f)
 
-        val targetIsBurstCard = isBurstCardPhoto(targetPhoto.key)
-        val targetSelected = targetPhoto.key in selectedKeys
+        if (isFramedWatermark && !isCurrentPageZoomed && infoSheetProgress <= 0.05f) {
+            val baseFramed = measuredFramedPhotoRects[targetPhoto.key]
+                ?: computeFramedWatermarkPhotoRect(
+                    style = watermarkPreviewStyle,
+                    rootSize = curRoot,
+                    statusBarTopPx = statusBarTopPx,
+                    navBarBottomPx = navBarBottomPx,
+                    density = density,
+                    safeAspect = lookupPhotoAspect(targetPhoto.key).coerceIn(0.42f, 2.45f)
+                )
+            if (baseFramed != null) {
+                val rootCenter = Offset(curRoot.width / 2f, curRoot.height / 2f)
+                val fCenter = rootCenter + (baseFramed.center - rootCenter) * curScale + Offset(curTx, dy)
+                val fW = baseFramed.width * curScale
+                val fH = baseFramed.height * curScale
+                closeStartFramedRect = Rect(
+                    left = fCenter.x - fW / 2f,
+                    top = fCenter.y - fH / 2f,
+                    right = fCenter.x + fW / 2f,
+                    bottom = fCenter.y + fH / 2f
+                )
+                closeStartCornerDp = maxOf(framedWatermarkPhotoCornerDp(watermarkPreviewStyle), curCornerDp)
+            } else {
+                closeStartFramedRect = null
+            }
+        } else {
+            closeStartFramedRect = null
+        }
+
+        val targetIsBurstCard = latestIsBurstCardPhoto(targetPhoto.key)
+        val targetSelected = targetPhoto.key in latestSelectedKeys
         closeTargetCornerDp = when {
             targetIsBurstCard -> 16.dp
             targetSelected -> 14.dp
-            else -> 8.dp
+            else -> 6.dp
         }
 
         // Synchronously resolve on-screen target rect & hide target card before first close frame
-        val initialRawTarget = lookupPhotoBounds(targetPhoto.key)
+        val initialRawTarget = latestLookupPhotoBounds(targetPhoto.key)
         val initialOnScreen = isRectOnScreen(initialRawTarget)
         if (initialOnScreen && initialRawTarget != null) {
             closeTargetRect = if (!targetIsBurstCard && targetSelected) {
@@ -4371,63 +4532,89 @@ internal fun FullScreenPreviewOverlay(
             } else {
                 initialRawTarget
             }
-            onHiddenGridPhotoChanged(targetPhoto.key)
+            latestOnHiddenGridPhotoChanged(targetPhoto.key)
+        } else {
+            // Clear any previously hidden slot while scrolling/waiting for an off-screen target
+            closeTargetRect = null
+            latestOnHiddenGridPhotoChanged(null)
         }
 
         scope.launch {
             if (!initialOnScreen) {
-                onEnsureGridPhotoVisible(targetPhoto.key)
-                androidx.compose.runtime.withFrameNanos { }
-                val rawTarget = lookupPhotoBounds(targetPhoto.key)
-                val onScreen = isRectOnScreen(rawTarget)
-                closeTargetRect = if (onScreen && rawTarget != null) {
-                    if (!targetIsBurstCard && targetSelected) rawTarget.deflate(selectedInsetPx) else rawTarget
+                latestOnEnsureGridPhotoVisible(targetPhoto.key)
+                var resolvedRaw: Rect? = null
+                var resolvedOnScreen = false
+                for (attempt in 0 until 2) {
+                    androidx.compose.runtime.withFrameNanos { }
+                    val candidate = latestLookupPhotoBounds(targetPhoto.key)
+                    if (isRectOnScreen(candidate)) {
+                        resolvedRaw = candidate
+                        resolvedOnScreen = true
+                        break
+                    }
+                }
+                closeTargetRect = if (resolvedOnScreen && resolvedRaw != null) {
+                    if (!targetIsBurstCard && targetSelected) {
+                        resolvedRaw.deflate(selectedInsetPx)
+                    } else {
+                        resolvedRaw
+                    }
                 } else {
                     null
                 }
-                if (onScreen) {
-                    onHiddenGridPhotoChanged(targetPhoto.key)
-                }
+                latestOnHiddenGridPhotoChanged(if (resolvedOnScreen) targetPhoto.key else null)
             }
 
             heroProgress.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(durationMillis = 310, easing = HeroCloseEasing)
+                animationSpec = spring(
+                    dampingRatio = 0.84f,
+                    stiffness = 430f
+                )
             )
-            onHiddenGridPhotoChanged(null)
-            onDarkBackdropChanged(false)
-            onClose()
+            latestOnHiddenGridPhotoChanged(null)
+            latestOnDarkBackdropChanged(false)
+            latestOnClose()
         }
     }
+    val latestTriggerClose by rememberUpdatedState(::triggerClose)
 
-    // True Android 14+ Predictive Back: scale/shift/round live with finger, then seamlessly launch Hero close
-    PredictiveBackHandler(enabled = !isClosing && backHandlerEnabled) { progressFlow ->
+    // True Android 14+ Predictive Back: scale/shift/round live with finger, then seamlessly launch Hero close.
+    // Keep enabled = backHandlerEnabled while mounted (never tie to !isClosing so committing back never self-cancels).
+    PredictiveBackHandler(enabled = backHandlerEnabled) { progressFlow ->
         predictiveReboundJob?.cancel()
+        predictiveReboundJob = null
         try {
             progressFlow.collect { backEvent ->
-                predictiveBackEdge = backEvent.swipeEdge
-                predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
+                if (!isClosing) {
+                    predictiveBackEdge = backEvent.swipeEdge
+                    predictiveBackProgress = backEvent.progress.coerceIn(0f, 1f)
+                }
             }
-            triggerClose()
+            if (!isClosing) {
+                latestTriggerClose()
+            }
         } catch (_: CancellationException) {
-            val startP = predictiveBackProgress
-            predictiveReboundJob = scope.launch {
-                val rebound = Animatable(startP)
-                rebound.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = Spring.StiffnessMedium
-                    )
-                ) {
-                    predictiveBackProgress = value
+            if (!isClosing) {
+                val startP = predictiveBackProgress
+                predictiveReboundJob = scope.launch {
+                    val rebound = Animatable(startP)
+                    rebound.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = 0.85f,
+                            stiffness = Spring.StiffnessMedium
+                        )
+                    ) {
+                        predictiveBackProgress = value
+                    }
                 }
             }
         }
     }
 
-    // Predictive Back for swipe-up metadata sheet: smoothly lowers sheet without closing fullscreen
-    PredictiveBackHandler(enabled = infoSheetProgress > 0.04f && !isClosing && backHandlerEnabled) { progressFlow ->
+    // Predictive Back for swipe-up metadata sheet: discrete enabled flag prevents self-canceling mid-swipe below 0.04f
+    PredictiveBackHandler(enabled = isInfoSheetOpen && !isClosing && backHandlerEnabled) { progressFlow ->
         infoSheetAnimJob?.cancel()
         val startP = infoSheetProgress.coerceIn(0f, 1f)
         try {
@@ -4443,6 +4630,7 @@ internal fun FullScreenPreviewOverlay(
     LaunchedEffect(safePage, currentPhoto.key) {
         autoAdvanceJob?.cancel()
         isCurrentPageZoomed = false
+        isInfoSheetOpen = false
         if (infoSheetProgress > 0.001f) {
             infoSheetAnimJob?.cancel()
             infoSheetProgress = 0f
@@ -4495,7 +4683,7 @@ internal fun FullScreenPreviewOverlay(
     }
 
     val t = heroProgress.value.coerceIn(0f, 1f)
-    val isHeroInFlight = isClosing || t < 0.998f
+    val isHeroInFlight = isClosing || (!isInspection && !skipOpenHero && t < 0.992f)
     val dragFraction = (dismissOffsetY / 700f).coerceIn(0f, 1f)
     val predFraction = predictiveBackProgress.coerceIn(0f, 1f)
     val combinedExitFraction = maxOf(dragFraction, predFraction)
@@ -4504,7 +4692,6 @@ internal fun FullScreenPreviewOverlay(
     val gestureTx = (if (predictiveBackEdge == BackEventCompat.EDGE_LEFT) 1f else -1f) *
         rootSize.width * 0.08f * predFraction
     val gestureCornerDp = maxOf(dragFraction * 16f, predFraction * 22f).dp
-    val statusBarTopPx = with(density) { WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx() }
     val sheetP = infoSheetProgress.coerceIn(0f, 1f)
     val sheetHeightPx = (rootSize.height * 0.64f).coerceAtLeast(1f)
     // Dock preview photo cleanly inside the safe band between statusBarTop and sheet top (zero collision with Dynamic Island)
@@ -4530,6 +4717,11 @@ internal fun FullScreenPreviewOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                if (coords.isAttached) {
+                    overlayRootOffset = coords.positionInRoot()
+                }
+            }
             .background(Color.Black.copy(alpha = effectiveBgAlpha))
             .pointerInput(isCurrentPageZoomed, isClosing, sheetHeightPx) {
                 if (isCurrentPageZoomed || isClosing) return@pointerInput
@@ -4586,7 +4778,7 @@ internal fun FullScreenPreviewOverlay(
                     } finally {
                         if (verticalMode == 1 && !isClosing) {
                             if (dismissOffsetY > 180f) {
-                                triggerClose()
+                                latestTriggerClose()
                             } else {
                                 val startY = dismissOffsetY
                                 dismissReboundJob?.cancel()
@@ -4644,70 +4836,183 @@ internal fun FullScreenPreviewOverlay(
                 if (pageViewingCrop) photo.toCroppedDisplayPhoto() else photo
             }
             key(pageDisplayPhoto.key) {
-                ZoomablePhotoPage(
-                    photo = pageDisplayPhoto,
-                    isActivePage = isActivePage,
-                    otgLoader = otgLoader,
-                    wantOriginal = originalRequested[pageDisplayPhoto.key] == true,
-                    rotateLandscapeInPortrait = rotateLandscapeInPortrait,
-                    initialAspectRatio = if (pageViewingCrop) {
-                        val m = photoMetadataMap[pageDisplayPhoto.key]
-                        if (m != null && m.displayWidth > 0 && m.displayHeight > 0) {
-                            m.displayWidth.toFloat() / m.displayHeight.toFloat()
-                        } else {
-                            0f
-                        }
+                val pageMeta = photoMetadataMap[pageDisplayPhoto.key]
+                val pageAspect = if (pageViewingCrop) {
+                    if (pageMeta != null && pageMeta.displayWidth > 0 && pageMeta.displayHeight > 0) {
+                        pageMeta.displayWidth.toFloat() / pageMeta.displayHeight.toFloat()
                     } else {
-                        lookupPhotoAspect(photo.key)
-                    },
-                    retryToken = originalRetryToken[pageDisplayPhoto.key] ?: 0,
-                    onRequestOriginal = {
-                        originalFailed.remove(pageDisplayPhoto.key)
-                        originalRequested[pageDisplayPhoto.key] = true
-                    },
-                    onOriginalProgress = { pct -> originalProgress[pageDisplayPhoto.key] = pct },
-                    onOriginalReady = {
-                        originalFailed.remove(pageDisplayPhoto.key)
-                        originalLoaded[pageDisplayPhoto.key] = true
-                    },
-                    onOriginalFailed = { reason ->
-                        originalFailed[pageDisplayPhoto.key] = reason
-                        originalProgress.remove(pageDisplayPhoto.key)
-                        if (isActivePage) {
-                            onShowMessage("原图载入失败：$reason")
-                        }
-                    },
-                    onZoomInteractionChanged = { zoomed ->
-                        if (pagerState.currentPage == page) {
-                            isCurrentPageZoomed = zoomed
-                        }
-                    },
-                    onSingleTap = {
-                        if (infoSheetProgress > 0.04f) {
-                            animateInfoSheetTo(0f)
-                        } else {
-                            val nextChrome = !showChrome
-                            showChrome = nextChrome
-                            if (nextChrome) {
-                                chromeRevealToken += 1
+                        0f
+                    }
+                } else {
+                    lookupPhotoAspect(photo.key)
+                }
+                val pageLookMatch = remember(photo.key, photo.lastModified, pageMeta) {
+                    resolveLookMatch(photo, pageMeta)
+                }
+                val pageWatermarkInfo = remember(pageLookMatch, pageMeta, photo.lastModified, watermarkLookNameLanguage) {
+                    WatermarkInfoBuilder.build(
+                        lookMatch = pageLookMatch,
+                        metadata = pageMeta,
+                        fallbackLastModifiedMillis = photo.lastModified,
+                        lookNameLanguage = watermarkLookNameLanguage
+                    )
+                }
+
+                val isPageZoomed = isActivePage && isCurrentPageZoomed
+                Box(modifier = Modifier.fillMaxSize().clipToBounds()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = if (isFramedWatermark && !isPageZoomed && sheetP <= 0.02f) 0f else 1f
                             }
-                        }
-                    },
-                    photoMetadata = photoMetadataMap[pageDisplayPhoto.key],
-                    focusPointDisplayMode = if (pageViewingCrop) FocusPointDisplayMode.OFF else focusPointDisplayMode,
-                    chromeRevealToken = if (isActivePage) chromeRevealToken else 0,
-                    suppressFocusOverlay = isHeroInFlight || sheetP > 0.04f || dismissOffsetY > 4f
-                )
+                    ) {
+                        ZoomablePhotoPage(
+                            photo = pageDisplayPhoto,
+                            isActivePage = isActivePage,
+                            otgLoader = otgLoader,
+                            wantOriginal = originalRequested[pageDisplayPhoto.key] == true,
+                            rotateLandscapeInPortrait = rotateLandscapeInPortrait,
+                            initialAspectRatio = pageAspect,
+                            retryToken = originalRetryToken[pageDisplayPhoto.key] ?: 0,
+                            onRequestOriginal = {
+                                originalFailed.remove(pageDisplayPhoto.key)
+                                originalRequested[pageDisplayPhoto.key] = true
+                            },
+                            onOriginalProgress = { pct -> originalProgress[pageDisplayPhoto.key] = pct },
+                            onOriginalReady = {
+                                originalFailed.remove(pageDisplayPhoto.key)
+                                originalLoaded[pageDisplayPhoto.key] = true
+                            },
+                            onOriginalFailed = { reason ->
+                                originalFailed[pageDisplayPhoto.key] = reason
+                                originalProgress.remove(pageDisplayPhoto.key)
+                                if (isActivePage) {
+                                    onShowMessage(context.getString(R.string.preview_original_failed, reason))
+                                }
+                            },
+                            onZoomInteractionChanged = { zoomed ->
+                                if (pagerState.currentPage == page) {
+                                    isCurrentPageZoomed = zoomed
+                                }
+                            },
+                            onSingleTap = {
+                                if (infoSheetProgress > 0.04f) {
+                                    animateInfoSheetTo(0f)
+                                } else {
+                                    val nextChrome = !showChrome
+                                    showChrome = nextChrome
+                                    if (nextChrome) {
+                                        chromeRevealToken += 1
+                                    }
+                                }
+                            },
+                            photoMetadata = pageMeta,
+                            focusPointDisplayMode = if (pageViewingCrop) FocusPointDisplayMode.OFF else focusPointDisplayMode,
+                            chromeRevealToken = if (isActivePage) chromeRevealToken else 0,
+                            suppressFocusOverlay = isHeroInFlight || sheetP > 0.04f || dismissOffsetY > 4f
+                        )
+                    }
+
+                    if (!isHeroInFlight && !isClosing && foldP <= 0.001f) {
+                        FullScreenPhotoWatermarkLayer(
+                            style = watermarkPreviewStyle,
+                            info = pageWatermarkInfo,
+                            photo = pageDisplayPhoto,
+                            otgLoader = otgLoader,
+                            photoAspect = if (pageAspect > 0.1f) pageAspect else 3f / 2f,
+                            rotateLandscapeInPortrait = rotateLandscapeInPortrait,
+                            isZoomed = isPageZoomed || sheetP > 0.05f,
+                            backdropAlpha = if (isActivePage && isFramedWatermark) {
+                                (1f - combinedExitFraction * 1.8f).coerceIn(0f, 1f)
+                            } else {
+                                1f
+                            },
+                            rootOffset = overlayRootOffset,
+                            onFramedPhotoBoundsChanged = { rect ->
+                                if (isActivePage &&
+                                    abs(pagerState.currentPageOffsetFraction) < 0.005f &&
+                                    dismissOffsetY < 1f &&
+                                    predFraction < 0.01f &&
+                                    sheetP < 0.01f &&
+                                    !isHeroInFlight &&
+                                    !isFoldingToCompare
+                                ) {
+                                    measuredFramedPhotoRects[pageDisplayPhoto.key] = rect
+                                }
+                            }
+                        )
+                    }
+                }
             }
         }
 
         // One-shot GPU-smooth Hero Photo transition layer:
         // Continuously interpolates center, size, corner radius, and 0° <-> 90° rotation for landscape-in-portrait!
+        // For framed watermarks (GALLERY_FRAME / AMBIENT_FRAME), flies directly to/from the inset photo frame
+        // while smoothly fading the mat / ambient blur backdrop behind it.
         val activeHeroLoader = otgLoader
         if (isHeroInFlight && activeHeroLoader != null && rootSize.width > 0 && rootSize.height > 0) {
             val heroPhoto = if (isClosing) (closePhoto ?: currentPhoto) else initialPhoto
             val heroAspect = lookupPhotoAspect(heroPhoto.key).coerceAtLeast(0.2f)
-            val heroWillRotate90 = rotateLandscapeInPortrait &&
+            val heroSafeAspect = heroAspect.coerceIn(0.42f, 2.45f)
+            val heroMeta = photoMetadataMap[heroPhoto.key]
+            val heroLookMatch = remember(heroPhoto.key, heroPhoto.lastModified, heroMeta) {
+                resolveLookMatch(heroPhoto, heroMeta)
+            }
+            val heroWmInfo = remember(heroLookMatch, heroMeta, heroPhoto.lastModified, watermarkLookNameLanguage) {
+                WatermarkInfoBuilder.build(
+                    lookMatch = heroLookMatch,
+                    metadata = heroMeta,
+                    fallbackLastModifiedMillis = heroPhoto.lastModified,
+                    lookNameLanguage = watermarkLookNameLanguage
+                )
+            }
+
+            val enterFramedRect = if (isFramedWatermark && !isClosing) {
+                computeFramedWatermarkPhotoRect(
+                    style = watermarkPreviewStyle,
+                    rootSize = rootSize,
+                    statusBarTopPx = statusBarTopPx,
+                    navBarBottomPx = navBarBottomPx,
+                    density = density,
+                    safeAspect = heroSafeAspect,
+                    hasGalleryExif = heroWmInfo.galleryExifParts.isNotEmpty()
+                )
+            } else {
+                null
+            }
+            val activeCloseFramed = if (isClosing) closeStartFramedRect else null
+            val useFramedHero = enterFramedRect != null || activeCloseFramed != null
+
+            if (useFramedHero) {
+                val frameBackdropAlpha = if (isClosing) {
+                    (closeStartBackdropAlpha * ((t - 0.25f) / 0.75f).coerceIn(0f, 1f))
+                } else {
+                    ((t - 0.20f) / 0.80f).coerceIn(0f, 1f)
+                }
+                FullScreenPhotoWatermarkLayer(
+                    style = watermarkPreviewStyle,
+                    info = heroWmInfo,
+                    photo = heroPhoto,
+                    otgLoader = activeHeroLoader,
+                    photoAspect = heroSafeAspect,
+                    rotateLandscapeInPortrait = false,
+                    isZoomed = false,
+                    backdropAlpha = frameBackdropAlpha,
+                    photoAlpha = 0f,
+                    modifier = Modifier.graphicsLayer {
+                        if (!isClosing) {
+                            val s = lerpFloat(0.96f, 1f, t)
+                            scaleX = s
+                            scaleY = s
+                        }
+                    }
+                )
+            }
+
+            val heroWillRotate90 = !useFramedHero &&
+                rotateLandscapeInPortrait &&
                 rootSize.height > rootSize.width &&
                 heroAspect > 1.05f
 
@@ -4723,15 +5028,29 @@ internal fun FullScreenPreviewOverlay(
 
             val smallRect = if (isClosing) closeTargetRect else openSourceRect
             val smallCorner = if (isClosing) closeTargetCornerDp else openSourceCornerDp
-            val largeCenter = if (isClosing) {
-                closeStartCenter ?: Offset(rootSize.width / 2f, rootSize.height / 2f)
-            } else {
-                Offset(rootSize.width / 2f, rootSize.height / 2f)
+            val largeCenter = when {
+                activeCloseFramed != null -> activeCloseFramed.center
+                enterFramedRect != null -> enterFramedRect.center
+                isClosing -> closeStartCenter ?: Offset(rootSize.width / 2f, rootSize.height / 2f)
+                else -> Offset(rootSize.width / 2f, rootSize.height / 2f)
             }
             val largeScale = if (isClosing) closeStartScale else 1f
-            val largeCorner = if (isClosing) closeStartCornerDp else 0.dp
-            val largeW = fullUnrotW * largeScale
-            val largeH = fullUnrotH * largeScale
+            val largeCorner = when {
+                activeCloseFramed != null -> closeStartCornerDp
+                enterFramedRect != null -> framedWatermarkPhotoCornerDp(watermarkPreviewStyle)
+                isClosing -> closeStartCornerDp
+                else -> 0.dp
+            }
+            val largeW = when {
+                activeCloseFramed != null -> activeCloseFramed.width
+                enterFramedRect != null -> enterFramedRect.width
+                else -> fullUnrotW * largeScale
+            }
+            val largeH = when {
+                activeCloseFramed != null -> activeCloseFramed.height
+                enterFramedRect != null -> enterFramedRect.height
+                else -> fullUnrotH * largeScale
+            }
 
             if (smallRect != null) {
                 val rawCenterX = lerpFloat(smallRect.center.x, largeCenter.x, t)
@@ -4867,7 +5186,49 @@ internal fun FullScreenPreviewOverlay(
         // Pixel-exact fold-to-compare transition layer: interpolates directly to CompareAnchorEdgeDock (62x128dp, CenterStart + top 24dp)
         if (isFoldingToCompare && activeHeroLoader != null && rootSize.width > 0 && rootSize.height > 0) {
             val foldAspect = lookupPhotoAspect(currentPhoto.key).coerceAtLeast(0.2f)
-            val foldRotated = rotateLandscapeInPortrait &&
+            val foldSafeAspect = foldAspect.coerceIn(0.42f, 2.45f)
+            val foldMeta = photoMetadataMap[currentPhoto.key]
+            val foldLookMatch = remember(currentPhoto.key, currentPhoto.lastModified, foldMeta) {
+                resolveLookMatch(currentPhoto, foldMeta)
+            }
+            val foldWmInfo = remember(foldLookMatch, foldMeta, currentPhoto.lastModified, watermarkLookNameLanguage) {
+                WatermarkInfoBuilder.build(
+                    lookMatch = foldLookMatch,
+                    metadata = foldMeta,
+                    fallbackLastModifiedMillis = currentPhoto.lastModified,
+                    lookNameLanguage = watermarkLookNameLanguage
+                )
+            }
+            val foldFramedRect = if (isFramedWatermark && !isCurrentPageZoomed) {
+                measuredFramedPhotoRects[currentPhoto.key]
+                    ?: computeFramedWatermarkPhotoRect(
+                        style = watermarkPreviewStyle,
+                        rootSize = rootSize,
+                        statusBarTopPx = statusBarTopPx,
+                        navBarBottomPx = navBarBottomPx,
+                        density = density,
+                        safeAspect = foldSafeAspect,
+                        hasGalleryExif = foldWmInfo.galleryExifParts.isNotEmpty()
+                    )
+            } else {
+                null
+            }
+            if (foldFramedRect != null) {
+                FullScreenPhotoWatermarkLayer(
+                    style = watermarkPreviewStyle,
+                    info = foldWmInfo,
+                    photo = currentPhoto,
+                    otgLoader = activeHeroLoader,
+                    photoAspect = foldSafeAspect,
+                    rotateLandscapeInPortrait = false,
+                    isZoomed = false,
+                    backdropAlpha = (1f - foldP * 2.5f).coerceIn(0f, 1f),
+                    photoAlpha = 0f
+                )
+            }
+
+            val foldRotated = foldFramedRect == null &&
+                rotateLandscapeInPortrait &&
                 rootSize.height > rootSize.width &&
                 foldAspect > 1.05f
             val unrotFitted = computeHeroFittedRect(rootSize, foldAspect)
@@ -4876,23 +5237,26 @@ internal fun FullScreenPreviewOverlay(
             } else {
                 1f
             }
-            val startW = unrotFitted.width * rotFillScale
-            val startH = unrotFitted.height * rotFillScale
+            val startW = foldFramedRect?.width ?: (unrotFitted.width * rotFillScale)
+            val startH = foldFramedRect?.height ?: (unrotFitted.height * rotFillScale)
             val startRot = if (foldRotated) 90f else 0f
-            val startCenterX = rootSize.width / 2f
-            val startCenterY = rootSize.height / 2f
+            val startCenterX = foldFramedRect?.center?.x ?: (rootSize.width / 2f)
+            val startCenterY = foldFramedRect?.center?.y ?: (rootSize.height / 2f)
+            val startCornerDp = if (foldFramedRect != null) framedWatermarkPhotoCornerDp(watermarkPreviewStyle) else 0.dp
 
             val dockW = with(density) { 62.dp.toPx() }
             val dockH = with(density) { 128.dp.toPx() }
             val dockCenterX = dockW / 2f
             val dockCenterY = rootSize.height / 2f + with(density) { 12.dp.toPx() }
 
-            val curW = lerpFloat(startW, dockW, foldP).coerceAtLeast(1f)
-            val curH = lerpFloat(startH, dockH, foldP).coerceAtLeast(1f)
-            val curCx = lerpFloat(startCenterX, dockCenterX, foldP)
-            val curCy = lerpFloat(startCenterY, dockCenterY, foldP)
+            val rawFoldP = compareFoldProgress.value
+            val curW = lerpFloat(startW, dockW, rawFoldP).coerceAtLeast(1f)
+            val curH = lerpFloat(startH, dockH, rawFoldP).coerceAtLeast(1f)
+            val curCx = lerpFloat(startCenterX, dockCenterX, rawFoldP)
+            val curCy = lerpFloat(startCenterY, dockCenterY, rawFoldP)
             val curRot = lerpFloat(startRot, 0f, foldP)
-            val endCornerDp = lerpDp(0.dp, 16.dp, foldP).coerceAtLeast(0.dp)
+            val startEdgeCornerDp = lerpDp(startCornerDp, 0.dp, foldP).coerceAtLeast(0.dp)
+            val endCornerDp = lerpDp(startCornerDp, 16.dp, foldP).coerceAtLeast(0.dp)
 
             Box(
                 modifier = Modifier
@@ -4911,8 +5275,8 @@ internal fun FullScreenPreviewOverlay(
                     .graphicsLayer {
                         rotationZ = curRot
                         shape = RoundedCornerShape(
-                            topStart = 0.dp,
-                            bottomStart = 0.dp,
+                            topStart = startEdgeCornerDp,
+                            bottomStart = startEdgeCornerDp,
                             topEnd = endCornerDp,
                             bottomEnd = endCornerDp
                         )
@@ -4962,8 +5326,8 @@ internal fun FullScreenPreviewOverlay(
                     .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { triggerClose() }) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
+                IconButton(onClick = { latestTriggerClose() }) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.common_back), tint = Color.White)
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -4979,12 +5343,18 @@ internal fun FullScreenPreviewOverlay(
                         if (isCurrentViewingCrop) {
                             val cropMeta = photoMetadataMap[currentDisplayPhoto.key]
                             val aspectStr = formatCropAspectLabel(cropMeta?.displayWidth ?: 0, cropMeta?.displayHeight ?: 0)
-                            append(if (aspectStr != null) " · 裁切 $aspectStr" else " · 裁切版")
-                            if (currentPhoto.cropImported) append(" · 已导裁切")
+                            append(
+                                if (aspectStr != null) {
+                                    context.getString(R.string.preview_crop_aspect_suffix, aspectStr)
+                                } else {
+                                    context.getString(R.string.preview_crop_suffix)
+                                }
+                            )
+                            if (currentPhoto.cropImported) append(context.getString(R.string.preview_crop_imported_suffix))
                         } else {
                             currentPhoto.primaryRawExt?.let { append(" · +$it") }
-                            if (currentPhoto.hasCrop) append(" · 含裁切")
-                            if (currentPhoto.imported) append(" · 已导入")
+                            if (currentPhoto.hasCrop) append(context.getString(R.string.preview_has_crop_suffix))
+                            if (currentPhoto.imported) append(context.getString(R.string.preview_imported_suffix))
                         }
                     }
                     Text(
@@ -5011,7 +5381,10 @@ internal fun FullScreenPreviewOverlay(
                                     androidx.compose.runtime.withFrameNanos { }
                                     compareFoldProgress.animateTo(
                                         targetValue = 1f,
-                                        animationSpec = tween(durationMillis = 270, easing = EmphasizedDecelerate)
+                                        animationSpec = spring(
+                                            dampingRatio = 0.74f,
+                                            stiffness = 380f
+                                        )
                                     )
                                     onDarkBackdropChanged(false)
                                     onStartCompare(currentPhoto.key)
@@ -5021,7 +5394,7 @@ internal fun FullScreenPreviewOverlay(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Compare,
-                            contentDescription = "分屏对比",
+                            contentDescription = stringResource(R.string.preview_compare_cd),
                             tint = Color.White.copy(alpha = 0.85f),
                             modifier = Modifier.size(21.dp)
                         )
@@ -5050,7 +5423,7 @@ internal fun FullScreenPreviewOverlay(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ScreenRotation,
-                        contentDescription = if (rotateLandscapeInPortrait) "关闭横图竖看" else "开启横图竖看",
+                        contentDescription = stringResource(if (rotateLandscapeInPortrait) R.string.preview_rotate_off_cd else R.string.preview_rotate_on_cd),
                         tint = rotateBtnTint,
                         modifier = Modifier.size(21.dp)
                     )
@@ -5058,11 +5431,17 @@ internal fun FullScreenPreviewOverlay(
 
                 // Fixed 40dp HD icon slot so ScreenRotation never shifts horizontally across states
                 key(currentDisplayPhoto.key) {
-                    val preCached = remember(currentDisplayPhoto.key, isInspection) {
+                    val preCached by produceState(
+                        initialValue = previewOriginalReady,
+                        key1 = currentDisplayPhoto.key,
+                        key2 = isInspection
+                    ) {
                         if (isInspection) {
-                            previewOriginalReady
+                            value = previewOriginalReady
                         } else {
-                            OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, currentDisplayPhoto) != null
+                            value = withContext(Dispatchers.IO) {
+                                OtgThumbnailLoader.getVerifiedOriginalCacheFile(context, currentDisplayPhoto) != null
+                            }
                         }
                     }
                     OriginalStatusMorphBadge(
@@ -5108,7 +5487,7 @@ internal fun FullScreenPreviewOverlay(
                 label = "cropSwitcherPill"
             )
             val p = cropProgress.coerceIn(0f, 1f)
-            val origWidth = 56.dp
+            val origWidth = 72.dp
             val cropWidth = 68.dp
             val indicatorOffsetX = lerpDp(0.dp, origWidth, p)
             val indicatorWidth = lerpDp(origWidth, cropWidth, p)
@@ -5157,7 +5536,7 @@ internal fun FullScreenPreviewOverlay(
                                 )
                         ) {
                             Text(
-                                text = "原图",
+                                text = stringResource(R.string.preview_tab_original),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = if (p < 0.5f) FontWeight.SemiBold else FontWeight.Medium,
                                 color = origColor,
@@ -5187,7 +5566,7 @@ internal fun FullScreenPreviewOverlay(
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
-                                    text = "裁切",
+                                    text = stringResource(R.string.preview_tab_crop),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = if (p >= 0.5f) FontWeight.SemiBold else FontWeight.Medium,
                                     color = cropColor,
@@ -5200,6 +5579,28 @@ internal fun FullScreenPreviewOverlay(
             }
         }
 
+        val currentPhotoMeta = photoMetadataMap[currentDisplayPhoto.key]
+        val currentLookMatch = remember(currentPhoto.key, currentPhoto.lastModified, currentPhotoMeta) {
+            resolveLookMatch(currentPhoto, currentPhotoMeta)
+        }
+        val currentWatermarkInfo = remember(currentLookMatch, currentPhotoMeta, currentPhoto.lastModified, watermarkLookNameLanguage) {
+            WatermarkInfoBuilder.build(
+                lookMatch = currentLookMatch,
+                metadata = currentPhotoMeta,
+                fallbackLastModifiedMillis = currentPhoto.lastModified,
+                lookNameLanguage = watermarkLookNameLanguage
+            )
+        }
+        var showSingleWatermarkSheet by remember { mutableStateOf(false) }
+
+        if (!isHeroInFlight && !isClosing && !isFoldingToCompare) {
+            FullScreenWatermarkOverlay(
+                style = watermarkPreviewStyle,
+                info = currentWatermarkInfo,
+                isZoomed = isCurrentPageZoomed || sheetP > 0.05f || dismissOffsetY > 24f
+            )
+        }
+
         AnimatedVisibility(
             visible = chromeVisible,
             enter = fadeIn(tween(220, easing = EmphasizedDecelerate)) +
@@ -5208,7 +5609,7 @@ internal fun FullScreenPreviewOverlay(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 18.dp)
+                .padding(horizontal = 12.dp, vertical = 16.dp)
         ) {
             PreviewMorphingBottomBar(
                 photo = currentDisplayPhoto,
@@ -5222,6 +5623,7 @@ internal fun FullScreenPreviewOverlay(
                 ratingExpanded = enableRatingTools && isRatingBarExpanded,
                 onSetRatingExpanded = { expanded -> isRatingBarExpanded = expanded },
                 onToggleSelect = { onToggleSelect(currentPhoto.key) },
+                onWatermarkSingle = { showSingleWatermarkSheet = true },
                 onImportSingle = { onImportSingle(currentPhoto, isCurrentViewingCrop) },
                 onDeleteSingle = { onDeleteSingle(currentPhoto) },
                 onSetRating = { stars ->
@@ -5240,13 +5642,28 @@ internal fun FullScreenPreviewOverlay(
             )
         }
 
+        if (showSingleWatermarkSheet) {
+            WatermarkExportPickerSheet(
+                photoCount = 1,
+                initialStyle = watermarkPreviewStyle,
+                exportMode = watermarkExportMode,
+                resolution = watermarkExportResolution,
+                onDismiss = { showSingleWatermarkSheet = false },
+                onConfirm = { chosenStyle ->
+                    showSingleWatermarkSheet = false
+                    onExportSingleWithWatermark(currentPhoto, chosenStyle, currentPhotoMeta)
+                }
+            )
+        }
+
         // iPhone Photos-style swipe-up metadata sheet (rises 1:1 with finger, zero top-bar clutter)
         if (infoSheetProgress > 0.005f && !isHeroInFlight && rootSize.height > 0) {
             val sheetHeightDp = with(density) { sheetHeightPx.toDp() }
             PhotoExifSheet(
                 photo = currentDisplayPhoto,
-                metadata = photoMetadataMap[currentDisplayPhoto.key],
+                metadata = currentPhotoMeta,
                 isLoadingMetadata = loadingMetadataKeys[currentDisplayPhoto.key] == true,
+                lookMatch = currentLookMatch,
                 onDragDelta = { dy ->
                     infoSheetAnimJob?.cancel()
                     infoSheetProgress = (infoSheetProgress - dy / sheetHeightPx).coerceIn(0f, 1.04f)
@@ -5282,38 +5699,29 @@ internal fun PreviewMorphingBottomBar(
     ratingExpanded: Boolean,
     onSetRatingExpanded: (Boolean) -> Unit,
     onToggleSelect: () -> Unit,
+    onWatermarkSingle: () -> Unit = {},
     onImportSingle: () -> Unit,
     onDeleteSingle: () -> Unit,
     onSetRating: (Int) -> Unit,
     onQuickOneTapRating: () -> Unit = {},
     onToggleFlag: (PhotoFlag) -> Unit
 ) {
-    val barHeight = 56.dp
-    val capsuleBg = Color(0xFF1F2229).copy(alpha = 0.92f)
+    val barHeight = 52.dp
+    val capsuleBg = Color(0xFF1F2229).copy(alpha = 0.94f)
+    val capsuleBorder = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
     val view = LocalView.current
     val haptic = LocalHapticFeedback.current
 
-    // Single synchronized driver for both capsules: zero phase mismatch, zero center-jitter, zero text clipping
+    // M3 Expressive spatial spring driver: lively launch with organic overshoot & settle
     val morph by animateFloatAsState(
         targetValue = if (enableRatingTools && ratingExpanded) 1f else 0f,
         animationSpec = spring(
-            dampingRatio = 0.86f,
-            stiffness = Spring.StiffnessMediumLow
+            dampingRatio = 0.66f,
+            stiffness = 480f
         ),
         label = "bottomDualCapsuleMorph"
     )
     val clampedMorph = morph.coerceIn(0f, 1f)
-
-    val leftExpandedWidth = 244.dp
-    val rightExpandedWidth = 280.dp
-    val leftWidth = lerpDp(leftExpandedWidth, barHeight, clampedMorph)
-    val rightWidth = lerpDp(barHeight, rightExpandedWidth, clampedMorph)
-
-    // Clean non-overlapping crossfade thresholds so labels only appear when capsule is wide enough
-    val leftExpandedAlpha = ((1f - clampedMorph) * 2.4f - 0.55f).coerceIn(0f, 1f)
-    val leftOrbAlpha = (clampedMorph * 2.4f - 1.15f).coerceIn(0f, 1f)
-    val rightExpandedAlpha = (clampedMorph * 2.4f - 0.55f).coerceIn(0f, 1f)
-    val rightOrbAlpha = ((1f - clampedMorph) * 2.4f - 1.15f).coerceIn(0f, 1f)
 
     val selectBtnContainer by animateColorAsState(
         targetValue = if (isSelected) {
@@ -5321,7 +5729,7 @@ internal fun PreviewMorphingBottomBar(
         } else {
             MaterialTheme.colorScheme.secondaryContainer
         },
-        animationSpec = tween(220),
+        animationSpec = ExpressiveMotion.EffectsColor,
         label = "previewSelectBg"
     )
     val selectBtnContent by animateColorAsState(
@@ -5330,19 +5738,39 @@ internal fun PreviewMorphingBottomBar(
         } else {
             MaterialTheme.colorScheme.onSecondaryContainer
         },
-        animationSpec = tween(220),
+        animationSpec = ExpressiveMotion.EffectsColor,
         label = "previewSelectFg"
     )
+    val tonalContainer = MaterialTheme.colorScheme.secondaryContainer
+    val tonalContent = MaterialTheme.colorScheme.onSecondaryContainer
+
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
+    ) {
+        val orbReserve = if (enableRatingTools) barHeight + 8.dp else 0.dp
+        val leftExpandedWidth = (maxWidth - orbReserve).coerceIn(252.dp, 316.dp)
+        val rightExpandedWidth = (maxWidth - barHeight - 8.dp).coerceIn(248.dp, 284.dp)
+        // Allow subtle spring overshoot on expansion while clamping minimum to a clean circle
+        val leftWidth = (leftExpandedWidth + (barHeight - leftExpandedWidth) * morph).coerceAtLeast(barHeight)
+        val rightWidth = (barHeight + (rightExpandedWidth - barHeight) * morph).coerceAtLeast(barHeight)
+
+        // Crisp non-overlapping crossfade thresholds with subtle directional slide
+        val leftExpandedAlpha = ((1f - clampedMorph) * 2.6f - 0.65f).coerceIn(0f, 1f)
+        val leftOrbAlpha = (clampedMorph * 2.6f - 1.25f).coerceIn(0f, 1f)
+        val rightExpandedAlpha = (clampedMorph * 2.6f - 0.65f).coerceIn(0f, 1f)
+        val rightOrbAlpha = ((1f - clampedMorph) * 2.6f - 1.25f).coerceIn(0f, 1f)
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // Left: Primary action capsule (expands by default; cleanly morphs into a clear "back to actions" orb)
         Surface(
             shape = CircleShape,
             color = capsuleBg,
-            shadowElevation = 8.dp,
+            border = capsuleBorder,
+            shadowElevation = 10.dp,
             modifier = Modifier
                 .width(leftWidth)
                 .height(barHeight)
@@ -5358,7 +5786,7 @@ internal fun PreviewMorphingBottomBar(
                         modifier = Modifier
                             .requiredWidth(leftExpandedWidth)
                             .height(barHeight)
-                            .padding(horizontal = 8.dp)
+                            .padding(horizontal = 6.dp)
                             .graphicsLayer {
                                 alpha = leftExpandedAlpha
                                 val s = lerpFloat(0.92f, 1f, leftExpandedAlpha)
@@ -5366,64 +5794,130 @@ internal fun PreviewMorphingBottomBar(
                                 scaleY = s
                             },
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Button(
+                        val pillHeight = 38.dp
+                        Surface(
                             onClick = onToggleSelect,
                             enabled = !isDeleting && clampedMorph < 0.3f,
                             shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 0.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = selectBtnContainer,
-                                contentColor = selectBtnContent
-                            ),
-                            modifier = Modifier.height(40.dp)
+                            color = selectBtnContainer,
+                            contentColor = selectBtnContent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(pillHeight)
                         ) {
-                            Icon(
-                                imageVector = if (isSelected) {
-                                    Icons.Rounded.CheckCircle
-                                } else {
-                                    Icons.Rounded.RadioButtonUnchecked
-                                },
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(if (isSelected) "已选" else "选定", maxLines = 1)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isSelected) {
+                                        Icons.Rounded.CheckCircle
+                                    } else {
+                                        Icons.Rounded.RadioButtonUnchecked
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = stringResource(if (isSelected) R.string.preview_action_selected else R.string.preview_action_select),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
 
-                        FilledTonalButton(
+                        Surface(
+                            onClick = onWatermarkSingle,
+                            enabled = !isBusy && clampedMorph < 0.3f,
+                            shape = CircleShape,
+                            color = tonalContainer,
+                            contentColor = tonalContent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(pillHeight)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = stringResource(R.string.action_watermark),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+
+                        Surface(
                             onClick = onImportSingle,
                             enabled = !isBusy && clampedMorph < 0.3f,
                             shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 0.dp),
-                            modifier = Modifier.height(40.dp)
+                            color = tonalContainer,
+                            contentColor = tonalContent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(pillHeight)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(if (isImporting) "导入中" else "导入", maxLines = 1)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = stringResource(if (isImporting) R.string.progress_importing else R.string.action_import),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
 
-                        IconButton(
+                        Surface(
                             onClick = onDeleteSingle,
                             enabled = !isBusy && clampedMorph < 0.3f,
-                            modifier = Modifier.size(40.dp),
-                            colors = IconButtonDefaults.iconButtonColors(
-                                containerColor = Color(0xFF4A1F21),
-                                contentColor = Color(0xFFFFB4AB),
-                                disabledContainerColor = Color(0xFF2E2223),
-                                disabledContentColor = Color(0xFF8C6B68)
-                            )
+                            shape = CircleShape,
+                            color = if (!isBusy && clampedMorph < 0.3f) Color(0xFF4A1F21) else Color(0xFF2E2223),
+                            contentColor = if (!isBusy && clampedMorph < 0.3f) Color(0xFFFFB4AB) else Color(0xFF8C6B68),
+                            modifier = Modifier.size(pillHeight)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "删除照片及关联文件",
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = stringResource(R.string.action_delete_with_related_cd),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -5432,12 +5926,16 @@ internal fun PreviewMorphingBottomBar(
                     Box(
                         modifier = Modifier
                             .size(barHeight)
-                            .clickable(enabled = clampedMorph > 0.7f) { onSetRatingExpanded(false) }
+                            .clickable(enabled = clampedMorph > 0.7f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSetRatingExpanded(false)
+                            }
                             .graphicsLayer {
                                 alpha = leftOrbAlpha
-                                val s = lerpFloat(0.82f, 1f, leftOrbAlpha)
+                                val s = lerpFloat(0.74f, 1f, leftOrbAlpha)
                                 scaleX = s
                                 scaleY = s
+                                translationX = lerpFloat(10f, 0f, leftOrbAlpha)
                             },
                         contentAlignment = Alignment.Center
                     ) {
@@ -5453,7 +5951,7 @@ internal fun PreviewMorphingBottomBar(
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                                    contentDescription = "返回选定与导入操作栏",
+                                    contentDescription = stringResource(R.string.preview_back_to_actions_cd),
                                     tint = if (isSelected) {
                                         MaterialTheme.colorScheme.onPrimary
                                     } else {
@@ -5476,7 +5974,8 @@ internal fun PreviewMorphingBottomBar(
             Surface(
                 shape = CircleShape,
                 color = capsuleBg,
-                shadowElevation = 8.dp,
+                border = capsuleBorder,
+                shadowElevation = 10.dp,
                 modifier = Modifier
                     .width(rightWidth)
                     .height(barHeight)
@@ -5513,7 +6012,7 @@ internal fun PreviewMorphingBottomBar(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Block,
-                                    contentDescription = "弃用",
+                                    contentDescription = stringResource(R.string.preview_flag_reject_cd),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -5529,7 +6028,7 @@ internal fun PreviewMorphingBottomBar(
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Flag,
-                                    contentDescription = "选取",
+                                    contentDescription = stringResource(R.string.preview_flag_pick_cd),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -5544,16 +6043,29 @@ internal fun PreviewMorphingBottomBar(
 
                             for (star in 1..5) {
                                 val active = star <= photo.rating
+                                val starScale by animateFloatAsState(
+                                    targetValue = if (active) 1.12f else 0.96f,
+                                    animationSpec = ExpressiveMotion.SpatialFast,
+                                    label = "previewStarScale_$star"
+                                )
                                 IconButton(
-                                    onClick = { onSetRating(star) },
+                                    onClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSetRating(star)
+                                    },
                                     enabled = clampedMorph > 0.7f,
                                     modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         imageVector = if (active) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                                        contentDescription = "$star 星",
+                                        contentDescription = stringResource(R.string.preview_star_cd, star),
                                         tint = if (active) Color(0xFFFFC107) else Color.White.copy(alpha = 0.65f),
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .graphicsLayer {
+                                                scaleX = starScale
+                                                scaleY = starScale
+                                            }
                                     )
                                 }
                             }
@@ -5577,6 +6089,7 @@ internal fun PreviewMorphingBottomBar(
                                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                             onQuickOneTapRating()
                                         } else {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             onSetRatingExpanded(true)
                                         }
                                     },
@@ -5589,9 +6102,10 @@ internal fun PreviewMorphingBottomBar(
                                 )
                                 .graphicsLayer {
                                     alpha = rightOrbAlpha
-                                    val s = lerpFloat(0.82f, 1f, rightOrbAlpha)
+                                    val s = lerpFloat(0.74f, 1f, rightOrbAlpha)
                                     scaleX = s
                                     scaleY = s
+                                    rotationZ = lerpFloat(-32f, 0f, rightOrbAlpha)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -5609,7 +6123,7 @@ internal fun PreviewMorphingBottomBar(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Rounded.Star,
-                                                    contentDescription = if (enableQuickOneTapRating) "单击取消评星，长按展开评价栏" else "展开评价栏",
+                                                    contentDescription = stringResource(if (enableQuickOneTapRating) R.string.preview_quick_clear_cd else R.string.preview_expand_rating_cd),
                                                     tint = Color(0xFFFFC107),
                                                     modifier = Modifier.size(15.dp)
                                                 )
@@ -5624,7 +6138,7 @@ internal fun PreviewMorphingBottomBar(
                                         isPicked -> {
                                             Icon(
                                                 imageVector = Icons.Rounded.Flag,
-                                                contentDescription = "展开评价栏",
+                                                contentDescription = stringResource(R.string.preview_expand_rating_cd),
                                                 tint = Color(0xFFA6F2B8),
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -5632,7 +6146,7 @@ internal fun PreviewMorphingBottomBar(
                                         isRejected -> {
                                             Icon(
                                                 imageVector = Icons.Rounded.Block,
-                                                contentDescription = "展开评价栏",
+                                                contentDescription = stringResource(R.string.preview_expand_rating_cd),
                                                 tint = Color(0xFFFFB4AB),
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -5640,7 +6154,7 @@ internal fun PreviewMorphingBottomBar(
                                         else -> {
                                             Icon(
                                                 imageVector = Icons.Rounded.StarBorder,
-                                                contentDescription = if (enableQuickOneTapRating) "一键打 ${quickRatingStar} 星，长按展开评价栏" else "展开评价栏",
+                                                contentDescription = if (enableQuickOneTapRating) stringResource(R.string.preview_quick_rate_cd, quickRatingStar) else stringResource(R.string.preview_expand_rating_cd),
                                                 tint = Color.White.copy(alpha = 0.85f),
                                                 modifier = Modifier.size(20.dp)
                                             )
@@ -5653,6 +6167,7 @@ internal fun PreviewMorphingBottomBar(
                 }
             }
         }
+    }
     }
 }
 

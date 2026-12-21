@@ -5,8 +5,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -129,14 +132,17 @@ object OtgDiagnostics {
 
         OtgThumbnailLoader.withHighPriorityOtg {
             // Exp 1: Sequential 64KB buffer on up to 3 photos
+            currentCoroutineContext().ensureActive()
             sb.appendLine("--- 实验1: 64KB 顺序全文件读取 (${samples.size} 张) ---")
             samples.forEachIndexed { idx, p ->
+                currentCoroutineContext().ensureActive()
                 withContext(Dispatchers.Main) { onProgress("实验 1/4: 64KB 顺序读 (${idx + 1}/${samples.size}) ${p.name}") }
                 sb.appendLine(runSeqReadTest(appCtx, p, bufferSize = 64 * 1024, paceEveryBytes = 0L, paceMs = 0L))
             }
             sb.appendLine()
 
             // Exp 2: Sequential 16KB small buffer + 1ms pacing every 256KB on first sample
+            currentCoroutineContext().ensureActive()
             val target = samples.first()
             sb.appendLine("--- 实验2: 16KB 小块+限速顺序读 (${target.name}) ---")
             withContext(Dispatchers.Main) { onProgress("实验 2/4: 16KB 小块+限速读 ${target.name}") }
@@ -144,8 +150,10 @@ object OtgDiagnostics {
             sb.appendLine()
 
             // Exp 3: Repeat-read same photo 3 times to distinguish bad-sector vs random USB/FUSE drop
+            currentCoroutineContext().ensureActive()
             sb.appendLine("--- 实验3: 同文件连续重读 3 次 (${target.name}) ---")
             for (round in 1..3) {
+                currentCoroutineContext().ensureActive()
                 withContext(Dispatchers.Main) { onProgress("实验 3/4: 连续重读第 $round/3 次 ${target.name}") }
                 sb.appendLine("第${round}次: " + runSeqReadTest(appCtx, target, bufferSize = 64 * 1024, paceEveryBytes = 0L, paceMs = 0L))
                 delay(80L)
@@ -153,8 +161,10 @@ object OtgDiagnostics {
             sb.appendLine()
 
             // Exp 4: 128KB header prefetch + RandomAccess seek MPF read
+            currentCoroutineContext().ensureActive()
             sb.appendLine("--- 实验4: 128KB 预读头 + MPF Seek (${samples.size} 张) ---")
             samples.forEachIndexed { idx, p ->
+                currentCoroutineContext().ensureActive()
                 withContext(Dispatchers.Main) { onProgress("实验 4/4: MPF Seek (${idx + 1}/${samples.size}) ${p.name}") }
                 sb.appendLine(runMpfSeekTest(appCtx, p))
             }
@@ -230,6 +240,8 @@ object OtgDiagnostics {
                 "%s | %s | %d/%d B | %.1f MB/s (%dms) | SOI=%b EOI=%b",
                 photo.name, status, totalRead, photo.sizeBytes, mbps, elapsedMs, soiOk, eoiOk
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             val probe = probeUriHealth(context, photo.uri)
@@ -259,6 +271,8 @@ object OtgDiagnostics {
                 val ok = (read == mpf.size && soi && eoi)
                 "${photo.name} | ${if (ok) "OK" else "BAD_MPF"} | read=$read/${mpf.size}B @${mpf.offset} (${ms}ms) SOI=$soi EOI=$eoi"
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             val ms = (System.nanoTime() - startNs) / 1_000_000L
             val probe = probeUriHealth(context, photo.uri)
