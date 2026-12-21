@@ -1,59 +1,90 @@
-# CardPick v2.5.4
+# 导片 (CardPick)
 
-面向 Sony α7C 等微单摄影师的极简原生 Android 读卡选片与 SD 卡管理工具（Kotlin + Jetpack Compose + Material 3）。支持手机通过 USB 读卡器高速选片、无损导入、`AspectCrop` 裁切图无缝预览与星标评分，并内置 **Sony α7C 开源插件工具箱与一键安全在线更新**。
+一款面向相机直出玩家的 Android 极速选片、无损导片与 Sony α7C 插件管理工具。
 
-> **开源协议与非商业声明**：本项目遵循 [`LICENSE`](LICENSE)（PolyForm Noncommercial License 1.0.0），严格用于个人摄影与非商业交流。插件联动模块对接并致谢开源项目 [waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin)（PolyForm Noncommercial License 1.0.0），详见 [`NOTICE`](NOTICE)。本仓库不内置或二次打包任何预编译 `.mod` 或机身引导载荷。
+[![Release](https://img.shields.io/github/v/release/niubima948-ctrl/CardPick?label=Release)](https://github.com/niubima948-ctrl/CardPick/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Android-3DDC84)](https://github.com/niubima948-ctrl/CardPick)
+[![Tech](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF)](https://github.com/niubima948-ctrl/CardPick)
+
+---
+
+## 为什么要做「导片」？
+
+这个项目的起点其实很纯粹：
+
+一开始我给自己的 Sony α7C 刷了龙门大佬（[@waisiwei17](https://github.com/waisiwei17/sony-a7c-open-plugin)）的开源插件，用上了各种胶片滤镜之后，很多场景直接 JPG 直出就很好看，终于不用每次出去玩回家都得开电脑导图、做后期再发手机了。
+
+但真正想在外面随时出片时，又卡在了传图这一步：
+- 适配初代 α7C 的索尼官方 Imaging Edge Mobile 体验实在难用，连得慢、传得也慢；
+- 干脆直接拔卡用读卡器插手机导吧，结果我的小米 15 在系统 OTG 上毛病一堆，经常要么干脆读不出来，要么导出卡住。
+
+于是我就萌生了一个很直接的想法：**能不能自己做一个软件，拍完照直接往相机或读卡器上一插，挑出满意的照片往手机里一导，当场就能发朋友圈和小红书？** 这就是「导片 (CardPick)」最初的雏形。
+
+写着写着，顺手的念头一个接一个冒了出来：
+- 后来觉得每次插件更新都得找电脑插卡太麻烦，干脆把**手机端插件管理与一键更新**也做进了 App；
+- 没想到做完插件更新功能后，被龙门大佬看到了并主动联系了我。聊着聊着又冒出了新点子——直接在 App 里读取并识别每张照片套用的滤镜，顺便把**多样式质感水印**也一起做了上去，这下直出导出发小红书、朋友圈看着高级多了；
+- 再到现在的 `v2.7.0`，又陆续把手机端直接转换快门音、应用内检查更新这些日常高频痛点一并补齐。
+
+这也是我**第一次真正意义上用 Vibe Coding 的方式，和 Gemini 一起从零磨出来的软件**。它不追求大而全，只希望能把「拍完 → 插卡 → 选片 → 出片」这条链路做到足够顺手。
+
+---
 
 ## 核心功能
 
-### 1. Sony α7C 插件工具箱（v2.5.4 全面加固）
-- **安全可信的一键在线更新**：
-  - `SHA256SUMS.txt` 校验清单**优先直连 GitHub 官方源**；若官方超时回退第三方镜像，UI 明确标出风险来源并需用户确认后才继续。
-  - 直接拉取并校验 `*-sd-boot.zip`，解压时严格仅提取 `*/sd_card_files/mods/*.mod` 与 `*/MANIFEST.sha256`（绝不触碰 `payloads/`、`vendor_usb/` 等无关目录），并内置国内加速节点与自定义镜像前缀支持。
-- **纯 SHA-256 本地版本检测、自动备份与一键回滚**：
-  - 保持 SD 卡纯净（不写入隐藏标记文件），通过逐文件 SHA-256 比对精准识别「已是最新」（禁用更新按钮）或列出待更新模块，兼容电脑脚本刷入的卡。
-  - 更新前在手机私有目录自动原子备份当前 `mods/`，支持一键回滚；更新时自动比对并提示可按需清理的多余旧 `.mod`（单独标注可选 `SoftSkinMenu.mod` 防误删）。
-- **相机固件级安全护栏**：
-  - 完整校验 **SMOD v1/v2 68 字节文件头 + FNV-1a 32-bit**、`SD:/mods/` 硬上限（`<= 16` 个、`<= 600 KiB`）、`ZVC/*.bin`（`ZVLOOK01` + `64 B..512 KiB`）与 `SOUNDS/*.bin`（32 字节帧整数倍 + `<= 29,440 B`）。
-  - 对核心模块 `MenuTouchFull.mod` / `LookPicker.mod` 实施删除硬拦截；删除或启用「柔肤菜单模块（实验）」(`SoftSkinMenu.mod`) 提供明确操作警告；写入 / 更新 / 删除 / 回滚后统一提醒拔电池冷启动生效。
-- **手机端素材库与在线滤镜包通道**：
-  - 内置手机本地素材库管理（默认 `Documents/CardPick/{ZVC,SOUNDS}`，支持 SAF 目录绑定与系统多选 `OpenMultipleDocuments`），支持多选单次写卡批量导入。
-  - 「滤镜包」页签支持在线滤镜包列表，自动发现上游随包内置扩展滤镜及后续 `a7c-zvc-pack-*.zip` 独立在线滤镜包，支持安装 / 替换 / 卸载。
+### 1. OTG 极速直连与高效选片
+- **底层 USB 直连读写**：内置用户态 USB BOT/SCSI 与 FatFs 引擎，绕过部分机型（如小米 15）系统 OTG 挂载不稳定、读不出卡的问题，插卡即读。
+- **清爽导片流**：支持 JPG / RAW 关联筛选、只导 JPG、无损导入系统相册，并保留完整拍摄元数据。
+- **高效挑图工具**：支持连拍折叠与识别、双图对比（固定图 A 锚点、零黑闪切换）、星级筛选、`.xmp` 评星批量写回与全屏手势流畅交互。
 
-### 2. USB 读卡器高速选片与 `AspectCrop` 裁切图联动
-- **USB 原生直驱引擎**：支持通过 OTG 读卡器高速读取 SD 卡照片（兼容 exFAT / FAT32），彻底绕过系统挂载不稳定问题。
-- **`AspectCrop` 无损裁切图预览与联动**：自动识别 `SD:/CROP/` 机内无损裁切图并与 `DCIM/` 原图按文件名关联——网格卡片展示 `CROP` 徽章，全屏预览一键切换 **`原图 / 裁切`** 并支持随切随导（`_CROP.JPG`）、网格批量双份导入及联动删除。
-- **专业选片辅助**：Sony MakerNote 对焦点叠加与 EXIF/直方图面板、双图分屏同步缩放对比、连拍智能折叠与本地 MediaPipe 人像质量评估、XMP 星标评分与无损导入。
+### 2. α7C 滤镜识别与多样式水印导出
+- **滤镜自动还原**：直接读取卡内 `SD:/ZVC/LOOK_LOG.TSV`，自动匹配照片对应的滤镜与品牌标识。
+- **自定义滤镜包兼容**：支持自定义 `.bin` 滤镜包的品牌英文前缀自动识别与去重（Fujifilm / Ricoh / Kodak / Hasselblad / Sony 等），完整兼容 `a7c_extra_11.bin` 槽位映射。
+- **中英文滤镜名切换**：内置 1~18 槽水印滤镜支持在英文原名（如 `Classic Chrome`）与中文名（如 `经典正片 CC`）间自由切换，实时预览与最终导出完全一致。
+- **多种质感水印样式**：内置白框画廊（固定 1× 构图）、深色流光框、悬浮与双角样式，支持设置页实时预览、自定义导出分辨率与 EXIF 保留导出。
 
-## 安全设计与代码审计指引
+### 3. Sony α7C 插件工具箱 & 端侧快门音工坊
+- **免电脑管理插件**：在手机端直接管理 SD 卡上的滤镜（`ZVC/`）、快门音（`SOUNDS/`）与插件模块（`mods/`），支持在线拉取插件更新（GitHub 官方源优先 + 国内镜像加速 + 校验机制）。
+- **端侧快门音转换工坊**：无需电脑、零 FFmpeg 依赖，基于 Android 原生解码器直接读取本地常见音频（WAV / MP3 / M4A / OGG / FLAC 等，10 秒安全截取窗口），支持波形可视化裁切、自动去除片头静音、24 kHz Sony SDS ADPCM 编码打包、**原片段与 `.bin` 真实效果双路试听**，转换后可直接保存到本地素材库或一键写入 SD 卡 `SOUNDS/`。
 
-涉及网络请求与 SD 卡文件写入的核心代码均集中在以下文件，便于逐行审计：
+### 4. 应用内更新与双语体验
+- **安全应用内更新**：对接 GitHub Releases，支持官方源优先、国内镜像与 `releases.atom` 双级兜底；下载完成后强制执行 **SHA-256 完整性校验**，校验通过才放行安装，并针对小米澎湃 OS 做了未知来源安装授权引导闭环。
+- **完整中英双语**：基于 Material 3 构建，支持深浅色主题切换、简体中文与 English 界面无缝切换。
 
-| 模块 | 文件路径 | 安全机制说明 |
-| :--- | :--- | :--- |
-| 在线更新器 | `app/src/main/java/com/cardpick/app/data/A7cPluginUpdater.kt` | `SHA256SUMS.txt` 优先直连 GitHub 官方源；严格校验 SHA-256；纯内存解包拦截 Zip-Slip，仅提取 `sd_card_files/mods/*.mod` / `sd_card_files/ZVC/*.bin` 与 `a7c-zvc-pack-*.zip`；无任何统计或遥测 SDK |
-| SD 卡插件仓库 | `app/src/main/java/com/cardpick/app/data/A7cPluginRepository.kt` | 仅读写 SD 卡根目录插件路径（`/mods/`、`/ZVC/`、`/SOUNDS/`、`/CROP/`、`A7C_OFF`）；强制 SMOD/ZVC/SOUNDS 内容与 `16 个 / 600 KiB` 硬上限校验；核心模块删除硬拦截；原子 Safe Write Handoff 写后长度与 SAF 后缀复核 |
-| 备份与素材库 | `app/src/main/java/com/cardpick/app/data/A7cModsBackupStore.kt`<br>`app/src/main/java/com/cardpick/app/data/A7cAssetLibraryStore.kt` | 手机私有目录原子备份与一键回滚，不污染 SD 卡；手机端 `Documents/CardPick/{ZVC,SOUNDS}` 与 SAF 素材库扫描及格式预检 |
-| 插件箱界面 | `app/src/main/java/com/cardpick/app/ui/PluginToolboxScreen.kt` | 镜像信任确认、已是最新禁更新、多余旧模块汇总清理、柔肤警告与冷启动提示 |
-| 单元测试 | `app/src/test/java/com/cardpick/app/data/A7cPluginUpdaterTest.kt` 等 | 涵盖 SMOD v1/v2 FNV-1a、硬上限拦截、镜像优先策略、`sd-boot.zip` 严格解包、ZVC 在线通道、备份恢复与裁切图关联等全量 JVM 单元测试 |
+---
 
-## 本地构建与测试
+## 下载与安装
+
+1. 前往本仓库的 [Releases 页面](https://github.com/niubima948-ctrl/CardPick/releases/latest) 下载最新的 `CardPick-v2.7.0.apk`。
+2. （可选）下载同页面的 `SHA256SUMS.txt` 或 `.sha256` 文件，核对安装包哈希值以确保文件完整。
+3. 在手机上安装 APK；如后续使用应用内更新，在小米澎湃 OS 等系统上按引导为「导片」开启一次「允许安装未知应用」即可。
+
+---
+
+## 从源码构建
+
+项目基于 Kotlin、Jetpack Compose（Material 3）与 C/JNI（FatFs）构建，需 **JDK 17** 与 Android SDK / NDK 环境。
 
 ```bash
 # 运行全部单元测试
 ./gradlew testDebugUnitTest
 
-# 构建 Debug APK
+# 构建 Debug 安装包
 ./gradlew assembleDebug
 ```
 
-如需构建自签名 Release APK，在项目根目录新建 `keystore.properties`（已被 `.gitignore` 忽略，切勿提交到仓库）：
+如需构建正式签名 Release 包，请在项目根目录提供本地 `keystore.properties`（或配置 `CARDPICK_STORE_FILE`、`CARDPICK_STORE_PASSWORD`、`CARDPICK_KEY_ALIAS`、`CARDPICK_KEY_PASSWORD` 环境变量），然后执行：
 
-```properties
-storeFile=/path/to/your-release.jks
-storePassword=your_store_password
-keyAlias=your_alias
-keyPassword=your_key_password
+```bash
+./gradlew assembleRelease
 ```
 
-然后执行 `./gradlew assembleRelease`。
+---
+
+## 致谢
+
+- 特别感谢龙门大佬（[waisiwei17/sony-a7c-open-plugin](https://github.com/waisiwei17/sony-a7c-open-plugin)）的 Sony α7C 开源插件、滤镜生态与 MIT 协议快门音转换规范，以及在开发过程中的热心交流与建议。
+- 感谢 Gemini 在整个 Vibe Coding 过程中的全程陪伴与协助。
+
+## 开源协议
+
+本项目遵循 **PolyForm Noncommercial License 1.0.0** 协议（详见仓库根目录 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)），仅限非商业用途。
