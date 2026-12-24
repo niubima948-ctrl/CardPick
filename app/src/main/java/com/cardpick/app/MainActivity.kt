@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
@@ -18,11 +19,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -31,21 +29,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.core.content.ContextCompat
 import com.cardpick.app.data.AppLocaleHelper
 import com.cardpick.app.data.AppStrings
 import com.cardpick.app.data.AppThemeMode
+import com.cardpick.app.ui.CardPickColorSchemes
 import com.cardpick.app.ui.CardPickScreen
 import com.cardpick.app.ui.CardPickViewModel
 import com.cardpick.app.ui.ExpressiveShapes
 import com.cardpick.app.ui.ExpressiveTypography
+import com.cardpick.app.ui.LocalCardPickColors
+import com.cardpick.app.ui.buildCardPickExtendedColors
 
 class MainActivity : ComponentActivity() {
 
@@ -72,6 +70,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppStrings.init(applicationContext)
+        if (savedInstanceState == null) {
+            handleUsbAttachIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             val chromeSettingsFlow = remember(vm) {
@@ -145,6 +146,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUsbAttachIntent(intent)
+    }
+
+    private fun handleUsbAttachIntent(intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
+        val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+        intent.action = null
+        if (device != null) {
+            vm.onUsbAttached(fromIntent = true)
+        }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         return when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> if (vm.handleVolumeKey(-1)) true else super.onKeyDown(keyCode, event)
@@ -197,24 +218,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val FallbackLightColors = lightColorScheme(
-    primary = Color(0xFF0B57D0),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD3E3FD),
-    onPrimaryContainer = Color(0xFF041E49),
-    secondary = Color(0xFF00639B),
-    secondaryContainer = Color(0xFFC2E7FF)
-)
-
-private val FallbackDarkColors = darkColorScheme(
-    primary = Color(0xFFA8C7FA),
-    onPrimary = Color(0xFF062E6F),
-    primaryContainer = Color(0xFF0842A0),
-    onPrimaryContainer = Color(0xFFD3E3FD),
-    secondary = Color(0xFF7FCFFF),
-    secondaryContainer = Color(0xFF004A77)
-)
-
 @Composable
 internal fun CardPickTheme(
     themeMode: AppThemeMode = AppThemeMode.SYSTEM,
@@ -225,19 +228,21 @@ internal fun CardPickTheme(
         AppThemeMode.LIGHT -> false
         AppThemeMode.DARK -> true
     }
-    val context = LocalContext.current
-    val useDynamic = !LocalInspectionMode.current && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val colorScheme = remember(context, useDynamic, darkTheme) {
-        if (useDynamic) {
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        } else {
-            if (darkTheme) FallbackDarkColors else FallbackLightColors
-        }
+    val colorScheme = if (darkTheme) {
+        CardPickColorSchemes.Dark
+    } else {
+        CardPickColorSchemes.Light
     }
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = ExpressiveTypography,
-        shapes = ExpressiveShapes,
-        content = content
-    )
+    val extendedColors = remember(darkTheme) {
+        buildCardPickExtendedColors(darkTheme = darkTheme)
+    }
+    CompositionLocalProvider(LocalCardPickColors provides extendedColors) {
+        MaterialExpressiveTheme(
+            colorScheme = colorScheme,
+            motionScheme = MotionScheme.expressive(),
+            typography = ExpressiveTypography,
+            shapes = ExpressiveShapes,
+            content = content
+        )
+    }
 }

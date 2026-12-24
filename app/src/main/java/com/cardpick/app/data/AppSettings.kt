@@ -322,37 +322,10 @@ enum class VolumeKeyAction(
     }
 }
 
-enum class UsbDirectWriteMode(
-    val id: String,
-    @StringRes val labelRes: Int,
-    @StringRes val descriptionRes: Int,
-    private val defaultLabel: String,
-    private val defaultDescription: String
-) {
-    ALL_VERIFIED(
-        id = "all_verified",
-        labelRes = R.string.usb_write_all,
-        descriptionRes = R.string.usb_write_all_desc,
-        defaultLabel = "Verified Direct (Rec.)",
-        defaultDescription = "Read-back verified direct writes on USB 2.0/3.0 without system prompts"
-    ),
-    USB2_ONLY(
-        id = "usb2_only",
-        labelRes = R.string.usb_write_usb2,
-        descriptionRes = R.string.usb_write_usb2_desc,
-        defaultLabel = "USB 2.0 Direct Only",
-        defaultDescription = "Direct writes for cameras and USB 2.0 readers; system mount for USB 3.0"
-    ),
-    HANDOFF_ONLY(
-        id = "handoff_only",
-        labelRes = R.string.usb_write_handoff,
-        descriptionRes = R.string.usb_write_handoff_desc,
-        defaultLabel = "System Mount (Compat)",
-        defaultDescription = "Uses system mount for writing ratings, deleting, and plugin management"
-    );
-
-    val label: String get() = AppStrings.get(labelRes, defaultLabel)
-    val description: String get() = AppStrings.get(descriptionRes, defaultDescription)
+enum class UsbDirectWriteMode(val id: String) {
+    ALL_VERIFIED("all_verified"),
+    USB2_ONLY("usb2_only"),
+    HANDOFF_ONLY("handoff_only");
 
     fun allowsDirectWrite(isUsb2Connection: Boolean): Boolean = when (this) {
         HANDOFF_ONLY -> false
@@ -361,9 +334,7 @@ enum class UsbDirectWriteMode(
     }
 
     companion object {
-        fun fromId(id: String?): UsbDirectWriteMode {
-            return entries.firstOrNull { it.id == id } ?: ALL_VERIFIED
-        }
+        fun fromId(id: String?): UsbDirectWriteMode = ALL_VERIFIED
     }
 }
 
@@ -436,7 +407,6 @@ data class AppSettings(
     val enableBurstOriginalEyeRefine: Boolean = false,
     val syncRatingToXmp: Boolean = true,
     val enableUsbDirectDrive: Boolean = false,
-    val usbDirectWriteMode: UsbDirectWriteMode = UsbDirectWriteMode.ALL_VERIFIED,
     val volumeKeyAction: VolumeKeyAction = VolumeKeyAction.NONE,
     val focusPointDisplayMode: FocusPointDisplayMode = FocusPointDisplayMode.BREATHING,
     val watermarkPreviewStyle: WatermarkStyle = WatermarkStyle.MINIMAL_PILL,
@@ -481,7 +451,6 @@ class AppSettingsStore(context: Context) {
         private const val KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE = "setting_enable_burst_original_eye_refine"
         private const val KEY_SYNC_RATING_XMP = "setting_sync_rating_to_xmp"
         private const val KEY_ENABLE_USB_DIRECT = "setting_enable_usb_direct_drive"
-        private const val KEY_USB_DIRECT_WRITE_MODE = "setting_usb_direct_write_mode"
         private const val KEY_VOLUME_KEY_ACTION = "setting_volume_key_action"
         private const val KEY_FOCUS_POINT_MODE = "setting_focus_point_display_mode"
         private const val KEY_WATERMARK_PREVIEW_STYLE = "setting_watermark_preview_style"
@@ -528,7 +497,6 @@ class AppSettingsStore(context: Context) {
             enableBurstOriginalEyeRefine = prefs.getBoolean(KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE, false),
             syncRatingToXmp = prefs.getBoolean(KEY_SYNC_RATING_XMP, true),
             enableUsbDirectDrive = prefs.getBoolean(KEY_ENABLE_USB_DIRECT, false),
-            usbDirectWriteMode = UsbDirectWriteMode.fromId(prefs.getString(KEY_USB_DIRECT_WRITE_MODE, null)),
             volumeKeyAction = VolumeKeyAction.fromId(prefs.getString(KEY_VOLUME_KEY_ACTION, null)),
             focusPointDisplayMode = FocusPointDisplayMode.fromId(prefs.getString(KEY_FOCUS_POINT_MODE, null)),
             watermarkPreviewStyle = WatermarkStyle.fromId(prefs.getString(KEY_WATERMARK_PREVIEW_STYLE, null)),
@@ -563,7 +531,6 @@ class AppSettingsStore(context: Context) {
             .putBoolean(KEY_ENABLE_BURST_ORIGINAL_EYE_REFINE, settings.enableBurstOriginalEyeRefine)
             .putBoolean(KEY_SYNC_RATING_XMP, settings.syncRatingToXmp)
             .putBoolean(KEY_ENABLE_USB_DIRECT, settings.enableUsbDirectDrive)
-            .putString(KEY_USB_DIRECT_WRITE_MODE, settings.usbDirectWriteMode.id)
             .putString(KEY_VOLUME_KEY_ACTION, settings.volumeKeyAction.id)
             .putString(KEY_FOCUS_POINT_MODE, settings.focusPointDisplayMode.id)
             .putString(KEY_WATERMARK_PREVIEW_STYLE, settings.watermarkPreviewStyle.id)

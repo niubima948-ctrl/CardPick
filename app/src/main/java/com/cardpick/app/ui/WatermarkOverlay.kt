@@ -52,16 +52,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -91,11 +92,13 @@ import com.cardpick.app.data.LookBrand
 import com.cardpick.app.data.OtgImageQuality
 import com.cardpick.app.data.OtgThumbRequest
 import com.cardpick.app.data.SdPhoto
+import com.cardpick.app.data.WatermarkComposeShadowParams
 import com.cardpick.app.data.WatermarkDisplayInfo
 import com.cardpick.app.data.WatermarkExportMode
 import com.cardpick.app.data.WatermarkExportResolution
 import com.cardpick.app.data.WatermarkInfoBuilder
 import com.cardpick.app.data.WatermarkLookNameLanguage
+import com.cardpick.app.data.WatermarkRenderPolicy
 import com.cardpick.app.data.WatermarkStyle
 import com.cardpick.app.data.logoDrawableResOrNull
 import java.util.Locale
@@ -106,21 +109,87 @@ private val GallerySerifItalicFamily = FontFamily(
 )
 
 @Composable
+private fun rememberWatermarkTextShadow(
+    params: WatermarkComposeShadowParams?
+): Shadow? {
+    if (params == null) return null
+    val density = LocalDensity.current
+    return remember(params, density) {
+        with(density) {
+            Shadow(
+                color = Color.Black.copy(alpha = params.alpha),
+                offset = Offset(0f, params.offsetYDp.dp.toPx()),
+                blurRadius = params.textBlurRadiusDp.dp.toPx()
+            )
+        }
+    }
+}
+
+private fun ambientScrimBrush(): Brush = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0.00f to Color(0xFF0B0D12).copy(alpha = WatermarkRenderPolicy.AMBIENT_SCRIM_TOP_ALPHA),
+        WatermarkRenderPolicy.AMBIENT_SCRIM_MID_STOP to Color(0xFF0B0D12).copy(alpha = WatermarkRenderPolicy.AMBIENT_SCRIM_MID_ALPHA),
+        1.00f to Color(0xFF0B0D12).copy(alpha = WatermarkRenderPolicy.AMBIENT_SCRIM_BOTTOM_ALPHA)
+    )
+)
+
+@Composable
 fun BrandLogoMark(
     brand: LookBrand,
     baseHeight: Dp,
     tint: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    shadow: WatermarkComposeShadowParams? = null
 ) {
     val resId = brand.logoDrawableResOrNull()
     if (resId != null) {
-        Image(
-            painter = painterResource(id = resId),
-            contentDescription = brand.displayName,
-            contentScale = ContentScale.FillHeight,
-            colorFilter = if (brand.hasFixedColors) null else ColorFilter.tint(tint),
-            modifier = modifier.height(baseHeight * brand.opticalScale)
-        )
+        val logoHeight = baseHeight * brand.opticalScale
+        val painter = painterResource(id = resId)
+        val foregroundFilter = if (brand.hasFixedColors) null else ColorFilter.tint(tint)
+        if (shadow != null) {
+            val isApi31Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            val shadowAlpha = if (isApi31Plus) shadow.alpha else shadow.api29FallbackAlpha
+            val shadowFilter = ColorFilter.tint(Color.Black.copy(alpha = shadowAlpha))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = modifier
+            ) {
+                Image(
+                    painter = painter,
+                    contentDescription = null,
+                    contentScale = ContentScale.FillHeight,
+                    colorFilter = shadowFilter,
+                    modifier = Modifier
+                        .height(logoHeight)
+                        .offset(y = shadow.offsetYDp.dp)
+                        .then(
+                            if (isApi31Plus) {
+                                Modifier.blur(
+                                    radius = shadow.blurRadiusDp.dp,
+                                    edgeTreatment = BlurredEdgeTreatment.Unbounded
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                )
+                Image(
+                    painter = painter,
+                    contentDescription = brand.displayName,
+                    contentScale = ContentScale.FillHeight,
+                    colorFilter = foregroundFilter,
+                    modifier = Modifier.height(logoHeight)
+                )
+            }
+        } else {
+            Image(
+                painter = painter,
+                contentDescription = brand.displayName,
+                contentScale = ContentScale.FillHeight,
+                colorFilter = foregroundFilter,
+                modifier = modifier.height(logoHeight)
+            )
+        }
     } else {
         Text(
             text = brand.displayName,
@@ -176,17 +245,21 @@ fun FullScreenWatermarkOverlay(
                 .border(0.75.dp, Color(0x2EFFFFFF), CircleShape)
                 .padding(horizontal = 10.dp, vertical = 5.dp)
         ) {
-            BrandLogoMark(
-                brand = info.brand,
-                baseHeight = 11.dp,
-                tint = Color.White
-            )
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(9.5.dp)
-                    .background(Color(0x48FFFFFF))
-            )
+            if (WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.MINIMAL_PILL)) {
+                BrandLogoMark(
+                    brand = info.brand,
+                    baseHeight = 11.dp,
+                    tint = Color.White
+                )
+            }
+            if (WatermarkRenderPolicy.shouldShowBrandDivider(info.brand, WatermarkStyle.MINIMAL_PILL)) {
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .height(9.5.dp)
+                        .background(Color(0x48FFFFFF))
+                )
+            }
             Text(
                 text = info.title,
                 color = Color.White,
@@ -342,7 +415,7 @@ fun FullScreenPhotoWatermarkLayer(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(horizontal = 13.dp)
                     ) {
-                        // Top brand logo header
+                        // Top brand logo header (equal-height pure white margin when brand is GENERIC)
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -350,11 +423,15 @@ fun FullScreenPhotoWatermarkLayer(
                                 .graphicsLayer { alpha = safeBackdropAlpha }
                                 .padding(top = 18.dp, bottom = 14.dp)
                         ) {
-                            BrandLogoMark(
-                                brand = info.brand,
-                                baseHeight = 13.dp,
-                                tint = Color(0xFF16181D)
-                            )
+                            if (WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.GALLERY_FRAME)) {
+                                BrandLogoMark(
+                                    brand = info.brand,
+                                    baseHeight = 13.dp,
+                                    tint = Color(0xFF16181D)
+                                )
+                            } else {
+                                Spacer(Modifier.height(13.dp))
+                            }
                         }
 
                         // Inset photo preserving natural aspect ratio cleanly inside the white mat
@@ -430,11 +507,14 @@ fun FullScreenPhotoWatermarkLayer(
 
         WatermarkStyle.AMBIENT_FRAME -> {
             // Real blurred ambient photo backdrop (strictly clipped per page) + rounded photo card + single-line footer
-            val captionShadow = Shadow(
-                color = Color(0x8C000000),
-                offset = Offset(0f, 1f),
-                blurRadius = 6f
-            )
+            val ambientShadowParams = remember { WatermarkRenderPolicy.composeShadowFor(WatermarkStyle.AMBIENT_FRAME) }
+            val captionShadow = rememberWatermarkTextShadow(ambientShadowParams)
+            val ambientSaturationFilter = remember {
+                ColorFilter.colorMatrix(
+                    ColorMatrix().apply { setToSaturation(WatermarkRenderPolicy.AMBIENT_SATURATION_BOOST) }
+                )
+            }
+            val ambientScrim = remember { ambientScrimBrush() }
             Box(
                 modifier = modifier
                     .fillMaxSize()
@@ -444,7 +524,7 @@ fun FullScreenPhotoWatermarkLayer(
                         clip = true
                     }
             ) {
-                // 1. Ambient Gaussian-blurred photo background (clipped so 1.22x overscan never bleeds across pager pages)
+                // 1. Ambient Gaussian-blurred photo background with gentle saturation boost (clipped so 1.22x overscan never bleeds across pager pages)
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -457,6 +537,7 @@ fun FullScreenPhotoWatermarkLayer(
                             imageLoader = otgLoader,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
+                            colorFilter = ambientSaturationFilter,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -475,7 +556,7 @@ fun FullScreenPhotoWatermarkLayer(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(Color(0x8A0B0D12))
+                            .background(ambientScrim)
                     )
                 }
 
@@ -513,7 +594,11 @@ fun FullScreenPhotoWatermarkLayer(
                                 contentScale = ContentScale.Crop,
                                 modifier = photoFrameMod
                                     .clip(RoundedCornerShape(14.dp))
-                                    .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
+                                    .border(
+                                        width = WatermarkRenderPolicy.AMBIENT_PHOTO_BORDER_DP.dp,
+                                        color = Color.White.copy(alpha = WatermarkRenderPolicy.AMBIENT_PHOTO_BORDER_ALPHA),
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
                                     .graphicsLayer { alpha = safePhotoAlpha }
                             )
                         } else {
@@ -530,11 +615,14 @@ fun FullScreenPhotoWatermarkLayer(
                             .padding(horizontal = 4.dp)
                             .graphicsLayer { alpha = safeBackdropAlpha }
                     ) {
-                        BrandLogoMark(
-                            brand = info.brand,
-                            baseHeight = 11.dp,
-                            tint = Color(0xF5FFFFFF)
-                        )
+                        if (WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.AMBIENT_FRAME)) {
+                            BrandLogoMark(
+                                brand = info.brand,
+                                baseHeight = 11.dp,
+                                tint = Color(0xF5FFFFFF),
+                                shadow = ambientShadowParams
+                            )
+                        }
                         Text(
                             text = info.title,
                             style = TextStyle(
@@ -606,11 +694,8 @@ fun FullScreenPhotoWatermarkLayer(
 
                 when (style) {
                     WatermarkStyle.FLOATING_CENTER -> {
-                        val textShadow = Shadow(
-                            color = Color(0x99000000),
-                            offset = Offset(0f, 1.5f),
-                            blurRadius = 6f
-                        )
+                        val floatingShadowParams = remember { WatermarkRenderPolicy.composeShadowFor(WatermarkStyle.FLOATING_CENTER) }
+                        val textShadow = rememberWatermarkTextShadow(floatingShadowParams)
                         Box(
                             modifier = Modifier
                                 .offset { IntOffset(fittedLeft.roundToInt(), fittedTop.roundToInt()) }
@@ -626,11 +711,14 @@ fun FullScreenPhotoWatermarkLayer(
                                     .align(Alignment.BottomCenter)
                                     .padding(bottom = 12.dp, start = 16.dp, end = 16.dp)
                             ) {
-                                BrandLogoMark(
-                                    brand = info.brand,
-                                    baseHeight = 11.5.dp,
-                                    tint = Color(0xF5FFFFFF)
-                                )
+                                if (WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.FLOATING_CENTER)) {
+                                    BrandLogoMark(
+                                        brand = info.brand,
+                                        baseHeight = 11.5.dp,
+                                        tint = Color(0xF5FFFFFF),
+                                        shadow = floatingShadowParams
+                                    )
+                                }
                                 Text(
                                     text = info.title.uppercase(Locale.US),
                                     style = TextStyle(
@@ -649,12 +737,9 @@ fun FullScreenPhotoWatermarkLayer(
                     }
 
                     WatermarkStyle.DUAL_CORNER -> {
-                        // Strictly NO dark scrim — clean subtle text shadow only, anchored to photo corners
-                        val shadow = Shadow(
-                            color = Color(0xB8000000),
-                            offset = Offset(0f, 1f),
-                            blurRadius = 4.5f
-                        )
+                        // Strictly NO dark scrim — clean subtle unified shadow only, anchored to photo corners
+                        val dualCornerShadowParams = remember { WatermarkRenderPolicy.composeShadowFor(WatermarkStyle.DUAL_CORNER) }
+                        val shadow = rememberWatermarkTextShadow(dualCornerShadowParams)
                         Box(
                             modifier = Modifier
                                 .offset { IntOffset(fittedLeft.roundToInt(), fittedTop.roundToInt()) }
@@ -679,17 +764,22 @@ fun FullScreenPhotoWatermarkLayer(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        BrandLogoMark(
-                                            brand = info.brand,
-                                            baseHeight = 10.5.dp,
-                                            tint = Color.White
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .width(1.dp)
-                                                .height(9.dp)
-                                                .background(Color(0x88FFFFFF))
-                                        )
+                                        if (WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.DUAL_CORNER)) {
+                                            BrandLogoMark(
+                                                brand = info.brand,
+                                                baseHeight = 10.5.dp,
+                                                tint = Color.White,
+                                                shadow = dualCornerShadowParams
+                                            )
+                                        }
+                                        if (WatermarkRenderPolicy.shouldShowBrandDivider(info.brand, WatermarkStyle.DUAL_CORNER)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(1.dp)
+                                                    .height(9.dp)
+                                                    .background(Color(0x88FFFFFF))
+                                            )
+                                        }
                                         Text(
                                             text = info.title.uppercase(Locale.US),
                                             style = TextStyle(
@@ -793,13 +883,18 @@ fun LiveWatermarkPreviewCard(
             )
         )
     }
-    val sampleShadow = remember {
-        Shadow(
-            color = Color(0xB8000000),
-            offset = Offset(0f, 1.5f),
-            blurRadius = 6f
+    val overlayShadowParams = remember { WatermarkRenderPolicy.composeShadowFor(WatermarkStyle.FLOATING_CENTER) }
+    val overlayTextShadow = rememberWatermarkTextShadow(overlayShadowParams)
+    val ambientShadowParams = remember { WatermarkRenderPolicy.composeShadowFor(WatermarkStyle.AMBIENT_FRAME) }
+    val ambientTextShadow = rememberWatermarkTextShadow(ambientShadowParams)
+    val ambientPreviewGlowBrush = remember {
+        Brush.linearGradient(
+            colors = listOf(Color(0xFF28486B), Color(0xFF3E7080), Color(0xFF8A655D), Color(0xFFC99374)),
+            start = Offset(0f, 0f),
+            end = Offset(900f, 540f)
         )
     }
+    val ambientPreviewScrim = remember { ambientScrimBrush() }
 
     Surface(
         shape = RoundedCornerShape(24.dp),
@@ -849,17 +944,21 @@ fun LiveWatermarkPreviewCard(
                                         .border(0.75.dp, Color(0x2EFFFFFF), CircleShape)
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
-                                    BrandLogoMark(
-                                        brand = sampleInfo.brand,
-                                        baseHeight = 10.dp,
-                                        tint = Color.White
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .height(9.dp)
-                                            .background(Color(0x48FFFFFF))
-                                    )
+                                    if (WatermarkRenderPolicy.shouldShowBrandMark(sampleInfo.brand, WatermarkStyle.MINIMAL_PILL)) {
+                                        BrandLogoMark(
+                                            brand = sampleInfo.brand,
+                                            baseHeight = 10.dp,
+                                            tint = Color.White
+                                        )
+                                    }
+                                    if (WatermarkRenderPolicy.shouldShowBrandDivider(sampleInfo.brand, WatermarkStyle.MINIMAL_PILL)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(1.dp)
+                                                .height(9.dp)
+                                                .background(Color(0x48FFFFFF))
+                                        )
+                                    }
                                     Text(
                                         text = sampleInfo.title,
                                         color = Color.White,
@@ -891,11 +990,14 @@ fun LiveWatermarkPreviewCard(
                                         .align(Alignment.BottomCenter)
                                         .padding(bottom = 16.dp)
                                 ) {
-                                    BrandLogoMark(
-                                        brand = sampleInfo.brand,
-                                        baseHeight = 11.dp,
-                                        tint = Color(0xF5FFFFFF)
-                                    )
+                                    if (WatermarkRenderPolicy.shouldShowBrandMark(sampleInfo.brand, WatermarkStyle.FLOATING_CENTER)) {
+                                        BrandLogoMark(
+                                            brand = sampleInfo.brand,
+                                            baseHeight = 11.dp,
+                                            tint = Color(0xF5FFFFFF),
+                                            shadow = overlayShadowParams
+                                        )
+                                    }
                                     Text(
                                         text = sampleTitleUpper,
                                         style = TextStyle(
@@ -903,7 +1005,7 @@ fun LiveWatermarkPreviewCard(
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Light,
                                             letterSpacing = 2.2.sp,
-                                            shadow = sampleShadow
+                                            shadow = overlayTextShadow
                                         ),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -937,11 +1039,15 @@ fun LiveWatermarkPreviewCard(
                                                 .fillMaxWidth()
                                                 .padding(top = 8.dp, bottom = 6.dp)
                                         ) {
-                                            BrandLogoMark(
-                                                brand = sampleInfo.brand,
-                                                baseHeight = 9.5.dp,
-                                                tint = Color(0xFF16181D)
-                                            )
+                                            if (WatermarkRenderPolicy.shouldShowBrandMark(sampleInfo.brand, WatermarkStyle.GALLERY_FRAME)) {
+                                                BrandLogoMark(
+                                                    brand = sampleInfo.brand,
+                                                    baseHeight = 9.5.dp,
+                                                    tint = Color(0xFF16181D)
+                                                )
+                                            } else {
+                                                Spacer(Modifier.height(9.5.dp))
+                                            }
                                         }
                                         Box(
                                             modifier = Modifier
@@ -1001,17 +1107,22 @@ fun LiveWatermarkPreviewCard(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            BrandLogoMark(
-                                                brand = sampleInfo.brand,
-                                                baseHeight = 10.dp,
-                                                tint = Color.White
-                                            )
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(1.dp)
-                                                    .height(8.5.dp)
-                                                    .background(Color(0x88FFFFFF))
-                                            )
+                                            if (WatermarkRenderPolicy.shouldShowBrandMark(sampleInfo.brand, WatermarkStyle.DUAL_CORNER)) {
+                                                BrandLogoMark(
+                                                    brand = sampleInfo.brand,
+                                                    baseHeight = 10.dp,
+                                                    tint = Color.White,
+                                                    shadow = overlayShadowParams
+                                                )
+                                            }
+                                            if (WatermarkRenderPolicy.shouldShowBrandDivider(sampleInfo.brand, WatermarkStyle.DUAL_CORNER)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(1.dp)
+                                                        .height(8.5.dp)
+                                                        .background(Color(0x88FFFFFF))
+                                                )
+                                            }
                                             Text(
                                                 text = sampleTitleUpper,
                                                 style = TextStyle(
@@ -1019,7 +1130,7 @@ fun LiveWatermarkPreviewCard(
                                                     fontSize = 10.5.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     letterSpacing = 0.85.sp,
-                                                    shadow = sampleShadow
+                                                    shadow = overlayTextShadow
                                                 ),
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
@@ -1031,7 +1142,7 @@ fun LiveWatermarkPreviewCard(
                                                 color = Color(0xE0FFFFFF),
                                                 fontSize = 8.sp,
                                                 letterSpacing = 0.45.sp,
-                                                shadow = sampleShadow
+                                                shadow = overlayTextShadow
                                             )
                                         )
                                     }
@@ -1041,7 +1152,7 @@ fun LiveWatermarkPreviewCard(
                                             color = Color(0xE8FFFFFF),
                                             fontSize = 8.sp,
                                             letterSpacing = 0.45.sp,
-                                            shadow = sampleShadow
+                                            shadow = overlayTextShadow
                                         )
                                     )
                                 }
@@ -1049,59 +1160,72 @@ fun LiveWatermarkPreviewCard(
                         }
 
                         WatermarkStyle.AMBIENT_FRAME -> {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
+                            Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(
-                                        Brush.linearGradient(
-                                            listOf(Color(0xFF392732), Color(0xFF212433), Color(0xFF3D2E28))
-                                        )
-                                    )
-                                    .padding(horizontal = 24.dp, vertical = 14.dp)
+                                    .background(ambientPreviewGlowBrush)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .border(0.75.dp, Color(0x22FFFFFF), RoundedCornerShape(10.dp))
-                                        .background(photoBrush)
+                                        .fillMaxSize()
+                                        .background(ambientPreviewScrim)
                                 )
-                                Spacer(Modifier.height(9.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 24.dp, vertical = 14.dp)
                                 ) {
-                                    BrandLogoMark(
-                                        brand = sampleInfo.brand,
-                                        baseHeight = 9.5.dp,
-                                        tint = Color(0xF5FFFFFF)
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(
+                                                width = WatermarkRenderPolicy.AMBIENT_PHOTO_BORDER_DP.dp,
+                                                color = Color.White.copy(alpha = WatermarkRenderPolicy.AMBIENT_PHOTO_BORDER_ALPHA),
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .background(photoBrush)
                                     )
-                                    Text(
-                                        text = sampleInfo.title,
-                                        style = TextStyle(
-                                            color = Color(0xF5FFFFFF),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            letterSpacing = 0.4.sp,
-                                            shadow = sampleShadow
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = sampleAmbientExif,
-                                        style = TextStyle(
-                                            color = Color(0xD6FFFFFF),
-                                            fontSize = 8.5.sp,
-                                            letterSpacing = 0.3.sp,
-                                            shadow = sampleShadow
-                                        ),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Spacer(Modifier.height(9.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        if (WatermarkRenderPolicy.shouldShowBrandMark(sampleInfo.brand, WatermarkStyle.AMBIENT_FRAME)) {
+                                            BrandLogoMark(
+                                                brand = sampleInfo.brand,
+                                                baseHeight = 9.5.dp,
+                                                tint = Color(0xF5FFFFFF),
+                                                shadow = ambientShadowParams
+                                            )
+                                        }
+                                        Text(
+                                            text = sampleInfo.title,
+                                            style = TextStyle(
+                                                color = Color(0xF5FFFFFF),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                letterSpacing = 0.4.sp,
+                                                shadow = ambientTextShadow
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = sampleAmbientExif,
+                                            style = TextStyle(
+                                                color = Color(0xD6FFFFFF),
+                                                fontSize = 8.5.sp,
+                                                letterSpacing = 0.3.sp,
+                                                shadow = ambientTextShadow
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }

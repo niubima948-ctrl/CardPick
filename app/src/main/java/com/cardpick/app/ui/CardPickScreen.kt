@@ -112,6 +112,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -206,6 +207,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp as lerpDp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp as lerpFloat
+import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -349,7 +351,12 @@ fun CardPickScreen(
         onChangeLanguage = onChangeLanguage,
         volumeNavigateEvents = viewModel.volumeNavigateEvents,
         fallbackRecommendationEvents = viewModel.fallbackRecommendationEvents,
+        xmpWriteFailureEvents = viewModel.xmpWriteFailureEvents,
         onEnableUsbDirectDriveFromRecommendation = { viewModel.enableUsbDirectDriveFromRecommendation() },
+        onRetryFailedXmpWrites = { viewModel.retryFailedXmpWrites() },
+        onDiscardFailedXmpRetries = { viewModel.discardFailedXmpRetries() },
+        onRetryUsbDirect = { viewModel.retryUsbDirectConnection() },
+        onSwitchToSystemMount = { viewModel.switchToSystemMount() },
         onClearMessage = { viewModel.clearMessage() },
         onRefresh = { viewModel.refresh() },
         onPickDirectory = onPickDirectory,
@@ -379,13 +386,6 @@ fun CardPickScreen(
         onShowMessage = { viewModel.showMessage(it) },
         onRefreshCacheSize = { viewModel.refreshCacheSize() },
         onClearCache = { viewModel.clearLocalCache() },
-        onSyncRatingsToCardXmp = { viewModel.syncRatingsToCardXmp() },
-        onOpenDirectCommitSheet = { viewModel.openDirectCommitSheet() },
-        onDismissDirectCommitSheet = { viewModel.dismissDirectCommitSheet() },
-        onCommitPendingDirectChanges = { viewModel.commitPendingDirectChanges() },
-        onStagePendingDeleteForCommit = { viewModel.stagePendingDeleteForCommit() },
-        onStageAllRejectedForDelete = { viewModel.stageAllRejectedForDelete() },
-        onClearStagedDeletes = { viewModel.clearStagedDeletes() },
         onUpdateSettings = { viewModel.updateSettings(it) },
         onRunDiagnostics = { viewModel.runOtgDiagnostics() },
         onRunUsbRawProbe = { viewModel.runUsbRawProbe(it) },
@@ -449,7 +449,12 @@ internal fun CardPickMainContent(
     onChangeLanguage: (AppLanguage) -> Unit = {},
     volumeNavigateEvents: SharedFlow<Int> = remember { MutableSharedFlow() },
     fallbackRecommendationEvents: SharedFlow<com.cardpick.app.data.OtgFallbackRecommendation> = remember { MutableSharedFlow() },
+    xmpWriteFailureEvents: SharedFlow<XmpWriteFailureEvent> = remember { MutableSharedFlow() },
     onEnableUsbDirectDriveFromRecommendation: () -> Unit = {},
+    onRetryFailedXmpWrites: () -> Unit = {},
+    onDiscardFailedXmpRetries: () -> Unit = {},
+    onRetryUsbDirect: () -> Unit = {},
+    onSwitchToSystemMount: () -> Unit = {},
     onClearMessage: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onPickDirectory: () -> Unit = {},
@@ -479,13 +484,6 @@ internal fun CardPickMainContent(
     onShowMessage: (String) -> Unit = {},
     onRefreshCacheSize: () -> Unit = {},
     onClearCache: () -> Unit = {},
-    onSyncRatingsToCardXmp: () -> Unit = {},
-    onOpenDirectCommitSheet: () -> Unit = {},
-    onDismissDirectCommitSheet: () -> Unit = {},
-    onCommitPendingDirectChanges: () -> Unit = {},
-    onStagePendingDeleteForCommit: () -> Unit = {},
-    onStageAllRejectedForDelete: () -> Unit = {},
-    onClearStagedDeletes: () -> Unit = {},
     onUpdateSettings: (com.cardpick.app.data.AppSettings) -> Unit = {},
     onRunDiagnostics: () -> Unit = {},
     onRunUsbRawProbe: (com.cardpick.app.data.UsbProbeMode) -> Unit = {},
@@ -542,6 +540,7 @@ internal fun CardPickMainContent(
     val compareActive = state.compareMode as? CompareModeState.Active
     val showBottomPill = comparePicking == null && (state.selectedKeys.isNotEmpty() || state.isImporting || state.isDeleting)
     val density = LocalDensity.current
+    @Suppress("DEPRECATION")
     val gridState = rememberLazyGridState(
         prefetchStrategy = remember { SafeLazyGridPrefetchStrategy() }
     )
@@ -830,6 +829,32 @@ internal fun CardPickMainContent(
         }
     }
 
+    LaunchedEffect(xmpWriteFailureEvents) {
+        xmpWriteFailureEvents.collect { event ->
+            val result = snackbarHostState.showSnackbar(
+                message = view.context.getString(R.string.snack_xmp_local_write_failed, event.detail),
+                actionLabel = view.context.getString(R.string.common_retry),
+                withDismissAction = true,
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                onRetryFailedXmpWrites()
+            } else {
+                onDiscardFailedXmpRetries()
+            }
+        }
+    }
+
+    var showCardWritingPill by remember { mutableStateOf(false) }
+    LaunchedEffect(state.isCardWriting) {
+        if (state.isCardWriting) {
+            showCardWritingPill = true
+        } else if (showCardWritingPill) {
+            delay(320L)
+            showCardWritingPill = false
+        }
+    }
+
     val effectivePreviewKey = state.previewPhotoKey ?: compareExitUnderlayPreviewKey
     val showPreview = effectivePreviewKey != null && visiblePhotos.isNotEmpty()
     val isPreviewPreMountedUnderCompare = state.previewPhotoKey == null && compareExitUnderlayPreviewKey != null
@@ -914,7 +939,6 @@ internal fun CardPickMainContent(
         state.selectedKeys.isEmpty() &&
         !showFilterSheet &&
         !showBatchWatermarkSheet &&
-        !state.showDirectCommitSheet &&
         state.pendingDeletePhotos.isEmpty() &&
         !state.isRunningDiagnostics &&
         state.otgHealthState !is OtgHealthUiState.Running &&
@@ -1137,14 +1161,20 @@ internal fun CardPickMainContent(
                                 ) {
                                     EmptySdCardView(
                                         hasAllFilesAccess = state.hasAllFilesAccess,
+                                        isDirectDriveEnabled = state.settings.enableUsbDirectDrive,
+                                        usbDirectEmptyStatus = state.usbDirectEmptyStatus,
+                                        usbDirectFailureReason = state.usbDirectFailureReason,
                                         onRequestAllFilesAccess = onRequestAllFilesAccess,
                                         onRefresh = onRefresh,
+                                        onRetryUsbDirect = onRetryUsbDirect,
+                                        onSwitchToSystemMount = onSwitchToSystemMount,
                                         onPickDirectory = onPickDirectory
                                     )
                                 }
                             }
 
                             MainContentStage.SCANNING -> {
+                                val cardPickColors = LocalCardPickColors.current
                                 Box(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -1153,19 +1183,25 @@ internal fun CardPickMainContent(
                                 ) {
                                     Surface(
                                         shape = RoundedCornerShape(32.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                                        tonalElevation = 2.dp,
+                                        color = cardPickColors.floatingCardSurface,
+                                        border = cardPickColors.floatingCardBorder,
+                                        tonalElevation = 0.dp,
+                                        shadowElevation = if (cardPickColors.isDark) 8.dp else 4.dp,
                                         modifier = Modifier.padding(24.dp)
                                     ) {
                                         Column(
-                                            modifier = Modifier.padding(horizontal = 36.dp, vertical = 30.dp),
+                                            modifier = Modifier.padding(horizontal = 40.dp, vertical = 32.dp),
                                             horizontalAlignment = Alignment.CenterHorizontally
                                         ) {
-                                            ExpressiveWavyLoadingIndicator(size = 52.dp)
-                                            Spacer(Modifier.height(18.dp))
+                                            ExpressiveWavyLoadingIndicator(
+                                                size = 76.dp,
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                indicatorColor = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(Modifier.height(20.dp))
                                             Text(
                                                 text = stringResource(R.string.scanning_sd_card),
-                                                style = MaterialTheme.typography.titleSmall,
+                                                style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
@@ -1363,15 +1399,10 @@ internal fun CardPickMainContent(
                                             allSelected = visiblePhotos.isNotEmpty() &&
                                                 visiblePhotos.all { it.key in state.selectedKeys },
                                             hasVisiblePhotos = visiblePhotos.isNotEmpty(),
-                                            showSyncXmpButton = state.hasPendingDirectCommit || state.isSyncingXmp,
-                                            isSyncingXmp = state.isSyncingXmp,
-                                            pendingCommitSummary = state.pendingCommitSummary,
-                                            hasStagedDeletes = state.stagedDeleteCount > 0,
                                             isScanning = state.isScanning,
                                             isScrolled = isGridScrolled,
                                             onOpenFilterSheet = { showFilterSheet = true },
                                             onToggleSelectAll = onToggleSelectAll,
-                                            onOpenDirectCommit = onOpenDirectCommitSheet,
                                             onRefresh = onRefresh
                                         )
                                     }
@@ -1385,6 +1416,9 @@ internal fun CardPickMainContent(
                             PluginToolboxScreen(
                                 snapshot = state.pluginSnapshot,
                                 hasAllFilesAccess = state.hasAllFilesAccess,
+                                isDirectDriveEnabled = state.settings.enableUsbDirectDrive,
+                                usbDirectEmptyStatus = state.usbDirectEmptyStatus,
+                                usbDirectFailureReason = state.usbDirectFailureReason,
                                 isLoading = state.isLoadingPluginCard,
                                 isBusy = state.isPluginBusy,
                                 busyLabel = state.pluginBusyLabel,
@@ -1404,6 +1438,8 @@ internal fun CardPickMainContent(
                                 onRefresh = {
                                     if (state.hasSource) onRefreshPluginCard() else onRefresh()
                                 },
+                                onRetryUsbDirect = onRetryUsbDirect,
+                                onSwitchToSystemMount = onSwitchToSystemMount,
                                 onToggleSafeMode = onToggleA7cSafeMode,
                                 onCreateMissingDirs = onCreateMissingPluginDirs,
                                 onCheckUpdate = onCheckPluginUpdate,
@@ -1435,15 +1471,10 @@ internal fun CardPickMainContent(
                                 folderName = state.folderName,
                                 hasSource = state.hasSource,
                                 isUsbDirectActive = state.isUsbDirectActive,
-                                isSyncingXmp = state.isSyncingXmp,
-                                unsyncedXmpCount = state.effectivePendingXmpCount,
-                                stagedDeleteCount = state.stagedDeleteCount,
-                                pendingCommitSummary = state.pendingCommitSummary,
                                 hasAllFilesAccess = state.hasAllFilesAccess,
                                 cacheSizeBytes = state.cacheSizeBytes,
                                 onRefreshCacheSize = onRefreshCacheSize,
                                 onClearCache = onClearCache,
-                                onSyncRatingsToCardXmp = onSyncRatingsToCardXmp,
                                 onPickDirectory = onPickDirectory,
                                 onRequestAllFilesAccess = onRequestAllFilesAccess,
                                 onUpdateSettings = onUpdateSettings,
@@ -1491,14 +1522,26 @@ internal fun CardPickMainContent(
                                 animationSpec = tween(160, easing = EmphasizedAccelerate)
                             ) + fadeOut(tween(120))
                         ) {
+                            val cardPickColors = LocalCardPickColors.current
                             ExpressiveFloatingNavDock(
                                 destinations = listOf(
-                                    ExpressiveNavDestination(stringResource(R.string.nav_photos), Icons.Rounded.PhotoLibrary),
-                                    ExpressiveNavDestination(stringResource(R.string.nav_plugins), Icons.Rounded.Extension),
+                                    ExpressiveNavDestination(
+                                        label = stringResource(R.string.nav_photos),
+                                        icon = Icons.Rounded.PhotoLibrary,
+                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        selectedContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    ExpressiveNavDestination(
+                                        label = stringResource(R.string.nav_plugins),
+                                        icon = Icons.Rounded.Extension,
+                                        selectedContainerColor = cardPickColors.emerald.container,
+                                        selectedContentColor = cardPickColors.emerald.onContainer
+                                    ),
                                     ExpressiveNavDestination(
                                         label = stringResource(R.string.nav_settings),
                                         icon = Icons.Rounded.Settings,
-                                        badgeDot = state.hasPendingDirectCommit
+                                        selectedContainerColor = cardPickColors.amber.container,
+                                        selectedContentColor = cardPickColors.amber.onContainer
                                     )
                                 ),
                                 selectedIndex = activeTab,
@@ -1763,46 +1806,49 @@ internal fun CardPickMainContent(
             }
         }
 
-        // Root-level M3 Expressive rounded SnackbarHost: always visible above Grid, FullScreen Preview, and Settings
+        // Non-obstructive top anti-unplug writing micro-pill (covers XMP micro-batch, delete, and plugin writes)
+        AnimatedVisibility(
+            visible = showCardWritingPill,
+            enter = fadeIn(tween(150)) + scaleIn(
+                initialScale = 0.92f,
+                animationSpec = ExpressiveMotion.SpatialFast
+            ),
+            exit = fadeOut(tween(240)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 8.dp)
+                .zIndex(30f)
+        ) {
+            CardWritingIndicatorPill(
+                darkroomActive = showPreview || compareActive != null || isBurstDarkActive
+            )
+        }
+
+        // Root-level M3 Expressive floating capsule SnackbarHost: always visible above Grid, FullScreen Preview, and Settings
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
+                .padding(horizontal = 24.dp)
                 .padding(bottom = rootSnackbarBottomPadding.coerceAtLeast(0.dp))
         ) { data ->
-            Snackbar(
-                snackbarData = data,
-                shape = RoundedCornerShape(16.dp),
-                containerColor = MaterialTheme.colorScheme.inverseSurface,
-                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-                actionColor = MaterialTheme.colorScheme.inversePrimary
-            )
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                ExpressiveCapsuleSnackbar(snackbarData = data)
+            }
         }
 
         if (state.pendingDeletePhotos.isNotEmpty()) {
             DeleteConfirmDialog(
                 photos = state.pendingDeletePhotos,
                 linkedDeleteRelated = state.settings.linkedDeleteRelated,
-                isUsbDirectActive = state.isUsbDirectActive,
                 hasSonyAvfInfo = state.hasSonyAvfInfo,
                 onConfirm = onConfirmDelete,
-                onStageForCommit = onStagePendingDeleteForCommit,
                 onDismiss = onDismissDeleteDialog
-            )
-        }
-
-        if (state.showDirectCommitSheet) {
-            DirectCommitBottomSheet(
-                effectivePendingXmpCount = state.effectivePendingXmpCount,
-                stagedDeletePhotos = state.stagedDeletePhotos,
-                unstagedRejectedCount = state.unstagedRejectedCount,
-                linkedDeleteRelated = state.settings.linkedDeleteRelated,
-                onStageAllRejected = onStageAllRejectedForDelete,
-                onClearStagedDeletes = onClearStagedDeletes,
-                onCommit = onCommitPendingDirectChanges,
-                onDismiss = onDismissDirectCommitSheet
             )
         }
 
@@ -1841,8 +1887,7 @@ internal fun CardPickMainContent(
         }
 
         if (state.appUpdateState.showDialog &&
-            state.pendingDeletePhotos.isEmpty() &&
-            !state.showDirectCommitSheet
+            state.pendingDeletePhotos.isEmpty()
         ) {
             val updateContext = LocalContext.current
             val openUnknownSources: () -> Unit = {
@@ -1961,6 +2006,50 @@ private fun ComparePickingPromptBar(
 }
 
 @Composable
+private fun CardWritingIndicatorPill(
+    darkroomActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val cardPickColors = LocalCardPickColors.current
+    val bg = if (darkroomActive) cardPickColors.darkroomCapsuleBg else cardPickColors.snackbarContainer
+    val border = if (darkroomActive) {
+        BorderStroke(1.dp, cardPickColors.darkroomCapsuleBorder)
+    } else {
+        BorderStroke(1.dp, cardPickColors.snackbarBorder)
+    }
+    val fg = if (darkroomActive) cardPickColors.darkroomTextPrimary else cardPickColors.snackbarContent
+    val spinnerColor = if (darkroomActive) cardPickColors.darkroomIconNeutral else MaterialTheme.colorScheme.primary
+    Surface(
+        shape = CircleShape,
+        color = bg,
+        contentColor = fg,
+        border = border,
+        tonalElevation = 0.dp,
+        shadowElevation = if (darkroomActive || cardPickColors.isDark) 8.dp else 4.dp,
+        modifier = modifier.height(34.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier.padding(horizontal = 12.dp)
+        ) {
+            CircularProgressIndicator(
+                strokeWidth = 2.dp,
+                color = spinnerColor,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = stringResource(R.string.topbar_writing),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = fg,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
 private fun FloatingFilterAndSelectRow(
     importFilter: ImportFilter,
     enableRatingTools: Boolean,
@@ -1968,15 +2057,10 @@ private fun FloatingFilterAndSelectRow(
     selectedStarFilters: Set<Int>,
     allSelected: Boolean,
     hasVisiblePhotos: Boolean,
-    showSyncXmpButton: Boolean,
-    isSyncingXmp: Boolean,
-    pendingCommitSummary: String,
-    hasStagedDeletes: Boolean,
     isScanning: Boolean,
     isScrolled: Boolean,
     onOpenFilterSheet: () -> Unit,
     onToggleSelectAll: () -> Unit,
-    onOpenDirectCommit: () -> Unit,
     onRefresh: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
@@ -2014,62 +2098,6 @@ private fun FloatingFilterAndSelectRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            AnimatedVisibility(
-                visible = showSyncXmpButton,
-                enter = scaleIn(
-                    initialScale = 0.85f,
-                    animationSpec = ExpressiveMotion.SpatialFast
-                ) + fadeIn(tween(160)),
-                exit = scaleOut(targetScale = 0.85f, animationSpec = tween(120)) + fadeOut(tween(120))
-            ) {
-                val commitBg = if (hasStagedDeletes) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.tertiaryContainer
-                }
-                val commitFg = if (hasStagedDeletes) {
-                    MaterialTheme.colorScheme.onErrorContainer
-                } else {
-                    MaterialTheme.colorScheme.onTertiaryContainer
-                }
-                Surface(
-                    onClick = onOpenDirectCommit,
-                    enabled = !isSyncingXmp,
-                    shape = CircleShape,
-                    color = commitBg,
-                    contentColor = commitFg,
-                    tonalElevation = 4.dp,
-                    shadowElevation = floatingShadow,
-                    modifier = Modifier.height(42.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.padding(horizontal = 13.dp)
-                    ) {
-                        if (isSyncingXmp) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = commitFg,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Sync,
-                                contentDescription = stringResource(R.string.topbar_write_to_card_cd),
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                        Text(
-                            text = if (isSyncingXmp) stringResource(R.string.topbar_writing) else pendingCommitSummary.ifBlank { stringResource(R.string.topbar_pending_write) },
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-
             // M3 Expressive Floating Action Capsule echoing the bottom nav dock materiality
             Surface(
                 shape = CircleShape,
@@ -2354,24 +2382,25 @@ private fun FilterBottomSheet(
                             ) {
                                 val isRejected = flagFilter == FlagFilter.REJECTED
                                 val isPicked = flagFilter == FlagFilter.PICKED
+                                val cardPickColors = LocalCardPickColors.current
 
                                 val rejBg by animateColorAsState(
-                                    targetValue = if (isRejected) Color(0xFF6B2024) else Color.Transparent,
+                                    targetValue = if (isRejected) cardPickColors.filterRejectContainer else Color.Transparent,
                                     animationSpec = tween(200),
                                     label = "filterRejBg"
                                 )
                                 val rejFg by animateColorAsState(
-                                    targetValue = if (isRejected) Color(0xFFFFB4AB) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    targetValue = if (isRejected) cardPickColors.filterRejectContent else MaterialTheme.colorScheme.onSurfaceVariant,
                                     animationSpec = tween(200),
                                     label = "filterRejFg"
                                 )
                                 val pickBg by animateColorAsState(
-                                    targetValue = if (isPicked) Color(0xFF1B5E36) else Color.Transparent,
+                                    targetValue = if (isPicked) cardPickColors.filterPickContainer else Color.Transparent,
                                     animationSpec = tween(200),
                                     label = "filterPickBg"
                                 )
                                 val pickFg by animateColorAsState(
-                                    targetValue = if (isPicked) Color(0xFFA6F2B8) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    targetValue = if (isPicked) cardPickColors.filterPickContent else MaterialTheme.colorScheme.onSurfaceVariant,
                                     animationSpec = tween(200),
                                     label = "filterPickFg"
                                 )
@@ -2425,6 +2454,7 @@ private fun FilterBottomSheet(
                                     .padding(horizontal = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                val cardPickColors = LocalCardPickColors.current
                                 for (star in 1..5) {
                                     val selected = star in selectedStarFilters
                                     val leftSelected = (star - 1) in selectedStarFilters
@@ -2441,12 +2471,12 @@ private fun FilterBottomSheet(
                                         label = "starEndCorner_$star"
                                     )
                                     val starBg by animateColorAsState(
-                                        targetValue = if (selected) Color(0x36FFC107) else Color.Transparent,
+                                        targetValue = if (selected) cardPickColors.filterStarContainer else Color.Transparent,
                                         animationSpec = tween(200),
                                         label = "starBg_$star"
                                     )
                                     val starTint by animateColorAsState(
-                                        targetValue = if (selected) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                        targetValue = if (selected) cardPickColors.filterStarTint else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                                         animationSpec = tween(200),
                                         label = "starTint_$star"
                                     )
@@ -2569,10 +2599,8 @@ private fun FilterBottomSheet(
 private fun DeleteConfirmDialog(
     photos: List<SdPhoto>,
     linkedDeleteRelated: Boolean,
-    isUsbDirectActive: Boolean,
     hasSonyAvfInfo: Boolean,
     onConfirm: () -> Unit,
-    onStageForCommit: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -2642,22 +2670,11 @@ private fun DeleteConfirmDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = bodyText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (isUsbDirectActive) {
-                    FilledTonalButton(
-                        onClick = onStageForCommit,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(stringResource(R.string.delete_action_queue))
-                    }
-                }
-            }
+            Text(
+                text = bodyText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
@@ -2673,363 +2690,80 @@ private fun DeleteConfirmDialog(
                     contentColor = MaterialTheme.colorScheme.onError
                 )
             ) {
-                Text(stringResource(if (isUsbDirectActive) R.string.delete_action_now else R.string.common_delete))
+                Text(stringResource(R.string.common_delete))
             }
         }
     )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DirectCommitBottomSheet(
-    effectivePendingXmpCount: Int,
-    stagedDeletePhotos: List<SdPhoto>,
-    unstagedRejectedCount: Int,
-    linkedDeleteRelated: Boolean,
-    onStageAllRejected: () -> Unit,
-    onClearStagedDeletes: () -> Unit,
-    onCommit: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val delCount = stagedDeletePhotos.size
-    val delRawCount = if (linkedDeleteRelated) stagedDeletePhotos.sumOf { p -> p.relatedFiles.count { it.isRaw } } else 0
-    val delCropCount = if (linkedDeleteRelated) stagedDeletePhotos.count { it.hasCrop } else 0
-    val delBytes = if (linkedDeleteRelated) {
-        stagedDeletePhotos.sumOf { it.totalBytesWithRelated }
-    } else {
-        stagedDeletePhotos.sumOf { it.sizeBytes }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-    ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 24.dp)
-        ) {
-            val context = LocalContext.current
-            val sep = stringResource(R.string.common_list_separator)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.pending_dialog_title),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = stringResource(R.string.pending_dialog_subtitle),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
-                ) {
-                    if (effectivePendingXmpCount > 0) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Sync,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.pending_dialog_xmp_item, effectivePendingXmpCount),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-
-                    if (delCount > 0) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteForever,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Column {
-                                    Text(
-                                        text = stringResource(R.string.pending_dialog_delete_item, delCount),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                    val extras = buildList {
-                                        if (delRawCount > 0) add(context.getString(R.string.delete_extra_raw, delRawCount))
-                                        if (delCropCount > 0) add(context.getString(R.string.delete_extra_crop, delCropCount))
-                                    }
-                                    val sub = if (extras.isNotEmpty()) {
-                                        stringResource(R.string.pending_dialog_delete_detail_with_extras, extras.joinToString(sep), formatSize(delBytes))
-                                    } else {
-                                        stringResource(R.string.pending_dialog_delete_detail, formatSize(delBytes))
-                                    }
-                                    Text(
-                                        text = sub,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            TextButton(onClick = onClearStagedDeletes) {
-                                Text(stringResource(R.string.common_clear))
-                            }
-                        }
-                    }
-
-                    if (effectivePendingXmpCount == 0 && delCount == 0) {
-                        Text(
-                            text = stringResource(R.string.pending_dialog_empty),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            if (unstagedRejectedCount > 0) {
-                FilledTonalButton(
-                    onClick = onStageAllRejected,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.pending_dialog_stage_rejected, unstagedRejectedCount))
-                }
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(stringResource(R.string.common_cancel))
-                }
-                val canSubmit = effectivePendingXmpCount > 0 || delCount > 0
-                Button(
-                    onClick = onCommit,
-                    enabled = canSubmit,
-                    colors = if (delCount > 0) {
-                        ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError
-                        )
-                    } else {
-                        ButtonDefaults.buttonColors()
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(stringResource(if (delCount > 0) R.string.pending_dialog_confirm_delete else R.string.pending_dialog_confirm_write))
-                }
-            }
-        }
-    }
 }
 
 @Composable
 private fun EmptySdCardView(
     hasAllFilesAccess: Boolean,
+    isDirectDriveEnabled: Boolean = false,
+    usbDirectEmptyStatus: UsbDirectEmptyStatus = UsbDirectEmptyStatus.WAITING,
+    usbDirectFailureReason: String? = null,
     onRequestAllFilesAccess: () -> Unit,
     onRefresh: () -> Unit,
+    onRetryUsbDirect: () -> Unit = onRefresh,
+    onSwitchToSystemMount: () -> Unit = {},
     onPickDirectory: () -> Unit
 ) {
-    val motion = rememberInfiniteTransition(label = "cardStackMotion")
-    val backTilt by motion.animateFloat(
-        initialValue = -13.5f,
-        targetValue = -10.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "backTilt"
-    )
-    val midTilt by motion.animateFloat(
-        initialValue = 7.5f,
-        targetValue = 11.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "midTilt"
-    )
-    val floatY by motion.animateFloat(
-        initialValue = -3f,
-        targetValue = 3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "floatY"
-    )
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 92.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Spacer(Modifier.weight(0.75f))
-
-        // M3 Expressive Hero Moment: 12-lobe soft-burst centerpiece
-        Box(
-            modifier = Modifier.size(180.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .size(width = 96.dp, height = 104.dp)
-                    .graphicsLayer {
-                        rotationZ = backTilt
-                        translationX = -16f
-                        translationY = floatY * 0.5f
-                    }
-            ) {}
-
-            Surface(
-                shape = RoundedCornerShape(28.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                modifier = Modifier
-                    .size(width = 96.dp, height = 104.dp)
-                    .graphicsLayer {
-                        rotationZ = midTilt
-                        translationX = 16f
-                        translationY = -floatY * 0.5f
-                    }
-            ) {}
-
-            Surface(
-                shape = ExpressiveSoftBurstShape(lobes = 12, depthFraction = 0.08f),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                tonalElevation = 3.dp,
-                modifier = Modifier
-                    .size(124.dp)
-                    .graphicsLayer {
-                        translationY = floatY
-                    }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.SdCard,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(48.dp)
-                    )
-                }
-            }
+    if (isDirectDriveEnabled) {
+        val isPermIssue = usbDirectEmptyStatus == UsbDirectEmptyStatus.PERMISSION_DENIED ||
+            usbDirectEmptyStatus == UsbDirectEmptyStatus.PERMISSION_TIMEOUT
+        val title = when (usbDirectEmptyStatus) {
+            UsbDirectEmptyStatus.WAITING -> stringResource(R.string.empty_usb_direct_waiting_title)
+            UsbDirectEmptyStatus.PERMISSION_DENIED,
+            UsbDirectEmptyStatus.PERMISSION_TIMEOUT -> stringResource(R.string.empty_usb_direct_perm_title)
+            UsbDirectEmptyStatus.FAILED -> stringResource(R.string.empty_usb_direct_failed_title)
         }
-
-        Spacer(Modifier.height(24.dp))
-
-        Text(
-            text = stringResource(if (hasAllFilesAccess) R.string.empty_insert_card_title else R.string.empty_enable_auto_read_title),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Center
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        Text(
-            text = stringResource(if (hasAllFilesAccess) R.string.empty_insert_card_subtitle else R.string.empty_enable_auto_read_subtitle),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
-        )
-
-        Spacer(Modifier.weight(1.25f))
-
-        if (hasAllFilesAccess) {
-            Button(
-                onClick = onRefresh,
-                shape = CircleShape,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = stringResource(R.string.action_redetect),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        } else {
-            Button(
-                onClick = onRequestAllFilesAccess,
-                shape = CircleShape,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.action_grant_access),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+        val subtitle = when (usbDirectEmptyStatus) {
+            UsbDirectEmptyStatus.WAITING -> stringResource(R.string.empty_usb_direct_waiting_sub)
+            UsbDirectEmptyStatus.PERMISSION_DENIED -> stringResource(R.string.empty_usb_direct_denied_sub)
+            UsbDirectEmptyStatus.PERMISSION_TIMEOUT -> stringResource(R.string.empty_usb_direct_timeout_sub)
+            UsbDirectEmptyStatus.FAILED -> usbDirectFailureReason
+                ?.takeIf { it.isNotBlank() }
+                ?.let { stringResource(R.string.snack_usb_direct_failed, it) }
+                ?: stringResource(R.string.empty_usb_direct_failed_sub)
         }
-
-        Spacer(Modifier.height(10.dp))
-
-        FilledTonalButton(
-            onClick = onPickDirectory,
-            shape = CircleShape,
-            colors = ButtonDefaults.filledTonalButtonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                contentColor = MaterialTheme.colorScheme.onSurface
+        ExpressiveEmptyStateScaffold(
+            icon = Icons.Rounded.Usb,
+            title = title,
+            subtitle = subtitle,
+            badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+            badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            badgeHaloColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+            primaryLabel = stringResource(
+                if (isPermIssue) R.string.action_retry_usb_permission else R.string.action_reconnect_usb_direct
             ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-        ) {
-            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.action_pick_folder),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Medium
-            )
-        }
+            primaryIcon = Icons.Rounded.Refresh,
+            onPrimaryClick = onRetryUsbDirect,
+            secondaryLabel = stringResource(R.string.action_switch_to_system_mount),
+            secondaryIcon = Icons.Rounded.SdCard,
+            onSecondaryClick = onSwitchToSystemMount
+        )
+        return
     }
+    ExpressiveEmptyStateScaffold(
+        icon = Icons.Rounded.SdCard,
+        title = stringResource(
+            if (hasAllFilesAccess) R.string.empty_insert_card_title else R.string.empty_enable_auto_read_title
+        ),
+        subtitle = stringResource(
+            if (hasAllFilesAccess) R.string.empty_insert_card_subtitle else R.string.empty_enable_auto_read_subtitle
+        ),
+        badgeContainerColor = MaterialTheme.colorScheme.primaryContainer,
+        badgeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        badgeHaloColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+        primaryLabel = stringResource(
+            if (hasAllFilesAccess) R.string.action_redetect else R.string.action_grant_access
+        ),
+        primaryIcon = if (hasAllFilesAccess) Icons.Rounded.Refresh else null,
+        onPrimaryClick = if (hasAllFilesAccess) onRefresh else onRequestAllFilesAccess,
+        secondaryLabel = stringResource(R.string.action_pick_folder),
+        secondaryIcon = Icons.Rounded.FolderOpen,
+        onSecondaryClick = onPickDirectory
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -3621,8 +3355,9 @@ private fun PhotoGridCell(
                     .padding(badgePadding.coerceAtLeast(0.dp))
             ) {
                 val isPicked = photo.flag == PhotoFlag.PICKED
+                val cardPickColors = LocalCardPickColors.current
                 Surface(
-                    color = if (isPicked) Color(0xCC1B6E3C) else Color(0xCC7A1F24),
+                    color = if (isPicked) cardPickColors.darkroomPickBadgeBg else cardPickColors.darkroomRejectBadgeBg,
                     shape = CircleShape
                 ) {
                     Icon(
@@ -3769,7 +3504,7 @@ private fun PhotoGridCell(
                         Icon(
                             imageVector = Icons.Rounded.Star,
                             contentDescription = null,
-                            tint = Color(0xFFFFC107),
+                            tint = LocalCardPickColors.current.darkroomStarTint,
                             modifier = Modifier.size(12.dp)
                         )
                         Spacer(Modifier.width(2.dp))
@@ -4050,10 +3785,11 @@ internal fun OriginalStatusMorphBadge(
             },
         contentAlignment = Alignment.Center
     ) {
-        val readyFillColor = Color(0xFFE8F0FE)
-        val invertedLetterColor = Color(0xFF14161B)
-        val errorTint = Color(0xFFFFB4AB)
-        val errorFill = Color(0x61B3261E)
+        val cardPickColors = LocalCardPickColors.current
+        val readyFillColor = cardPickColors.darkroomHdReadyFill
+        val invertedLetterColor = cardPickColors.darkroomHdReadyInk
+        val errorTint = cardPickColors.darkroomRejectContent
+        val errorFill = cardPickColors.darkroomRejectBadgeBg.copy(alpha = 0.38f)
 
         val clipRoundRectPath = remember { Path() }
         val hPath = remember { Path() }
@@ -5403,14 +5139,15 @@ internal fun FullScreenPreviewOverlay(
 
                 val isCurrentLandscape = lookupPhotoAspect(currentPhoto.key) > 1.05f
                 val showRotateActive = rotateLandscapeInPortrait && isCurrentLandscape
+                val cardPickColors = LocalCardPickColors.current
                 val rotateBtnBg by animateColorAsState(
-                    targetValue = if (showRotateActive) Color(0x38A8C7FA) else Color.Transparent,
+                    targetValue = if (showRotateActive) cardPickColors.darkroomAccentContainer else Color.Transparent,
                     animationSpec = tween(200),
                     label = "rotateBtnBg"
                 )
                 val rotateBtnTint by animateColorAsState(
                     targetValue = when {
-                        showRotateActive -> Color(0xFFA8C7FA)
+                        showRotateActive -> cardPickColors.darkroomAccent
                         !isCurrentLandscape -> Color.White.copy(alpha = 0.42f)
                         else -> Color.White.copy(alpha = 0.85f)
                     },
@@ -5492,16 +5229,17 @@ internal fun FullScreenPreviewOverlay(
             val indicatorOffsetX = lerpDp(0.dp, origWidth, p)
             val indicatorWidth = lerpDp(origWidth, cropWidth, p)
 
+            val darkroomColors = LocalCardPickColors.current
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)),
+                color = darkroomColors.darkroomCapsuleBg,
+                border = BorderStroke(1.dp, darkroomColors.darkroomCapsuleBorder),
                 modifier = Modifier.height(34.dp)
             ) {
                 Box(modifier = Modifier.padding(3.dp)) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        color = darkroomColors.darkroomActionButtonBg,
                         modifier = Modifier
                             .offset(x = indicatorOffsetX)
                             .width(indicatorWidth)
@@ -5513,13 +5251,13 @@ internal fun FullScreenPreviewOverlay(
                         modifier = Modifier.fillMaxHeight()
                     ) {
                         val origColor = lerpColor(
-                            start = MaterialTheme.colorScheme.onSecondaryContainer,
-                            stop = MaterialTheme.colorScheme.onSurfaceVariant,
+                            start = darkroomColors.darkroomTextPrimary,
+                            stop = darkroomColors.darkroomTextSecondary,
                             fraction = p
                         )
                         val cropColor = lerpColor(
-                            start = MaterialTheme.colorScheme.onSurfaceVariant,
-                            stop = MaterialTheme.colorScheme.onSecondaryContainer,
+                            start = darkroomColors.darkroomTextSecondary,
+                            stop = darkroomColors.darkroomTextPrimary,
                             fraction = p
                         )
 
@@ -5707,8 +5445,9 @@ internal fun PreviewMorphingBottomBar(
     onToggleFlag: (PhotoFlag) -> Unit
 ) {
     val barHeight = 52.dp
-    val capsuleBg = Color(0xFF1F2229).copy(alpha = 0.94f)
-    val capsuleBorder = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+    val cardPickColors = LocalCardPickColors.current
+    val capsuleBg = cardPickColors.darkroomCapsuleBg
+    val capsuleBorder = BorderStroke(1.dp, cardPickColors.darkroomCapsuleBorder)
     val view = LocalView.current
     val haptic = LocalHapticFeedback.current
 
@@ -5725,24 +5464,24 @@ internal fun PreviewMorphingBottomBar(
 
     val selectBtnContainer by animateColorAsState(
         targetValue = if (isSelected) {
-            MaterialTheme.colorScheme.primary
+            cardPickColors.darkroomAccent
         } else {
-            MaterialTheme.colorScheme.secondaryContainer
+            cardPickColors.darkroomActionButtonBg
         },
         animationSpec = ExpressiveMotion.EffectsColor,
         label = "previewSelectBg"
     )
     val selectBtnContent by animateColorAsState(
         targetValue = if (isSelected) {
-            MaterialTheme.colorScheme.onPrimary
+            cardPickColors.onDarkroomAccent
         } else {
-            MaterialTheme.colorScheme.onSecondaryContainer
+            cardPickColors.darkroomActionButtonContent
         },
         animationSpec = ExpressiveMotion.EffectsColor,
         label = "previewSelectFg"
     )
-    val tonalContainer = MaterialTheme.colorScheme.secondaryContainer
-    val tonalContent = MaterialTheme.colorScheme.onSecondaryContainer
+    val tonalContainer = cardPickColors.darkroomActionButtonBg
+    val tonalContent = cardPickColors.darkroomActionButtonContent
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxWidth(),
@@ -5907,8 +5646,8 @@ internal fun PreviewMorphingBottomBar(
                             onClick = onDeleteSingle,
                             enabled = !isBusy && clampedMorph < 0.3f,
                             shape = CircleShape,
-                            color = if (!isBusy && clampedMorph < 0.3f) Color(0xFF4A1F21) else Color(0xFF2E2223),
-                            contentColor = if (!isBusy && clampedMorph < 0.3f) Color(0xFFFFB4AB) else Color(0xFF8C6B68),
+                            color = if (!isBusy && clampedMorph < 0.3f) cardPickColors.darkroomDeleteBg else cardPickColors.darkroomDeleteDisabledBg,
+                            contentColor = if (!isBusy && clampedMorph < 0.3f) cardPickColors.darkroomRejectContent else cardPickColors.darkroomDeleteDisabledFg,
                             modifier = Modifier.size(pillHeight)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -5942,9 +5681,9 @@ internal fun PreviewMorphingBottomBar(
                         Surface(
                             shape = CircleShape,
                             color = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
+                                cardPickColors.darkroomAccent
                             } else {
-                                Color.White.copy(alpha = 0.12f)
+                                cardPickColors.darkroomActionButtonBg
                             },
                             modifier = Modifier.size(40.dp)
                         ) {
@@ -5953,9 +5692,9 @@ internal fun PreviewMorphingBottomBar(
                                     imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
                                     contentDescription = stringResource(R.string.preview_back_to_actions_cd),
                                     tint = if (isSelected) {
-                                        MaterialTheme.colorScheme.onPrimary
+                                        cardPickColors.onDarkroomAccent
                                     } else {
-                                        Color.White.copy(alpha = 0.92f)
+                                        cardPickColors.darkroomActionButtonContent
                                     },
                                     modifier = Modifier.size(22.dp)
                                 )
@@ -6006,8 +5745,8 @@ internal fun PreviewMorphingBottomBar(
                                 enabled = clampedMorph > 0.7f,
                                 modifier = Modifier.size(36.dp),
                                 colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (isRejected) Color(0xFF6B2024) else Color.Transparent,
-                                    contentColor = if (isRejected) Color(0xFFFFB4AB) else Color.White.copy(alpha = 0.72f)
+                                    containerColor = if (isRejected) cardPickColors.darkroomRejectContainer else Color.Transparent,
+                                    contentColor = if (isRejected) cardPickColors.darkroomRejectContent else Color.White.copy(alpha = 0.72f)
                                 )
                             ) {
                                 Icon(
@@ -6022,8 +5761,8 @@ internal fun PreviewMorphingBottomBar(
                                 enabled = clampedMorph > 0.7f,
                                 modifier = Modifier.size(36.dp),
                                 colors = IconButtonDefaults.iconButtonColors(
-                                    containerColor = if (isPicked) Color(0xFF1B5E36) else Color.Transparent,
-                                    contentColor = if (isPicked) Color(0xFFA6F2B8) else Color.White.copy(alpha = 0.72f)
+                                    containerColor = if (isPicked) cardPickColors.darkroomPickContainer else Color.Transparent,
+                                    contentColor = if (isPicked) cardPickColors.darkroomPickContent else Color.White.copy(alpha = 0.72f)
                                 )
                             ) {
                                 Icon(
@@ -6059,7 +5798,7 @@ internal fun PreviewMorphingBottomBar(
                                     Icon(
                                         imageVector = if (active) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                                         contentDescription = stringResource(R.string.preview_star_cd, star),
-                                        tint = if (active) Color(0xFFFFC107) else Color.White.copy(alpha = 0.65f),
+                                        tint = if (active) cardPickColors.darkroomStarTint else Color.White.copy(alpha = 0.65f),
                                         modifier = Modifier
                                             .size(20.dp)
                                             .graphicsLayer {
@@ -6074,9 +5813,9 @@ internal fun PreviewMorphingBottomBar(
 
                     if (rightOrbAlpha > 0.01f) {
                         val orbInnerBg = when {
-                            isPicked -> Color(0xFF1B5E36)
-                            isRejected -> Color(0xFF6B2024)
-                            photo.rating > 0 -> Color(0xFF423210)
+                            isPicked -> cardPickColors.darkroomPickContainer
+                            isRejected -> cardPickColors.darkroomRejectContainer
+                            photo.rating > 0 -> cardPickColors.darkroomStarContainer
                             else -> Color.White.copy(alpha = 0.10f)
                         }
                         Box(
@@ -6124,7 +5863,7 @@ internal fun PreviewMorphingBottomBar(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Star,
                                                     contentDescription = stringResource(if (enableQuickOneTapRating) R.string.preview_quick_clear_cd else R.string.preview_expand_rating_cd),
-                                                    tint = Color(0xFFFFC107),
+                                                    tint = cardPickColors.darkroomStarTint,
                                                     modifier = Modifier.size(15.dp)
                                                 )
                                                 Text(
@@ -6139,7 +5878,7 @@ internal fun PreviewMorphingBottomBar(
                                             Icon(
                                                 imageVector = Icons.Rounded.Flag,
                                                 contentDescription = stringResource(R.string.preview_expand_rating_cd),
-                                                tint = Color(0xFFA6F2B8),
+                                                tint = cardPickColors.darkroomPickContent,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         }
@@ -6147,7 +5886,7 @@ internal fun PreviewMorphingBottomBar(
                                             Icon(
                                                 imageVector = Icons.Rounded.Block,
                                                 contentDescription = stringResource(R.string.preview_expand_rating_cd),
-                                                tint = Color(0xFFFFB4AB),
+                                                tint = cardPickColors.darkroomRejectContent,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                         }

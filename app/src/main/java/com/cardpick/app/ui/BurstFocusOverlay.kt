@@ -743,7 +743,7 @@ private fun BurstFocusPhotoCard(
             } else if (score?.eyesClosed == true) {
                 Surface(
                     shape = CircleShape,
-                    color = Color(0xCC8C1D18)
+                    color = LocalCardPickColors.current.darkroomRejectBadgeBg
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -767,8 +767,9 @@ private fun BurstFocusPhotoCard(
                 }
             } else if (showRatingBadges && photo.flag != PhotoFlag.NONE) {
                 val isPicked = photo.flag == PhotoFlag.PICKED
+                val cardPickColors = LocalCardPickColors.current
                 Surface(
-                    color = if (isPicked) Color(0xCC1B6E3C) else Color(0xCC7A1F24),
+                    color = if (isPicked) cardPickColors.darkroomPickBadgeBg else cardPickColors.darkroomRejectBadgeBg,
                     shape = CircleShape
                 ) {
                     Icon(
@@ -918,7 +919,7 @@ private fun BurstFocusPhotoCard(
                     Icon(
                         imageVector = Icons.Rounded.Star,
                         contentDescription = null,
-                        tint = Color(0xFFFFC107),
+                        tint = LocalCardPickColors.current.darkroomStarTint,
                         modifier = Modifier.size(11.dp)
                     )
                     Spacer(Modifier.width(2.dp))

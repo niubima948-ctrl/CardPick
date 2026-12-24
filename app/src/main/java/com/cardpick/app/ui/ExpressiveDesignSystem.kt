@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -31,19 +32,32 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -208,61 +222,304 @@ internal class ExpressiveSoftBurstShape(
 }
 
 /**
- * Signature M3 Expressive rotating scalloped loading indicator.
+ * Signature M3 Expressive morphing loading indicator backed by Material 3 1.5.0
+ * ContainedLoadingIndicator for crisp spring-driven polygon morphing.
  */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun ExpressiveWavyLoadingIndicator(
     modifier: Modifier = Modifier,
-    size: Dp = 44.dp,
+    size: Dp = 48.dp,
     containerColor: Color = MaterialTheme.colorScheme.primaryContainer,
     indicatorColor: Color = MaterialTheme.colorScheme.primary
 ) {
-    val infinite = rememberInfiniteTransition(label = "m3eLoading")
-    val rotation by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "m3eLoadingRot"
+    ContainedLoadingIndicator(
+        modifier = modifier.size(size),
+        containerColor = containerColor,
+        indicatorColor = indicatorColor
     )
-    val pulse by infinite.animateFloat(
-        initialValue = 0.90f,
-        targetValue = 1.04f,
+}
+
+/**
+ * Unified M3 Expressive empty-state layout shared by Photo Picker (Camera Blue)
+ * and Plugin Toolbox (Emerald) tabs so switching tabs keeps the hero badge,
+ * copy anchor, and stacked pill buttons tightly aligned with zero visual jump.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun ExpressiveEmptyStateScaffold(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    badgeContainerColor: Color,
+    badgeContentColor: Color,
+    badgeHaloColor: Color,
+    primaryLabel: String,
+    onPrimaryClick: () -> Unit,
+    secondaryLabel: String,
+    onSecondaryClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    topPadding: Dp = 0.dp,
+    isLoading: Boolean = false,
+    primaryIcon: ImageVector? = null,
+    secondaryIcon: ImageVector? = null,
+    tertiaryLabel: String? = null,
+    tertiaryIcon: ImageVector? = null,
+    onTertiaryClick: (() -> Unit)? = null
+) {
+    val expressiveBreatheEasing = remember { CubicBezierEasing(0.34f, 1.32f, 0.64f, 1f) }
+    val motion = rememberInfiniteTransition(label = "m3eEmptyHero")
+    val badgeScale by motion.animateFloat(
+        initialValue = 0.965f,
+        targetValue = 1.035f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 1550, easing = expressiveBreatheEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "m3eLoadingPulse"
+        label = "m3eEmptyBadgeScale"
+    )
+    val badgeTilt by motion.animateFloat(
+        initialValue = -5.5f,
+        targetValue = 5.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "m3eEmptyBadgeTilt"
+    )
+    val haloScale by motion.animateFloat(
+        initialValue = 1.045f,
+        targetValue = 0.955f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "m3eEmptyHaloScale"
     )
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier.size(size)
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .navigationBarsPadding()
+            .padding(top = topPadding)
+            .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 92.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        Spacer(Modifier.weight(0.75f))
+
+        // Single-hue M3E scalloped hero badge with subtle same-hue outer halo
         Box(
-            modifier = Modifier
-                .size(size)
-                .graphicsLayer {
-                    rotationZ = rotation
-                    scaleX = pulse
-                    scaleY = pulse
+            modifier = Modifier.size(144.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(136.dp)
+                    .graphicsLayer {
+                        scaleX = haloScale
+                        scaleY = haloScale
+                        rotationZ = -badgeTilt * 1.4f
+                    }
+                    .clip(ExpressiveSoftBurstShape(lobes = 10, depthFraction = 0.06f))
+                    .background(badgeHaloColor)
+            )
+
+            Surface(
+                shape = ExpressiveSoftBurstShape(lobes = 10, depthFraction = 0.075f),
+                color = badgeContainerColor,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .size(114.dp)
+                    .graphicsLayer {
+                        scaleX = badgeScale
+                        scaleY = badgeScale
+                        rotationZ = badgeTilt
+                    }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    AnimatedContent(
+                        targetState = isLoading,
+                        transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                        label = "m3eEmptyHeroIcon"
+                    ) { loading ->
+                        if (loading) {
+                            LoadingIndicator(
+                                color = badgeContentColor,
+                                modifier = Modifier.size(54.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = badgeContentColor,
+                                modifier = Modifier.size(46.dp)
+                            )
+                        }
+                    }
                 }
-                .clip(ExpressiveSoftBurstShape(lobes = 8, depthFraction = 0.11f))
-                .background(containerColor)
+            }
+        }
+
+        Spacer(Modifier.height(24.dp))
+
+        Text(
+            text = title,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center
         )
-        Box(
+
+        Spacer(Modifier.height(8.dp))
+
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 12.dp)
+        )
+
+        Spacer(Modifier.weight(1.1f))
+
+        // Unified full-width stacked pill button slot (consistent min-height locks vertical anchor across tabs)
+        Column(
             modifier = Modifier
-                .size(size * 0.44f)
-                .graphicsLayer {
-                    rotationZ = -rotation * 1.4f
-                    scaleX = 1.94f - pulse
-                    scaleY = 1.94f - pulse
+                .fillMaxWidth()
+                .heightIn(min = 168.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Top),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Button(
+                onClick = onPrimaryClick,
+                shape = CircleShape,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+            ) {
+                if (primaryIcon != null) {
+                    Icon(primaryIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
                 }
-                .clip(ExpressiveSoftBurstShape(lobes = 4, depthFraction = 0.13f))
-                .background(indicatorColor)
-        )
+                Text(
+                    text = primaryLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onSecondaryClick,
+                shape = CircleShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                if (secondaryIcon != null) {
+                    Icon(secondaryIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    text = secondaryLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (tertiaryLabel != null && onTertiaryClick != null) {
+                OutlinedButton(
+                    onClick = onTertiaryClick,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                ) {
+                    if (tertiaryIcon != null) {
+                        Icon(tertiaryIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = tertiaryLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact, centered floating capsule Snackbar matching CardPick's ceramic Light
+ * and elevated charcoal Dark surfaces and bottom floating navigation geometry.
+ */
+@Composable
+internal fun ExpressiveCapsuleSnackbar(
+    snackbarData: SnackbarData,
+    modifier: Modifier = Modifier
+) {
+    val cardPickColors = LocalCardPickColors.current
+    val actionLabel = snackbarData.visuals.actionLabel
+    Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = cardPickColors.snackbarContainer,
+        contentColor = cardPickColors.snackbarContent,
+        border = BorderStroke(1.dp, cardPickColors.snackbarBorder),
+        tonalElevation = 0.dp,
+        shadowElevation = if (cardPickColors.isDark) 8.dp else 6.dp,
+        modifier = modifier.widthIn(min = 112.dp, max = 340.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(
+                start = 18.dp,
+                end = if (actionLabel != null) 8.dp else 18.dp,
+                top = 11.dp,
+                bottom = 11.dp
+            )
+        ) {
+            Text(
+                text = snackbarData.visuals.message,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = cardPickColors.snackbarContent,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (actionLabel != null) {
+                Surface(
+                    onClick = { snackbarData.performAction() },
+                    shape = CircleShape,
+                    color = cardPickColors.snackbarAction.copy(alpha = 0.12f),
+                    contentColor = cardPickColors.snackbarAction
+                ) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -521,7 +778,9 @@ internal fun ExpressiveConnectedButtonGroup(
 internal data class ExpressiveNavDestination(
     val label: String,
     val icon: ImageVector,
-    val badgeDot: Boolean = false
+    val badgeDot: Boolean = false,
+    val selectedContainerColor: Color? = null,
+    val selectedContentColor: Color? = null
 )
 
 /**
@@ -562,7 +821,7 @@ internal fun ExpressiveFloatingNavDock(
                 )
                 val pillBg by animateColorAsState(
                     targetValue = if (selected) {
-                        MaterialTheme.colorScheme.primaryContainer
+                        dest.selectedContainerColor ?: MaterialTheme.colorScheme.primaryContainer
                     } else {
                         Color.Transparent
                     },
@@ -571,7 +830,7 @@ internal fun ExpressiveFloatingNavDock(
                 )
                 val pillFg by animateColorAsState(
                     targetValue = if (selected) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
+                        dest.selectedContentColor ?: MaterialTheme.colorScheme.onPrimaryContainer
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },

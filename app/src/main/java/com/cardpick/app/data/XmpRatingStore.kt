@@ -1,5 +1,6 @@
 package com.cardpick.app.data
 
+import com.cardpick.app.R
 import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
@@ -36,9 +37,6 @@ data class XmpWriteResult(
     val xmpFile: RelatedFile? = null,
     val error: String? = null
 )
-
-private const val PENDING_SYNC_VOL_PREFIX = "vol:"
-private const val PENDING_SYNC_VOL_SEP = "::"
 
 /**
  * Extracts a volume identifier (e.g. `1234-5678`) from an Android SAF tree/document ID
@@ -78,43 +76,6 @@ internal fun extractVolumeIdFromMountPath(path: String?): String? {
     } else {
         last
     }
-}
-
-/**
- * Encodes a pending card-sync key scoped to a specific volume identifier (serial/UUID) when known,
- * preventing cross-card collisions when two SD cards contain files with the same name and size.
- */
-fun formatScopedPendingSyncKey(photoKey: String, volumeId: String?): String {
-    val cleanVol = volumeId?.trim()?.takeIf { it.isNotEmpty() } ?: return photoKey
-    return "$PENDING_SYNC_VOL_PREFIX$cleanVol$PENDING_SYNC_VOL_SEP$photoKey"
-}
-
-/**
- * Pure helper to restore pending card-sync keys after a re-scan or process restart:
- * retains only keys that belong to [volumeId] (or legacy unscoped keys) and exist in [scannedKeys].
- */
-fun restoreUnsyncedKeys(
-    persisted: Set<String>,
-    scannedKeys: Set<String>,
-    volumeId: String? = null
-): Set<String> {
-    if (persisted.isEmpty() || scannedKeys.isEmpty()) return emptySet()
-    val cleanVol = volumeId?.trim()?.takeIf { it.isNotEmpty() }
-    val result = LinkedHashSet<String>()
-    for (entry in persisted) {
-        if (entry.startsWith(PENDING_SYNC_VOL_PREFIX)) {
-            val sepIdx = entry.indexOf(PENDING_SYNC_VOL_SEP, startIndex = PENDING_SYNC_VOL_PREFIX.length)
-            if (sepIdx <= PENDING_SYNC_VOL_PREFIX.length) continue
-            val entryVol = entry.substring(PENDING_SYNC_VOL_PREFIX.length, sepIdx)
-            val photoKey = entry.substring(sepIdx + PENDING_SYNC_VOL_SEP.length)
-            if (cleanVol != null && entryVol == cleanVol && photoKey in scannedKeys) {
-                result.add(photoKey)
-            }
-        } else if (entry in scannedKeys) {
-            result.add(entry)
-        }
-    }
-    return result
 }
 
 /**
@@ -179,7 +140,6 @@ class XmpRatingStore(private val context: Context) {
         private val XMPDM_GOOD_REGEX = Regex("""xmpDM:good\s*=\s*["']([^"']*)["']""")
         private const val MAX_XMP_READ_BYTES = 512 * 1024
         internal const val SAF_XMP_MIME_TYPE = "application/octet-stream"
-        private val pendingSyncLock = Any()
 
         internal fun isValidSafXmpDisplayName(actualName: String?, expectedName: String): Boolean {
             return actualName == null || actualName.equals(expectedName, ignoreCase = true)
@@ -210,61 +170,13 @@ class XmpRatingStore(private val context: Context) {
         }
     }
 
-    fun getPendingCardSyncKeys(): Set<String> = synchronized(pendingSyncLock) {
-        prefs.getStringSet(KEY_PENDING_CARD_SYNC, emptySet())?.toSet() ?: emptySet()
-    }
-
     /**
-     * Returns decoded plain `photoKey` entries pending card sync for [volumeId]
-     * (matching `vol:<volumeId>::<photoKey>` plus legacy unscoped keys), isolating other SD cards.
+     * Silently removes the deprecated `xmp_pending_card_sync` key left by older versions
+     * while preserving all local rating cache entries (`photoKey -> rating|flag`).
      */
-    fun getPendingCardSyncKeysForVolume(volumeId: String?): Set<String> {
-        val persisted = getPendingCardSyncKeys()
-        if (persisted.isEmpty()) return emptySet()
-        val cleanVol = volumeId?.trim()?.takeIf { it.isNotEmpty() }
-        val result = LinkedHashSet<String>()
-        for (entry in persisted) {
-            if (entry.startsWith(PENDING_SYNC_VOL_PREFIX)) {
-                val sepIdx = entry.indexOf(PENDING_SYNC_VOL_SEP, startIndex = PENDING_SYNC_VOL_PREFIX.length)
-                if (sepIdx <= PENDING_SYNC_VOL_PREFIX.length) continue
-                val entryVol = entry.substring(PENDING_SYNC_VOL_PREFIX.length, sepIdx)
-                val photoKey = entry.substring(sepIdx + PENDING_SYNC_VOL_SEP.length)
-                if (cleanVol != null && entryVol == cleanVol) {
-                    result.add(photoKey)
-                }
-            } else {
-                result.add(entry)
-            }
-        }
-        return result
-    }
-
-    fun markPendingCardSync(photoKey: String, volumeId: String? = null) = synchronized(pendingSyncLock) {
-        val current = (prefs.getStringSet(KEY_PENDING_CARD_SYNC, emptySet()) ?: emptySet()).toMutableSet()
-        val scoped = formatScopedPendingSyncKey(photoKey, volumeId)
-        if (current.add(scoped)) {
-            prefs.edit().putStringSet(KEY_PENDING_CARD_SYNC, current).apply()
-        }
-    }
-
-    fun clearPendingCardSync(photoKeys: Collection<String>, volumeId: String? = null) {
-        if (photoKeys.isEmpty()) return
-        synchronized(pendingSyncLock) {
-            val current = (prefs.getStringSet(KEY_PENDING_CARD_SYNC, emptySet()) ?: emptySet()).toMutableSet()
-            val keySet = photoKeys.toHashSet()
-            val cleanVol = volumeId?.trim()?.takeIf { it.isNotEmpty() }
-            val removed = current.removeAll { entry ->
-                if (entry in keySet) return@removeAll true
-                if (!entry.startsWith(PENDING_SYNC_VOL_PREFIX)) return@removeAll false
-                val sepIdx = entry.indexOf(PENDING_SYNC_VOL_SEP, startIndex = PENDING_SYNC_VOL_PREFIX.length)
-                if (sepIdx <= PENDING_SYNC_VOL_PREFIX.length) return@removeAll false
-                val entryVol = entry.substring(PENDING_SYNC_VOL_PREFIX.length, sepIdx)
-                val entryKey = entry.substring(sepIdx + PENDING_SYNC_VOL_SEP.length)
-                entryKey in keySet && (cleanVol == null || entryVol == cleanVol)
-            }
-            if (removed) {
-                prefs.edit().putStringSet(KEY_PENDING_CARD_SYNC, current).apply()
-            }
+    fun clearLegacyPendingCardSync() {
+        if (prefs.contains(KEY_PENDING_CARD_SYNC)) {
+            prefs.edit().remove(KEY_PENDING_CARD_SYNC).apply()
         }
     }
 
@@ -383,9 +295,9 @@ class XmpRatingStore(private val context: Context) {
     fun writeEvaluationToXmp(photo: SdPhoto, eval: PhotoEvaluation): XmpWriteResult {
         if (UsbDirectDriveManager.isDirectUri(photo.uri)) {
             return XmpWriteResult(
-                success = true,
+                success = false,
                 xmpFile = null,
-                error = null
+                error = AppStrings.get(R.string.usb_err_session_closed, "USB 直连会话已关闭")
             )
         }
         val stem = photo.name.substringBeforeLast('.', photo.name)

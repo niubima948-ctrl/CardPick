@@ -4,8 +4,12 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
@@ -13,6 +17,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -38,6 +43,125 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * Export-side Gaussian contour shadow parameters (shared between text and brand logo).
+ */
+data class WatermarkExportShadowParams(
+    val alpha: Int,
+    val offsetX: Float,
+    val offsetY: Float,
+    val blurRadius: Float
+)
+
+/**
+ * Compose-side shadow parameters (dp / alpha) shared between `BrandLogoMark` and adjacent `Text`.
+ */
+data class WatermarkComposeShadowParams(
+    val alpha: Float,
+    val api29FallbackAlpha: Float,
+    val offsetYDp: Float,
+    val blurRadiusDp: Float,
+    val textBlurRadiusDp: Float
+)
+
+/**
+ * Shared visual policy for dual-end watermark rendering (Compose preview + offline export).
+ * Pure Kotlin (no Android framework calls) so all rules and clamping bounds are JVM unit-testable.
+ */
+object WatermarkRenderPolicy {
+    // Standard overlay shadow (FLOATING_CENTER, DUAL_CORNER): subtle on normal photos, holds white legibility on bright skies
+    internal const val OVERLAY_SHADOW_ALPHA_INT = 118       // ~0.463 (spec 0.42..0.50 / 107..128)
+    internal const val OVERLAY_SHADOW_ALPHA_FLOAT = 0.46f
+    internal const val OVERLAY_API29_FALLBACK_ALPHA = 0.16f // spec 0.14..0.18
+    internal const val OVERLAY_OFFSET_Y_RATIO = 0.06f       // spec 0.05..0.07 * textSize
+    internal const val OVERLAY_OFFSET_Y_MIN_PX = 1f
+    internal const val OVERLAY_OFFSET_Y_MAX_PX = 8f
+    internal const val OVERLAY_BLUR_RATIO = 0.18f
+    internal const val OVERLAY_BLUR_MIN_PX = 2f
+    internal const val OVERLAY_BLUR_MAX_PX = 22f
+
+    // Lighter shadow for AMBIENT_FRAME (blurred backdrop already provides separation)
+    internal const val AMBIENT_SHADOW_ALPHA_INT = 74        // ~0.290 (spec 0.26..0.32 / 66..82)
+    internal const val AMBIENT_SHADOW_ALPHA_FLOAT = 0.29f
+    internal const val AMBIENT_API29_FALLBACK_ALPHA = 0.14f // spec 0.14..0.18
+    internal const val AMBIENT_OFFSET_Y_RATIO = 0.055f
+    internal const val AMBIENT_OFFSET_Y_MIN_PX = 1f
+    internal const val AMBIENT_OFFSET_Y_MAX_PX = 6f
+    internal const val AMBIENT_BLUR_RATIO = 0.16f
+    internal const val AMBIENT_BLUR_MIN_PX = 2f
+    internal const val AMBIENT_BLUR_MAX_PX = 18f
+
+    // AMBIENT_FRAME atmosphere constants (shared across Compose full-screen, settings preview, and export)
+    const val AMBIENT_SATURATION_BOOST = 1.22f              // spec 1.20..1.25
+    const val AMBIENT_SCRIM_TOP_ALPHA = 0.16f               // spec 0.14..0.20
+    const val AMBIENT_SCRIM_MID_ALPHA = 0.18f               // spec 0.14..0.20
+    const val AMBIENT_SCRIM_MID_STOP = 0.68f
+    const val AMBIENT_SCRIM_BOTTOM_ALPHA = 0.35f            // spec 0.32..0.38
+    const val AMBIENT_PHOTO_BORDER_ALPHA = 0.14f            // spec 0.12..0.16
+    const val AMBIENT_PHOTO_BORDER_DP = 0.75f               // spec 0.5..1.0 dp
+
+    fun shouldShowBrandMark(brand: LookBrand, style: WatermarkStyle): Boolean = when (style) {
+        WatermarkStyle.OFF -> false
+        WatermarkStyle.MINIMAL_PILL,
+        WatermarkStyle.FLOATING_CENTER,
+        WatermarkStyle.DUAL_CORNER,
+        WatermarkStyle.AMBIENT_FRAME,
+        WatermarkStyle.GALLERY_FRAME -> brand != LookBrand.GENERIC
+    }
+
+    fun shouldShowBrandDivider(brand: LookBrand, style: WatermarkStyle): Boolean = when (style) {
+        WatermarkStyle.DUAL_CORNER,
+        WatermarkStyle.MINIMAL_PILL -> shouldShowBrandMark(brand, style)
+        else -> false
+    }
+
+    fun exportShadowFor(style: WatermarkStyle, textSizePx: Float): WatermarkExportShadowParams? {
+        val safeTextSize = textSizePx.coerceAtLeast(1f)
+        return when (style) {
+            WatermarkStyle.FLOATING_CENTER,
+            WatermarkStyle.DUAL_CORNER -> WatermarkExportShadowParams(
+                alpha = OVERLAY_SHADOW_ALPHA_INT,
+                offsetX = 0f,
+                offsetY = (safeTextSize * OVERLAY_OFFSET_Y_RATIO).coerceIn(OVERLAY_OFFSET_Y_MIN_PX, OVERLAY_OFFSET_Y_MAX_PX),
+                blurRadius = (safeTextSize * OVERLAY_BLUR_RATIO).coerceIn(OVERLAY_BLUR_MIN_PX, OVERLAY_BLUR_MAX_PX)
+            )
+            WatermarkStyle.AMBIENT_FRAME -> WatermarkExportShadowParams(
+                alpha = AMBIENT_SHADOW_ALPHA_INT,
+                offsetX = 0f,
+                offsetY = (safeTextSize * AMBIENT_OFFSET_Y_RATIO).coerceIn(AMBIENT_OFFSET_Y_MIN_PX, AMBIENT_OFFSET_Y_MAX_PX),
+                blurRadius = (safeTextSize * AMBIENT_BLUR_RATIO).coerceIn(AMBIENT_BLUR_MIN_PX, AMBIENT_BLUR_MAX_PX)
+            )
+            WatermarkStyle.GALLERY_FRAME,
+            WatermarkStyle.MINIMAL_PILL,
+            WatermarkStyle.OFF -> null
+        }
+    }
+
+    fun composeShadowFor(style: WatermarkStyle): WatermarkComposeShadowParams? = when (style) {
+        WatermarkStyle.FLOATING_CENTER,
+        WatermarkStyle.DUAL_CORNER -> WatermarkComposeShadowParams(
+            alpha = OVERLAY_SHADOW_ALPHA_FLOAT,
+            api29FallbackAlpha = OVERLAY_API29_FALLBACK_ALPHA,
+            offsetYDp = 0.75f,
+            blurRadiusDp = 2.0f,
+            textBlurRadiusDp = 2.5f
+        )
+        WatermarkStyle.AMBIENT_FRAME -> WatermarkComposeShadowParams(
+            alpha = AMBIENT_SHADOW_ALPHA_FLOAT,
+            api29FallbackAlpha = AMBIENT_API29_FALLBACK_ALPHA,
+            offsetYDp = 0.6f,
+            blurRadiusDp = 1.8f,
+            textBlurRadiusDp = 2.2f
+        )
+        WatermarkStyle.GALLERY_FRAME,
+        WatermarkStyle.MINIMAL_PILL,
+        WatermarkStyle.OFF -> null
+    }
+
+    fun ambientPhotoBorderWidthPx(shortEdgePx: Float): Float =
+        (shortEdgePx * 0.0018f).coerceIn(1f, 5f)
+}
 
 /**
  * Maps [LookBrand] to its high-resolution transparent PNG asset in `res/drawable-nodpi/`.
@@ -567,12 +691,15 @@ object PhotoWatermarkRenderer {
         val shortEdge = min(w, h).toFloat()
 
         val textSize = (shortEdge * 0.032f).coerceIn(22f, 140f)
+        val shadow = WatermarkRenderPolicy.exportShadowFor(WatermarkStyle.FLOATING_CENTER, textSize)
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             this.textSize = textSize
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             letterSpacing = 0.16f
-            setShadowLayer(textSize * 0.28f, 0f, textSize * 0.08f, Color.argb(150, 0, 0, 0))
+            if (shadow != null) {
+                setShadowLayer(shadow.blurRadius, shadow.offsetX, shadow.offsetY, Color.argb(shadow.alpha, 0, 0, 0))
+            }
         }
 
         val titleUpper = info.title.uppercase(Locale.US)
@@ -581,7 +708,8 @@ object PhotoWatermarkRenderer {
         val titleW = textPaint.measureText(titleUpper)
         val capH = titleBounds.height().toFloat().coerceAtLeast(textSize * 0.72f)
 
-        val logoBmp = loadBrandBitmap(context, info.brand)
+        val showBrand = WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.FLOATING_CENTER)
+        val logoBmp = if (showBrand) loadBrandBitmap(context, info.brand) else null
         try {
             val logoTargetH = capH * 1.12f * info.brand.opticalScale
             val logoTargetW = if (logoBmp != null) logoTargetH * logoBmp.width / logoBmp.height.toFloat() else 0f
@@ -600,7 +728,7 @@ object PhotoWatermarkRenderer {
                     centerY = centerY,
                     targetH = logoTargetH,
                     tintColor = Color.WHITE,
-                    shadowRadius = textSize * 0.22f
+                    shadow = shadow
                 )
             }
 
@@ -638,8 +766,10 @@ object PhotoWatermarkRenderer {
         // Draw photo
         canvas.drawBitmap(source, sidePad.toFloat(), topPad.toFloat(), Paint(Paint.FILTER_BITMAP_FLAG))
 
-        // Top centered brand logo (dark ink for monochrome brands, native color for Kodak/Leica)
-        val logoBmp = loadBrandBitmap(context, info.brand)
+        // Top centered brand logo (dark ink for monochrome brands, native color for Kodak/Leica).
+        // For GENERIC (no logo), leave equal-height pure white margin without fallback text.
+        val showBrand = WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.GALLERY_FRAME)
+        val logoBmp = if (showBrand) loadBrandBitmap(context, info.brand) else null
         val topLogoCenterY = topPad * 0.52f
         if (logoBmp != null) {
             try {
@@ -654,20 +784,11 @@ object PhotoWatermarkRenderer {
                     centerY = topLogoCenterY,
                     targetH = targetH,
                     tintColor = Color.rgb(22, 24, 29),
-                    shadowRadius = 0f
+                    shadow = null
                 )
             } finally {
                 if (!logoBmp.isRecycled) logoBmp.recycle()
             }
-        } else {
-            val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.rgb(22, 24, 29)
-                textSize = topPad * 0.30f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                letterSpacing = 0.18f
-                textAlign = Paint.Align.CENTER
-            }
-            canvas.drawText(info.brand.displayName, outW * 0.5f, topLogoCenterY + fallbackPaint.textSize * 0.35f, fallbackPaint)
         }
 
         // Bottom gallery editorial italic serif title (Lora Italic -> native full-height lining digits)
@@ -725,20 +846,25 @@ object PhotoWatermarkRenderer {
         val subTextSize = (shortEdge * 0.020f).coerceIn(16f, 92f)
         val lineGap = mainTextSize * 0.48f
 
-        val shadowColor = Color.argb(165, 0, 0, 0)
+        val mainShadow = WatermarkRenderPolicy.exportShadowFor(WatermarkStyle.DUAL_CORNER, mainTextSize)
+        val subShadow = WatermarkRenderPolicy.exportShadowFor(WatermarkStyle.DUAL_CORNER, subTextSize)
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = mainTextSize
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             letterSpacing = 0.04f
-            setShadowLayer(mainTextSize * 0.26f, 0f, mainTextSize * 0.08f, shadowColor)
+            if (mainShadow != null) {
+                setShadowLayer(mainShadow.blurRadius, mainShadow.offsetX, mainShadow.offsetY, Color.argb(mainShadow.alpha, 0, 0, 0))
+            }
         }
         val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(232, 255, 255, 255)
             textSize = subTextSize
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             letterSpacing = 0.04f
-            setShadowLayer(subTextSize * 0.28f, 0f, subTextSize * 0.08f, shadowColor)
+            if (subShadow != null) {
+                setShadowLayer(subShadow.blurRadius, subShadow.offsetX, subShadow.offsetY, Color.argb(subShadow.alpha, 0, 0, 0))
+            }
         }
 
         val subBaseline = h - marginBottom
@@ -751,7 +877,8 @@ object PhotoWatermarkRenderer {
         titlePaint.getTextBounds(titleUpper, 0, titleUpper.length, titleBounds)
         val capH = titleBounds.height().toFloat().coerceAtLeast(mainTextSize * 0.72f)
 
-        val logoBmp = loadBrandBitmap(context, info.brand)
+        val showBrand = WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.DUAL_CORNER)
+        val logoBmp = if (showBrand) loadBrandBitmap(context, info.brand) else null
         if (logoBmp != null) {
             try {
                 val targetH = capH * 1.12f * info.brand.opticalScale
@@ -764,21 +891,23 @@ object PhotoWatermarkRenderer {
                     centerY = mainCenterY,
                     targetH = targetH,
                     tintColor = Color.WHITE,
-                    shadowRadius = mainTextSize * 0.22f
+                    shadow = mainShadow
                 )
                 cursorX += targetW + mainTextSize * 0.42f
             } finally {
                 if (!logoBmp.isRecycled) logoBmp.recycle()
             }
 
-            // Crisp thin vertical divider
-            val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(175, 255, 255, 255)
-                strokeWidth = (mainTextSize * 0.06f).coerceAtLeast(1.5f)
+            if (WatermarkRenderPolicy.shouldShowBrandDivider(info.brand, WatermarkStyle.DUAL_CORNER)) {
+                // Crisp thin vertical divider
+                val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(175, 255, 255, 255)
+                    strokeWidth = (mainTextSize * 0.06f).coerceAtLeast(1.5f)
+                }
+                val divHalf = capH * 0.56f
+                canvas.drawLine(cursorX, mainCenterY - divHalf, cursorX, mainCenterY + divHalf, divPaint)
+                cursorX += mainTextSize * 0.42f
             }
-            val divHalf = capH * 0.56f
-            canvas.drawLine(cursorX, mainCenterY - divHalf, cursorX, mainCenterY + divHalf, divPaint)
-            cursorX += mainTextSize * 0.42f
         }
 
         val titleBaseline = mainCenterY - (titleBounds.top + titleBounds.bottom) * 0.5f
@@ -821,21 +950,41 @@ object PhotoWatermarkRenderer {
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
 
-        // 1. Blurred ambient backdrop (draw small blurred bitmap stretched directly onto target canvas to avoid ~145MB peak copy)
+        // 1. Blurred ambient backdrop with gentle saturation boost (draw small blurred bitmap stretched directly to avoid ~145MB peak copy)
         val blurredSmall = createFastBlurredBackdrop(source, outW, outH)
         try {
+            val backdropPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                val satMatrix = ColorMatrix().apply { setSaturation(WatermarkRenderPolicy.AMBIENT_SATURATION_BOOST) }
+                colorFilter = ColorMatrixColorFilter(satMatrix)
+            }
             canvas.drawBitmap(
                 blurredSmall,
                 null,
                 Rect(0, 0, outW, outH),
-                Paint(Paint.FILTER_BITMAP_FLAG)
+                backdropPaint
             )
         } finally {
             if (!blurredSmall.isRecycled) blurredSmall.recycle()
         }
-        canvas.drawColor(Color.argb(92, 12, 14, 18))
+        // Translucent vertical gradient scrim: airy around photo, gently deeper behind bottom caption
+        val scrimPaint = Paint().apply {
+            shader = LinearGradient(
+                0f,
+                0f,
+                0f,
+                outH.toFloat(),
+                intArrayOf(
+                    Color.argb((WatermarkRenderPolicy.AMBIENT_SCRIM_TOP_ALPHA * 255f).roundToInt(), 11, 13, 18),
+                    Color.argb((WatermarkRenderPolicy.AMBIENT_SCRIM_MID_ALPHA * 255f).roundToInt(), 11, 13, 18),
+                    Color.argb((WatermarkRenderPolicy.AMBIENT_SCRIM_BOTTOM_ALPHA * 255f).roundToInt(), 11, 13, 18)
+                ),
+                floatArrayOf(0f, WatermarkRenderPolicy.AMBIENT_SCRIM_MID_STOP, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, outW.toFloat(), outH.toFloat(), scrimPaint)
 
-        // 2. Rounded photo with soft elevation shadow
+        // 2. Rounded photo with soft elevation shadow + hairline frosted-glass highlight border
         val photoRect = RectF(
             sidePad.toFloat(),
             topPad.toFloat(),
@@ -855,6 +1004,15 @@ object PhotoWatermarkRenderer {
         canvas.drawBitmap(source, photoRect.left, photoRect.top, Paint(Paint.FILTER_BITMAP_FLAG))
         canvas.restore()
 
+        val borderWidth = WatermarkRenderPolicy.ambientPhotoBorderWidthPx(shortEdge)
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = borderWidth
+            color = Color.argb((WatermarkRenderPolicy.AMBIENT_PHOTO_BORDER_ALPHA * 255f).roundToInt(), 255, 255, 255)
+        }
+        val borderRect = RectF(photoRect).apply { inset(borderWidth * 0.5f, borderWidth * 0.5f) }
+        canvas.drawRoundRect(borderRect, cornerRadius, cornerRadius, borderPaint)
+
         // 3. Single-line centered bottom caption: [Brand Logo] [Title]  [EXIF]
         val captionCenterY = topPad + h + bottomPad * 0.52f
         var titleSize = (bottomPad * 0.24f).coerceIn(22f, 118f)
@@ -873,7 +1031,8 @@ object PhotoWatermarkRenderer {
         }
 
         val exifStr = info.compactExifParts.joinToString("  ")
-        val logoBmp = loadBrandBitmap(context, info.brand)
+        val showBrand = WatermarkRenderPolicy.shouldShowBrandMark(info.brand, WatermarkStyle.AMBIENT_FRAME)
+        val logoBmp = if (showBrand) loadBrandBitmap(context, info.brand) else null
         try {
             // Auto-fit single line so it never wraps or overflows
             var logoH = 0f
@@ -900,6 +1059,26 @@ object PhotoWatermarkRenderer {
                 }
             }
 
+            // Apply unified light ambient shadow after final auto-fit text sizes are settled
+            val titleShadow = WatermarkRenderPolicy.exportShadowFor(WatermarkStyle.AMBIENT_FRAME, titleSize)
+            val exifShadow = WatermarkRenderPolicy.exportShadowFor(WatermarkStyle.AMBIENT_FRAME, exifSize)
+            if (titleShadow != null) {
+                titlePaint.setShadowLayer(
+                    titleShadow.blurRadius,
+                    titleShadow.offsetX,
+                    titleShadow.offsetY,
+                    Color.argb(titleShadow.alpha, 0, 0, 0)
+                )
+            }
+            if (exifShadow != null) {
+                exifPaint.setShadowLayer(
+                    exifShadow.blurRadius,
+                    exifShadow.offsetX,
+                    exifShadow.offsetY,
+                    Color.argb(exifShadow.alpha, 0, 0, 0)
+                )
+            }
+
             var cursorX = (outW - totalW) * 0.5f
             if (logoBmp != null) {
                 drawBrandLogo(
@@ -910,7 +1089,7 @@ object PhotoWatermarkRenderer {
                     centerY = captionCenterY,
                     targetH = logoH,
                     tintColor = Color.WHITE,
-                    shadowRadius = 0f
+                    shadow = titleShadow
                 )
                 cursorX += logoW + gap1
             }
@@ -947,7 +1126,7 @@ object PhotoWatermarkRenderer {
         centerY: Float,
         targetH: Float,
         tintColor: Int,
-        shadowRadius: Float
+        shadow: WatermarkExportShadowParams?
     ) {
         val targetW = targetH * logo.width / logo.height.toFloat()
         val dst = RectF(left, centerY - targetH * 0.5f, left + targetW, centerY + targetH * 0.5f)
@@ -955,14 +1134,31 @@ object PhotoWatermarkRenderer {
         if (!brand.hasFixedColors) {
             paint.colorFilter = PorterDuffColorFilter(tintColor, PorterDuff.Mode.SRC_IN)
         }
-        if (shadowRadius > 0f) {
-            // Subtle drop shadow pass for legibility over bright highlights
-            val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = PorterDuffColorFilter(Color.argb(105, 0, 0, 0), PorterDuff.Mode.SRC_IN)
+        if (shadow != null && shadow.blurRadius > 0f && shadow.alpha > 0) {
+            // Soft Gaussian contour shadow via extractAlpha + BlurMaskFilter (works for both monochrome and fixed-color logos with automatic outer padding)
+            val scaledW = targetW.roundToInt().coerceAtLeast(1)
+            val scaledH = targetH.roundToInt().coerceAtLeast(1)
+            val scaledLogo = Bitmap.createScaledBitmap(logo, scaledW, scaledH, true)
+            var shadowAlphaBmp: Bitmap? = null
+            try {
+                val blurPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    maskFilter = BlurMaskFilter(shadow.blurRadius, BlurMaskFilter.Blur.NORMAL)
+                }
+                val offsetXY = IntArray(2)
+                shadowAlphaBmp = scaledLogo.extractAlpha(blurPaint, offsetXY)
+                val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    color = Color.argb(shadow.alpha, 0, 0, 0)
+                }
+                canvas.drawBitmap(
+                    shadowAlphaBmp,
+                    dst.left + offsetXY[0] + shadow.offsetX,
+                    dst.top + offsetXY[1] + shadow.offsetY,
+                    shadowPaint
+                )
+            } finally {
+                if (shadowAlphaBmp != null && !shadowAlphaBmp.isRecycled) shadowAlphaBmp.recycle()
+                if (scaledLogo !== logo && !scaledLogo.isRecycled) scaledLogo.recycle()
             }
-            val offset = (shadowRadius * 0.25f).coerceAtLeast(1f)
-            val shadowDst = RectF(dst.left, dst.top + offset, dst.right, dst.bottom + offset)
-            canvas.drawBitmap(logo, null, shadowDst, shadowPaint)
         }
         canvas.drawBitmap(logo, null, dst, paint)
     }

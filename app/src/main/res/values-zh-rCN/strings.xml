@@ -39,9 +39,7 @@
     <string name="topbar_plugins_title">A7C 插件</string>
     <string name="topbar_count_usb_direct">USB 直连 · %1$d</string>
     <string name="topbar_count_photos">%1$d 张</string>
-    <string name="topbar_writing">写入中…</string>
-    <string name="topbar_pending_write">待写入</string>
-    <string name="topbar_write_to_card_cd">写入 SD 卡</string>
+    <string name="topbar_writing">正在写入，请勿拔卡</string>
 
     <!-- 主选片页与空状态 -->
     <string name="scanning_sd_card">正在扫描 SD 卡…</string>
@@ -116,19 +114,7 @@
     <string name="delete_extra_raw">%1$d 个 RAW</string>
     <string name="delete_extra_crop">%1$d 张裁切图</string>
     <string name="delete_extra_sidecar">%1$d 个关联文件</string>
-    <string name="delete_action_queue">加入待写入队列</string>
-    <string name="delete_action_now">立即删除</string>
 
-    <string name="pending_dialog_title">写入 SD 卡</string>
-    <string name="pending_dialog_subtitle">将短暂切回系统挂载完成写入，随后自动恢复直连，期间请勿拔卡。</string>
-    <string name="pending_dialog_xmp_item">写回 %1$d 项评价 (.xmp)</string>
-    <string name="pending_dialog_delete_item">永久删除 %1$d 张照片</string>
-    <string name="pending_dialog_delete_detail_with_extras">含 %1$s · 释放 %2$s，不可恢复</string>
-    <string name="pending_dialog_delete_detail">释放 %1$s，删除后无法恢复</string>
-    <string name="pending_dialog_empty">当前没有待写入的评价或待删照片。</string>
-    <string name="pending_dialog_stage_rejected">将 %1$d 张弃用照片加入待删</string>
-    <string name="pending_dialog_confirm_delete">写入并删除</string>
-    <string name="pending_dialog_confirm_write">立即写入</string>
 
     <!-- 全屏预览 -->
     <string name="hd_status_error">原图加载失败，点击重试</string>
@@ -230,7 +216,6 @@
     <string name="exif_path">路径</string>
     <string name="exif_no_raw">无 RAW</string>
     <string name="exif_has_xmp">有 XMP</string>
-    <string name="exif_pending_xmp">待写 XMP</string>
     <string name="exif_no_xmp">无 XMP</string>
     <string name="exif_section_location">照片定位</string>
     <string name="exif_altitude_suffix"> · 海拔 %1$dm</string>
@@ -348,7 +333,7 @@
 
     <string name="settings_section_connection">连接与存储</string>
     <string name="settings_usb_direct_title">USB 直连</string>
-    <string name="settings_usb_direct_on_sub">已连接 · 直连读取中</string>
+    <string name="settings_usb_direct_on_sub">已连接 · 直连读写中</string>
     <string name="settings_usb_direct_waiting_sub">已开启 · 等待连接设备</string>
     <string name="settings_usb_direct_off_sub">系统读卡掉盘或花图时开启</string>
     <string name="settings_otg_health_title">检测读卡稳定性</string>
@@ -357,9 +342,8 @@
     <string name="settings_photo_folder_current">当前：%1$s</string>
     <string name="settings_photo_folder_empty">选择 SD 卡或本机文件夹</string>
     <string name="settings_all_files_title">文件访问权限</string>
-    <string name="settings_all_files_denied_sub">未授权 · 开启后插卡自动识别</string>
-    <string name="settings_all_files_granted_sub">已授权 · 插卡自动识别</string>
-    <string name="settings_all_files_open_sub">未授权 · 前往系统设置开启</string>
+    <string name="settings_all_files_granted_sub">已授权 · 系统挂载下插卡自动识别</string>
+    <string name="settings_all_files_open_sub">未授权 · 仅系统挂载自动读卡需要</string>
     <string name="settings_cache_title">本地缓存</string>
     <string name="settings_cache_used">%1$s · 轻点清理</string>
     <string name="settings_cache_empty">暂无缓存</string>
@@ -393,7 +377,6 @@
     <string name="settings_summary_xmp_on">写 .xmp</string>
     <string name="settings_summary_delete_raw_on">连删 RAW</string>
     <string name="settings_summary_delete_raw_off">仅删 JPG</string>
-    <string name="settings_summary_pending_sync">待同步 %1$s</string>
     <string name="settings_summary_burst_off">已关闭</string>
     <string name="settings_summary_burst_ai_on">智能推荐开</string>
     <string name="settings_summary_burst_ai_off">智能推荐关</string>
@@ -455,16 +438,7 @@
     <string name="settings_compare_flags_title">对比栏选取/弃用</string>
     <string name="settings_compare_flags_sub">双图对比底栏显示选取/弃用图标</string>
     <string name="settings_write_xmp_title">写入 .xmp</string>
-    <string name="settings_write_xmp_direct_sub">USB 直连下自动写回 SD 卡</string>
-    <string name="settings_write_xmp_local_sub">评星暂存手机，可随时批量写回</string>
-    <string name="settings_write_xmp_compat_sub">兼容 Lightroom 与 Bridge</string>
-    <string name="settings_sync_xmp_writing">正在写入 SD 卡…</string>
-    <string name="settings_sync_xmp_pending_changes">写入待同步变更</string>
-    <string name="settings_sync_xmp_now">立即写回 .xmp</string>
-    <string name="settings_sync_xmp_writing_sub">正在写入卡内文件，请勿拔卡</string>
-    <string name="settings_sync_xmp_pending_sub">%1$s · 写后恢复直连</string>
-    <string name="settings_sync_xmp_unsynced_sub">%1$d 项待写 · 写后恢复直连</string>
-    <string name="settings_sync_xmp_default_sub">将已评价照片写入 SD 卡 .xmp</string>
+    <string name="settings_write_xmp_compat_sub">将星级与标旗写回 SD 卡，供 Lightroom 读取</string>
     <string name="settings_delete_raw_title">联动删除 RAW</string>
     <string name="settings_delete_raw_sub">删除 JPG 时同步删除同名 RAW 与 .xmp</string>
 
@@ -486,8 +460,6 @@
     <string name="settings_advanced_title">高级与诊断</string>
     <string name="settings_advanced_sub">直连写入模式、插件更新源、权限与压测工具</string>
     <string name="settings_about_sub">相机选片 · 无损导片 · α7C 插件</string>
-    <string name="settings_direct_write_mode_title">直连写入模式</string>
-    <string name="settings_direct_write_footnote">每次写入均做回读校验，无需系统弹窗与文件权限；若冷门读卡器不兼容，可切回「系统挂载写入」。</string>
     <string name="settings_plugin_mirror_title">插件更新源</string>
     <string name="settings_plugin_mirror_auto_sub">校验官方直连 · 下载自动加速</string>
     <string name="settings_plugin_mirror_desc">校验清单直连 GitHub 官方，安装包自动走加速节点；如需自建代理可在此填写前缀。</string>
@@ -525,12 +497,6 @@
     <string name="focus_mode_breathing_desc">切图或呼出工具栏时轻呼吸提示</string>
     <string name="vol_action_none">关闭</string>
     <string name="vol_action_navigate">切换上下张</string>
-    <string name="usb_write_all">校验直写（推荐）</string>
-    <string name="usb_write_all_desc">开启 USB 直连后，USB 2.0/3.0 均自动回读校验直写，免弹窗与文件权限</string>
-    <string name="usb_write_usb2">仅 USB 2.0 直写</string>
-    <string name="usb_write_usb2_desc">相机直连与 USB 2.0 读卡器直写，USB 3.0 读卡器走系统挂载</string>
-    <string name="usb_write_handoff">系统挂载（兼容）</string>
-    <string name="usb_write_handoff_desc">通过系统挂载完成写卡、删片与插件管理</string>
 
     <!-- 读卡体检面板与引擎 -->
     <string name="otg_health_mode_quick">快速检测</string>
@@ -600,38 +566,15 @@
     <!-- ViewModel 提示与状态 -->
     <string name="snack_otg_unstable">系统读卡不稳定，建议开启 USB 直连</string>
     <string name="snack_otg_enable_action">开启</string>
-    <string name="summary_pending_both">%1$d 项评价 · %2$d 张待删</string>
-    <string name="summary_pending_xmp">%1$d 项评价</string>
-    <string name="summary_pending_del">%1$d 张待删</string>
-    <string name="snack_uncommitted_changes">还有 %1$s 尚未写入 SD 卡</string>
-    <string name="snack_xmp_direct_failed">评价已保存在本地，写入 SD 卡失败：%1$s</string>
     <string name="snack_check_write_protect">请检查写保护</string>
     <string name="snack_switched_system_mount">已切换为系统挂载，正在等待读卡…</string>
-    <string name="snack_cleared_staged_and_switched">已清空 %1$d 张待删记录；%2$s</string>
-    <string name="snack_added_to_delete_queue">已加入待写入队列（共 %1$d 张待删）</string>
-    <string name="snack_no_unstaged_rejected">当前没有未加入的弃用照片</string>
-    <string name="snack_staged_rejected">已将 %1$d 张弃用照片加入待删</string>
-    <string name="snack_no_pending_changes">当前没有待写入的变更</string>
-    <string name="commit_res_xmp_ok">已写回 %1$d 项评价</string>
-    <string name="commit_res_del_ok">已删除 %1$d 张照片</string>
-    <string name="commit_res_del_protected">已跳过 %1$d 张相机加锁保护的照片</string>
-    <string name="commit_res_xmp_fail">评价失败 %1$d 项</string>
-    <string name="commit_res_del_fail">删除失败 %1$d 张</string>
-    <string name="snack_commit_failed_perm">写入失败，请检查文件访问权限</string>
-    <string name="snack_no_rated_to_sync">当前没有已评价的照片需要同步</string>
-    <string name="snack_xmp_synced_ok">已写回 %1$d 项评价 (.xmp)</string>
-    <string name="snack_xmp_synced_partial">已写回 %1$d 项，失败 %2$d 项</string>
-    <string name="snack_xmp_sync_failed_perm">写回失败，请检查文件访问权限</string>
     <string name="snack_cache_cleared">已清空本地缓存</string>
     <string name="snack_xmp_local_write_failed">评价已保存在本地，写入 SD 卡 .xmp 失败：%1$s</string>
-    <string name="snack_check_write_perm">请检查写入权限</string>
-    <string name="snack_card_removed_cleared">SD 卡已拔出，已清空 %1$d 张待删记录</string>
     <string name="status_connecting_usb_direct">连接 USB 直连…</string>
-    <string name="snack_usb_timeout">USB 授权超时，已改用系统挂载</string>
-    <string name="snack_usb_denied">未授 USB 权限，已改用系统挂载</string>
+    <string name="snack_usb_timeout">USB 授权超时，请重试授权或切回系统挂载</string>
+    <string name="snack_usb_denied">未授予 USB 权限，可重试授权或切回系统挂载</string>
     <string name="snack_usb_direct_failed">USB 直连失败：%1$s</string>
     <string name="snack_no_jpg_found">未找到 JPG 照片</string>
-    <string name="snack_auto_flushed_xmp">已自动补写 %1$d 项评价 (.xmp)</string>
     <string name="snack_need_2_to_compare">至少需要 2 张照片才能对比</string>
     <string name="snack_crop_imported">已导入裁切图 %1$s</string>
     <string name="snack_crop_import_failed">裁切图导入失败</string>
@@ -1067,4 +1010,17 @@
     <string name="app_update_err_sha_mismatch">SHA-256 校验不匹配，已清除临时安装包并中止安装。</string>
     <string name="app_update_err_launch_installer">无法调起系统安装器：%1$s</string>
     <string name="app_update_err_open_settings">无法打开未知来源安装设置：%1$s</string>
+
+    <!-- USB 直连极简化与二选一状态 -->
+    <string name="empty_usb_direct_waiting_title">等待 USB 直连</string>
+    <string name="empty_usb_direct_waiting_sub">插入读卡器或相机，自动通过 USB 直连读取</string>
+    <string name="empty_usb_direct_perm_title">需要 USB 访问权限</string>
+    <string name="empty_usb_direct_denied_sub">未授予 USB 权限，请重试授权或切回系统挂载</string>
+    <string name="empty_usb_direct_timeout_sub">USB 授权超时，请重试授权或检查读卡器连接</string>
+    <string name="empty_usb_direct_failed_title">USB 直连失败</string>
+    <string name="empty_usb_direct_failed_sub">无法挂载存储卡，请重新连接或切回系统挂载</string>
+    <string name="action_retry_usb_permission">重试授权</string>
+    <string name="action_reconnect_usb_direct">重新连接</string>
+    <string name="action_switch_to_system_mount">切回系统挂载</string>
+    <string name="settings_summary_advanced_default">文件权限与读卡诊断</string>
 </resources>

@@ -121,19 +121,6 @@ import kotlin.math.sin
 private val CompareEmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 private val CompareEmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
-private val CompareAccentBlue = Color(0xFFA8C7FA)
-private val CompareAccentBlueBg = Color(0x2EA8C7FA)
-private val CompareStarGold = Color(0xFFFFCA28)
-private val ComparePickGreen = Color(0xFF6DD58C)
-private val ComparePickGreenBg = Color(0x2E6DD58C)
-private val CompareRejectRed = Color(0xFFF28B82)
-private val CompareRejectRedBg = Color(0x2EF28B82)
-private val CompareUnlockAmber = Color(0xFFFDD663)
-private val CompareUnlockAmberBg = Color(0x2EFDD663)
-private val CompareCapsuleBg = Color(0xEB181B22)
-private val CompareCapsuleBorder = Color(0x1AFFFFFF)
-private val CompareIdleChipBg = Color(0x14FFFFFF)
-
 @Suppress("DEPRECATION")
 private val CenteredNoPaddingTextStyle = TextStyle(
     platformStyle = PlatformTextStyle(includeFontPadding = false),
@@ -800,10 +787,11 @@ internal fun ComparePhotoOverlay(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                    val cardPickColors = LocalCardPickColors.current
                     Surface(
                         shape = CircleShape,
-                        color = CompareCapsuleBg,
-                        border = BorderStroke(1.dp, CompareCapsuleBorder),
+                        color = cardPickColors.darkroomCapsuleBg,
+                        border = BorderStroke(1.dp, cardPickColors.darkroomCapsuleBorder),
                         modifier = Modifier
                             .size(36.dp)
                             .clip(CircleShape)
@@ -837,14 +825,14 @@ internal fun ComparePhotoOverlay(
                             }
                             Surface(
                                 shape = CircleShape,
-                                color = CompareAccentBlueBg
+                                color = cardPickColors.darkroomAccentContainer
                             ) {
                                 Text(
                                     text = pillLabel,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = CompareAccentBlue,
+                                    color = cardPickColors.darkroomAccent,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -1404,6 +1392,7 @@ private fun CompareFramelessTelemetryStrip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
+            val cardPickColors = LocalCardPickColors.current
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1411,7 +1400,7 @@ private fun CompareFramelessTelemetryStrip(
             ) {
                 Surface(
                     shape = RoundedCornerShape(5.dp),
-                    color = if (isPrimarySlot) CompareAccentBlue else Color.White.copy(alpha = 0.16f),
+                    color = if (isPrimarySlot) cardPickColors.darkroomAccent else Color.White.copy(alpha = 0.16f),
                     modifier = Modifier.size(18.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -1421,7 +1410,7 @@ private fun CompareFramelessTelemetryStrip(
                                 fontSize = 10.5.sp,
                                 lineHeight = 10.5.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isPrimarySlot) Color(0xFF09182E) else Color.White
+                                color = if (isPrimarySlot) cardPickColors.onDarkroomAccent else Color.White
                             )
                         )
                     }
@@ -1431,7 +1420,7 @@ private fun CompareFramelessTelemetryStrip(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFFEDF1F7),
+                    color = cardPickColors.darkroomTextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1463,7 +1452,7 @@ private fun CompareFramelessTelemetryStrip(
                                 Icon(
                                     imageVector = if (active) Icons.Rounded.Star else Icons.Rounded.StarOutline,
                                     contentDescription = stringResource(R.string.compare_rate_star_cd, star),
-                                    tint = if (active) CompareStarGold else Color.White.copy(alpha = 0.28f),
+                                    tint = if (active) cardPickColors.darkroomStarTint else Color.White.copy(alpha = 0.28f),
                                     modifier = Modifier.size(19.dp)
                                 )
                             }
@@ -1484,22 +1473,22 @@ private fun CompareFramelessTelemetryStrip(
                             val isPicked = photo.flag == PhotoFlag.PICKED
                             val isRejected = photo.flag == PhotoFlag.REJECTED
                             val pickBg by animateColorAsState(
-                                targetValue = if (isPicked) ComparePickGreenBg else Color.White.copy(alpha = 0.07f),
+                                targetValue = if (isPicked) cardPickColors.darkroomPickChipBg else Color.White.copy(alpha = 0.07f),
                                 animationSpec = tween(160),
                                 label = "comparePickBg"
                             )
                             val pickTint by animateColorAsState(
-                                targetValue = if (isPicked) ComparePickGreen else Color.White.copy(alpha = 0.54f),
+                                targetValue = if (isPicked) cardPickColors.darkroomPickChipFg else Color.White.copy(alpha = 0.54f),
                                 animationSpec = tween(160),
                                 label = "comparePickTint"
                             )
                             val rejectBg by animateColorAsState(
-                                targetValue = if (isRejected) CompareRejectRedBg else Color.White.copy(alpha = 0.07f),
+                                targetValue = if (isRejected) cardPickColors.darkroomRejectChipBg else Color.White.copy(alpha = 0.07f),
                                 animationSpec = tween(160),
                                 label = "compareRejectBg"
                             )
                             val rejectTint by animateColorAsState(
-                                targetValue = if (isRejected) CompareRejectRed else Color.White.copy(alpha = 0.54f),
+                                targetValue = if (isRejected) cardPickColors.darkroomRejectChipFg else Color.White.copy(alpha = 0.54f),
                                 animationSpec = tween(160),
                                 label = "compareRejectTint"
                             )
@@ -1558,6 +1547,7 @@ private fun CompareFramelessTelemetryStrip(
                 exif.iso?.let { it to (peerExif.iso != null && it != peerExif.iso) },
                 exif.ev?.let { it to (peerExif.ev != null && it != peerExif.ev) }
             )
+            val cardPickColors = LocalCardPickColors.current
             if (parts.isNotEmpty()) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1570,7 +1560,7 @@ private fun CompareFramelessTelemetryStrip(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.5.sp,
                             fontWeight = if (isDiff) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isDiff) CompareAccentBlue else Color(0xFF838C9D),
+                            color = if (isDiff) cardPickColors.darkroomAccent else cardPickColors.darkroomTextSecondary,
                             maxLines = 1
                         )
                     }
@@ -1587,7 +1577,7 @@ private fun CompareFramelessTelemetryStrip(
                     text = formatComparePhotoSize(photo.sizeBytes),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.5.sp,
-                    color = Color(0xFF838C9D),
+                    color = cardPickColors.darkroomTextSecondary,
                     maxLines = 1
                 )
             }
@@ -1598,7 +1588,7 @@ private fun CompareFramelessTelemetryStrip(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = ComparePickGreen
+                    color = cardPickColors.darkroomPickChipFg
                 )
             }
         }
@@ -1626,35 +1616,36 @@ private fun CompareSplitBottomDock(
     onNextBottom: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val cardPickColors = LocalCardPickColors.current
     val zoomBg by animateColorAsState(
-        targetValue = if (isZoomed && !isFocusZoomActive) CompareAccentBlueBg else CompareIdleChipBg,
+        targetValue = if (isZoomed && !isFocusZoomActive) cardPickColors.darkroomAccentContainer else cardPickColors.darkroomIdleChipBg,
         animationSpec = tween(160),
         label = "compareZoomBg"
     )
     val zoomFg by animateColorAsState(
-        targetValue = if (isZoomed && !isFocusZoomActive) CompareAccentBlue else Color(0xFFD5DCE8),
+        targetValue = if (isZoomed && !isFocusZoomActive) cardPickColors.darkroomAccent else cardPickColors.darkroomIconNeutral,
         animationSpec = tween(160),
         label = "compareZoomFg"
     )
     val lockBg by animateColorAsState(
-        targetValue = if (isLocked) CompareAccentBlueBg else CompareUnlockAmberBg,
+        targetValue = if (isLocked) cardPickColors.darkroomAccentContainer else cardPickColors.darkroomUnlockAmberBg,
         animationSpec = tween(160),
         label = "compareLockBg"
     )
     val lockFg by animateColorAsState(
-        targetValue = if (isLocked) CompareAccentBlue else CompareUnlockAmber,
+        targetValue = if (isLocked) cardPickColors.darkroomAccent else cardPickColors.darkroomUnlockAmberFg,
         animationSpec = tween(160),
         label = "compareLockFg"
     )
     val focusZoomBg by animateColorAsState(
-        targetValue = if (isFocusZoomActive) CompareAccentBlueBg else CompareIdleChipBg,
+        targetValue = if (isFocusZoomActive) cardPickColors.darkroomAccentContainer else cardPickColors.darkroomIdleChipBg,
         animationSpec = tween(160),
         label = "compareFocusZoomBg"
     )
     val focusZoomFg by animateColorAsState(
         targetValue = when {
-            isFocusZoomActive -> CompareAccentBlue
-            hasAnyFocusPoint -> Color(0xFFD5DCE8)
+            isFocusZoomActive -> cardPickColors.darkroomAccent
+            hasAnyFocusPoint -> cardPickColors.darkroomIconNeutral
             else -> Color.White.copy(alpha = 0.45f)
         },
         animationSpec = tween(160),
@@ -1677,8 +1668,8 @@ private fun CompareSplitBottomDock(
         // Left Capsule: 3 identical 36dp circular buttons
         Surface(
             shape = CircleShape,
-            color = CompareCapsuleBg,
-            border = BorderStroke(1.dp, CompareCapsuleBorder),
+            color = cardPickColors.darkroomCapsuleBg,
+            border = BorderStroke(1.dp, cardPickColors.darkroomCapsuleBorder),
             shadowElevation = 6.dp
         ) {
             Row(
@@ -1749,8 +1740,8 @@ private fun CompareSplitBottomDock(
         // Right Capsule: 3 identical 36dp circular buttons
         Surface(
             shape = CircleShape,
-            color = CompareCapsuleBg,
-            border = BorderStroke(1.dp, CompareCapsuleBorder),
+            color = cardPickColors.darkroomCapsuleBg,
+            border = BorderStroke(1.dp, cardPickColors.darkroomCapsuleBorder),
             shadowElevation = 6.dp
         ) {
             Row(
@@ -1770,7 +1761,7 @@ private fun CompareSplitBottomDock(
                         Icon(
                             imageVector = Icons.Rounded.ChevronLeft,
                             contentDescription = stringResource(R.string.compare_prev_cd),
-                            tint = if (canStepCandidate) Color(0xFFE6EBF2) else Color.White.copy(alpha = 0.25f),
+                            tint = if (canStepCandidate) cardPickColors.darkroomTextPrimary else Color.White.copy(alpha = 0.25f),
                             modifier = Modifier.size(21.dp)
                         )
                     }
@@ -1778,7 +1769,7 @@ private fun CompareSplitBottomDock(
 
                 Surface(
                     shape = CircleShape,
-                    color = CompareAccentBlueBg,
+                    color = cardPickColors.darkroomAccentContainer,
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
@@ -1788,7 +1779,7 @@ private fun CompareSplitBottomDock(
                         Icon(
                             imageVector = Icons.Rounded.SwapVert,
                             contentDescription = stringResource(R.string.compare_swap_cd),
-                            tint = CompareAccentBlue,
+                            tint = cardPickColors.darkroomAccent,
                             modifier = Modifier
                                 .size(19.dp)
                                 .graphicsLayer { rotationZ = swapRotation }
@@ -1808,7 +1799,7 @@ private fun CompareSplitBottomDock(
                         Icon(
                             imageVector = Icons.Rounded.ChevronRight,
                             contentDescription = stringResource(R.string.compare_next_cd),
-                            tint = if (canStepCandidate) Color(0xFFE6EBF2) else Color.White.copy(alpha = 0.25f),
+                            tint = if (canStepCandidate) cardPickColors.darkroomTextPrimary else Color.White.copy(alpha = 0.25f),
                             modifier = Modifier.size(21.dp)
                         )
                     }

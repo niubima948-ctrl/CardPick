@@ -8,11 +8,6 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Rect
 import androidx.exifinterface.media.ExifInterface
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.vision.core.RunningMode
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ensureActive
@@ -26,7 +21,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Raw MediaPipe Face Landmarker signals extracted in Stage 1 so user weight slider changes
+ * Raw portrait face signals extracted in Stage 1 so user weight slider changes
  * can instantaneously recompute weighted totals without re-running ML inference.
  */
 data class PortraitFaceSignals(
@@ -109,57 +104,38 @@ data class BurstPhotoScore(
 }
 
 /**
- * MediaPipe Face Landmarker two-stage funnel portrait quality scorer.
+ * Two-stage funnel portrait quality scorer (pure Kotlin placeholder after removing MediaPipe).
+ *
+ * MediaPipe Face Landmarker (`tasks-vision` & `face_landmarker.task`) has been removed to
+ * eliminate non-16KB-aligned native binaries and reduce APK size; on-device face landmark
+ * inference is safely degraded to [PortraitFaceSignals.NoFace] pending future AI refactoring.
  *
  * - Stage 1 (Automatic, Zero OTG contention):
  *   Runs sequentially on a single low-concurrency background dispatcher over locally cached
- *   1616x1080 MPF previews / thumbnails. Extracts 478-point landmarks + 52 ARKit blendshapes
- *   and computes Gaussian-denoised Tenengrad+Laplacian sharpness in the eye ROI (or AF point /
- *   center ROI when no face is present).
+ *   1616x1080 MPF previews / thumbnails and computes Gaussian-denoised Tenengrad+Laplacian
+ *   sharpness in the AF-point / center ROI.
  * - Stage 2 (On-demand when opening a burst group, opt-in):
  *   When 2–3 open-eyed finalists have close Stage 1 scores, fetches their original JPGs via
  *   [OtgThumbnailLoader.ensureOriginalCached] (warming the original cache) and uses
- *   [BitmapRegionDecoder] to decode ONLY a 512x512 1:1 sensor pixel patch centered on the eyes
- *   (or AF point) to separate eyelash-sharp focus from subtle front/back focus.
+ *   [BitmapRegionDecoder] to decode ONLY a 512x512 1:1 sensor pixel patch centered on the
+ *   AF point / center ROI.
  */
 object PortraitQualityScorer {
 
-    private const val MODEL_ASSET_PATH = "face_landmarker.task"
     private const val EYE_BLINK_CLOSED_THRESHOLD = 0.55f
     private const val CLOSED_EYE_TOTAL_PENALTY = 0.52f
     private const val STAGE2_PATCH_SIZE = 512
-    private const val INIT_RETRY_COOLDOWN_MS = 30_000L
     const val DEFAULT_STAGE2_CLOSENESS_THRESHOLD = 0.12f
-
-    // MediaPipe FaceMesh iris & eye contour indices
-    private val LEFT_EYE_INDICES = intArrayOf(33, 133, 159, 145)
-    private val RIGHT_EYE_INDICES = intArrayOf(362, 263, 386, 374)
-    private const val LEFT_IRIS_CENTER = 468
-    private const val RIGHT_IRIS_CENTER = 473
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val inferenceDispatcher = Dispatchers.Default.limitedParallelism(1)
 
-    @Volatile
-    private var landmarker: FaceLandmarker? = null
-
-    @Volatile
-    private var landmarkerInitFailedAtMs = 0L
-
-    private val landmarkerLock = Any()
-
     /**
-     * Releases the native MediaPipe [FaceLandmarker] model memory when portrait scoring is disabled
-     * or the hosting ViewModel is cleared. Safe to call concurrently from any thread.
+     * Safe no-op after removing MediaPipe native resources; retained for lifecycle call sites
+     * pending future AI portrait scoring refactoring.
      */
     fun release() {
-        val toClose: FaceLandmarker?
-        synchronized(landmarkerLock) {
-            toClose = landmarker
-            landmarker = null
-            landmarkerInitFailedAtMs = 0L
-        }
-        runCatching { toClose?.close() }
+        // No native ML resources allocated while MediaPipe is removed.
     }
 
     /**
@@ -483,25 +459,19 @@ object PortraitQualityScorer {
         val focusPoint = cachedMetadata?.focusPoint
         try {
             coroutineContext.ensureActive()
-            val detector = getOrCreateLandmarker(context)
+            // MediaPipe has been removed; safely degrade face detection to NoFace while
+            // preserving pure-Kotlin ROI sharpness evaluation pending future AI refactoring.
             withDeferredImageRelease(
-                enableDetection = detector != null,
-                createImage = { BitmapImageBuilder(bitmap).build() },
-                closeImage = { it.close() },
+                enableDetection = false,
+                createImage = { Unit },
+                closeImage = {},
                 recycleBitmap = { if (!bitmap.isRecycled) bitmap.recycle() },
-                detect = { mpImage ->
-                    val result = detector!!.detect(mpImage)
-                    extractPrimaryFaceSignals(result)
-                },
+                detect = { PortraitFaceSignals.NoFace },
                 fallbackSignals = PortraitFaceSignals.NoFace,
-                computeSharpness = { faceSignals ->
-                    if (faceSignals.faceDetected) {
-                        computeEyeRoiSharpness(bitmap, faceSignals)
-                    } else {
-                        val fx = focusPoint?.normX ?: 0.5f
-                        val fy = focusPoint?.normY ?: 0.5f
-                        computeCenteredRoiSharpness(bitmap, fx, fy, roiFraction = 0.28f)
-                    }
+                computeSharpness = {
+                    val fx = focusPoint?.normX ?: 0.5f
+                    val fy = focusPoint?.normY ?: 0.5f
+                    computeCenteredRoiSharpness(bitmap, fx, fy, roiFraction = 0.28f)
                 },
                 buildResult = { faceSignals, sharpness ->
                     RawPortraitEvaluation(
@@ -550,152 +520,6 @@ object PortraitQualityScorer {
                 raw.copy(originalSharpnessNorm = refinedSharpness)
             }
         }
-    }
-
-    private fun getOrCreateLandmarker(context: Context): FaceLandmarker? {
-        if (!isScoringExecutionAllowed()) return null
-        landmarker?.let { return it }
-        val nowMs = System.currentTimeMillis()
-        val failedAt = landmarkerInitFailedAtMs
-        if (failedAt > 0L && nowMs - failedAt < INIT_RETRY_COOLDOWN_MS) return null
-        synchronized(landmarkerLock) {
-            landmarker?.let { return it }
-            val lockedFailedAt = landmarkerInitFailedAtMs
-            if (lockedFailedAt > 0L && System.currentTimeMillis() - lockedFailedAt < INIT_RETRY_COOLDOWN_MS) {
-                return null
-            }
-            return runCatching {
-                val baseOptions = BaseOptions.builder()
-                    .setModelAssetPath(MODEL_ASSET_PATH)
-                    .build()
-                val options = FaceLandmarker.FaceLandmarkerOptions.builder()
-                    .setBaseOptions(baseOptions)
-                    .setRunningMode(RunningMode.IMAGE)
-                    .setNumFaces(2)
-                    .setMinFaceDetectionConfidence(0.45f)
-                    .setMinFacePresenceConfidence(0.45f)
-                    .setOutputFaceBlendshapes(true)
-                    .build()
-                FaceLandmarker.createFromOptions(context.applicationContext, options).also {
-                    landmarker = it
-                    landmarkerInitFailedAtMs = 0L
-                }
-            }.onFailure {
-                landmarkerInitFailedAtMs = System.currentTimeMillis()
-            }.getOrNull()
-        }
-    }
-
-    private fun extractPrimaryFaceSignals(result: FaceLandmarkerResult): PortraitFaceSignals {
-        val allFaces = result.faceLandmarks()
-        if (allFaces.isEmpty()) return PortraitFaceSignals.NoFace
-
-        // Choose largest face by horizontal bounding span
-        var primaryIdx = 0
-        var bestSpan = -1f
-        for (i in allFaces.indices) {
-            val lms = allFaces[i]
-            if (lms.isEmpty()) continue
-            var minX = 1f
-            var maxX = 0f
-            for (lm in lms) {
-                if (lm.x() < minX) minX = lm.x()
-                if (lm.x() > maxX) maxX = lm.x()
-            }
-            val span = maxX - minX
-            if (span > bestSpan) {
-                bestSpan = span
-                primaryIdx = i
-            }
-        }
-
-        val lms = allFaces[primaryIdx]
-        val (leftX, leftY) = if (lms.size > LEFT_IRIS_CENTER) {
-            lms[LEFT_IRIS_CENTER].x() to lms[LEFT_IRIS_CENTER].y()
-        } else {
-            averageLandmarkXY(lms, LEFT_EYE_INDICES)
-        }
-        val (rightX, rightY) = if (lms.size > RIGHT_IRIS_CENTER) {
-            lms[RIGHT_IRIS_CENTER].x() to lms[RIGHT_IRIS_CENTER].y()
-        } else {
-            averageLandmarkXY(lms, RIGHT_EYE_INDICES)
-        }
-
-        val blendMap = HashMap<String, Float>(64)
-        val blendOpt = result.faceBlendshapes()
-        if (blendOpt.isPresent && primaryIdx < blendOpt.get().size) {
-            for (cat in blendOpt.get()[primaryIdx]) {
-                blendMap[cat.categoryName()] = cat.score()
-            }
-        }
-
-        val lookAway = max(
-            max(blendMap["eyeLookOutLeft"] ?: 0f, blendMap["eyeLookOutRight"] ?: 0f),
-            max(
-                max(blendMap["eyeLookInLeft"] ?: 0f, blendMap["eyeLookInRight"] ?: 0f),
-                max(blendMap["eyeLookUpLeft"] ?: 0f, blendMap["eyeLookDownLeft"] ?: 0f)
-            )
-        ).coerceIn(0f, 1f)
-
-        return PortraitFaceSignals(
-            faceDetected = true,
-            eyeBlinkLeft = blendMap["eyeBlinkLeft"] ?: 0f,
-            eyeBlinkRight = blendMap["eyeBlinkRight"] ?: 0f,
-            eyeSquintLeft = blendMap["eyeSquintLeft"] ?: 0f,
-            eyeSquintRight = blendMap["eyeSquintRight"] ?: 0f,
-            jawOpen = blendMap["jawOpen"] ?: 0f,
-            mouthSmileLeft = blendMap["mouthSmileLeft"] ?: 0f,
-            mouthSmileRight = blendMap["mouthSmileRight"] ?: 0f,
-            eyeLookAwayScore = lookAway,
-            leftEyeNormX = leftX.coerceIn(0f, 1f),
-            leftEyeNormY = leftY.coerceIn(0f, 1f),
-            rightEyeNormX = rightX.coerceIn(0f, 1f),
-            rightEyeNormY = rightY.coerceIn(0f, 1f),
-            faceBoxNormWidth = bestSpan.coerceIn(0f, 1f)
-        )
-    }
-
-    private fun averageLandmarkXY(
-        lms: List<com.google.mediapipe.tasks.components.containers.NormalizedLandmark>,
-        indices: IntArray
-    ): Pair<Float, Float> {
-        var sx = 0f
-        var sy = 0f
-        var count = 0
-        for (idx in indices) {
-            if (idx < lms.size) {
-                sx += lms[idx].x()
-                sy += lms[idx].y()
-                count++
-            }
-        }
-        return if (count > 0) (sx / count) to (sy / count) else 0.5f to 0.5f
-    }
-
-    private fun computeEyeRoiSharpness(bitmap: Bitmap, signals: PortraitFaceSignals): Float {
-        val w = bitmap.width
-        val h = bitmap.height
-        val roiHalfW = ((signals.faceBoxNormWidth * 0.24f).coerceIn(0.05f, 0.16f) * w).roundToInt().coerceAtLeast(20)
-        val roiHalfH = (roiHalfW * 0.72f).roundToInt().coerceAtLeast(16)
-
-        val leftScore = computeRectSharpness(
-            bitmap = bitmap,
-            centerX = (signals.leftEyeNormX * w).roundToInt(),
-            centerY = (signals.leftEyeNormY * h).roundToInt(),
-            halfW = roiHalfW,
-            halfH = roiHalfH,
-            scaleConstant = 240f
-        )
-        val rightScore = computeRectSharpness(
-            bitmap = bitmap,
-            centerX = (signals.rightEyeNormX * w).roundToInt(),
-            centerY = (signals.rightEyeNormY * h).roundToInt(),
-            halfW = roiHalfW,
-            halfH = roiHalfH,
-            scaleConstant = 240f
-        )
-        // Prefer the sharper eye (critical for shallow-DOF side portraits where only the near eye is in focus)
-        return (max(leftScore, rightScore) * 0.7f + min(leftScore, rightScore) * 0.3f).coerceIn(0f, 1f)
     }
 
     private fun computeCenteredRoiSharpness(

@@ -248,6 +248,10 @@ internal fun FocusPointOverlay(
         )
     }
 
+    val cardPickColors = LocalCardPickColors.current
+    val focusFaceEyeColor = cardPickColors.focusPointFaceEye
+    val focusNormalColor = cardPickColors.focusPointNormal
+
     // All animated alpha + projected focus box reads happen inside the draw phase -> 0 recompositions
     Canvas(modifier = modifier.fillMaxSize()) {
         val curAlpha = alphaAnim.value.coerceIn(0f, 1f)
@@ -268,9 +272,9 @@ internal fun FocusPointOverlay(
         val armLen = (minSide * 0.30f).coerceIn(cornerRadius + 1.8.dp.toPx(), minSide * 0.38f)
 
         val primaryColor = if (focusPoint.isFaceOrEye) {
-            Color(0xFFA8C7FA).copy(alpha = curAlpha)
+            focusFaceEyeColor.copy(alpha = curAlpha)
         } else {
-            Color(0xFFF5F8FF).copy(alpha = curAlpha)
+            focusNormalColor.copy(alpha = curAlpha)
         }
         val shadowColor = Color.Black.copy(alpha = curAlpha * 0.42f)
 

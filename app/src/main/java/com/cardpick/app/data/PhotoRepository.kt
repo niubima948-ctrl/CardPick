@@ -146,24 +146,6 @@ data class DeleteResult(
     val skippedProtectedPhotos: Int = 0
 )
 
-data class XmpSyncResult(
-    val succeededKeys: Set<String>,
-    val failedCount: Int
-) {
-    val okCount: Int get() = succeededKeys.size
-}
-
-data class SystemPendingXmpFlushResult(
-    val succeededKeys: Set<String>,
-    val updatedXmpFiles: Map<String, RelatedFile>,
-    val failedCount: Int
-)
-
-data class DirectCommitResult(
-    val xmpResult: XmpSyncResult,
-    val deleteResult: DeleteResult
-)
-
 class PhotoRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("cardpick_prefs", Context.MODE_PRIVATE)
@@ -171,14 +153,17 @@ class PhotoRepository(private val context: Context) {
 
     @Volatile
     private var pendingHandoffAnchor: UsbDirectHandoffAnchor? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun postProgress(onProgress: (Int, Int) -> Unit, done: Int, total: Int) {
-        mainHandler.post { onProgress(done, total) }
+        Handler(Looper.getMainLooper()).post { onProgress(done, total) }
     }
 
     fun saveLocalEvaluationImmediate(photoKey: String, eval: PhotoEvaluation) {
         xmpStore.saveLocalEvaluation(photoKey, eval)
+    }
+
+    fun clearLegacyPendingCardSync() {
+        xmpStore.clearLegacyPendingCardSync()
     }
 
     companion object {
@@ -390,22 +375,10 @@ class PhotoRepository(private val context: Context) {
         return null
     }
 
-    fun getPendingCardSyncKeys(): Set<String> = xmpStore.getPendingCardSyncKeys()
-
-    fun markPendingCardSync(photoKey: String, volumeId: String? = null) =
-        xmpStore.markPendingCardSync(photoKey, volumeId)
-
-    fun clearPendingCardSync(photoKeys: Collection<String>, volumeId: String? = null) =
-        xmpStore.clearPendingCardSync(photoKeys, volumeId)
-
     private fun resolveInitialEvaluation(
         key: String,
-        related: List<RelatedFile>,
-        pendingSyncKeys: Set<String>
+        related: List<RelatedFile>
     ): PhotoEvaluation {
-        if (key in pendingSyncKeys) {
-            return xmpStore.getLocalEvaluation(key) ?: PhotoEvaluation()
-        }
         val xmpFile = related.firstOrNull { it.name.lowercase().endsWith(".xmp") }
         if (xmpFile != null) {
             val parsed = xmpStore.readEvaluationFromXmp(xmpFile.uri)
@@ -418,7 +391,6 @@ class PhotoRepository(private val context: Context) {
         OtgThumbnailLoader.withHighPriorityOtg {
             val fs = session.fileSystem
             val importedKeys = syncImportedKeysWithGallery()
-            val pendingSyncKeys = xmpStore.getPendingCardSyncKeysForVolume(session.volumeId)
             val found = mutableListOf<SdPhoto>()
             session.nodesByRelPath.clear()
 
@@ -499,17 +471,9 @@ class PhotoRepository(private val context: Context) {
                     val stemLower = extractBaseStemLower(name)
                     val related = relatedByStem[stemLower].orEmpty()
                     val key = "${name}|${size}"
-                    // Prefer local CardPick rating if pending sync or already rated in read-only direct mode;
-                    // otherwise parse any existing Lightroom/Bridge .xmp on the card directly over USB!
-                    val eval = if (key in pendingSyncKeys) {
-                        xmpStore.getLocalEvaluation(key) ?: PhotoEvaluation()
-                    } else {
-                        val localEval = xmpStore.getLocalEvaluation(key)
-                        localEval ?: run {
-                            val xmpFile = related.firstOrNull { it.name.lowercase().endsWith(".xmp") }
-                            if (xmpFile != null) xmpStore.readEvaluationFromXmp(xmpFile.uri) else null
-                        } ?: PhotoEvaluation()
-                    }
+                    // Prefer existing Lightroom/Bridge .xmp on the card directly over USB;
+                    // fall back to local CardPick evaluation cache when no .xmp exists.
+                    val eval = resolveInitialEvaluation(key, related)
 
                     found.add(
                         SdPhoto(
@@ -586,8 +550,7 @@ class PhotoRepository(private val context: Context) {
      */
     suspend fun writeDirectXmpBatch(
         items: List<Pair<SdPhoto, PhotoEvaluation>>,
-        session: UsbDirectSession,
-        shouldClearPendingSync: (String) -> Boolean = { true }
+        session: UsbDirectSession
     ): Map<String, XmpWriteResult> = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext emptyMap()
         val resolved = LinkedHashMap<String, Triple<SdPhoto, PhotoEvaluation, String>>()
@@ -606,7 +569,6 @@ class PhotoRepository(private val context: Context) {
         }
         if (resolved.isEmpty()) return@withContext results
 
-        val succeededKeys = mutableListOf<String>()
         try {
             UsbDirectWriteEngine.withWriteTransaction(
                 session = session,
@@ -619,7 +581,6 @@ class PhotoRepository(private val context: Context) {
                     val targetPath = "/$xmpRelPath"
                     val existsOnCard = vol.exists(targetPath)
                     if (!existsOnCard && eval.rating == 0 && eval.flag == PhotoFlag.NONE) {
-                        succeededKeys.add(key)
                         results[key] = XmpWriteResult(success = true, xmpFile = null)
                     } else {
                         val existingXml = if (existsOnCard) {
@@ -630,7 +591,6 @@ class PhotoRepository(private val context: Context) {
                         val newXml = xmpStore.buildUpdatedXmpXml(existingXml, eval)
                         val xmlBytes = newXml.toByteArray(Charsets.UTF_8)
                         FatFsAtomicOperations.atomicWriteFile(vol, targetPath, xmlBytes, recoverParentFirst = false)
-                        succeededKeys.add(key)
                         results[key] = XmpWriteResult(
                             success = true,
                             xmpFile = RelatedFile(
@@ -643,12 +603,6 @@ class PhotoRepository(private val context: Context) {
                     }
                 }
                 vol.sync()
-            }
-            if (succeededKeys.isNotEmpty()) {
-                val clearable = succeededKeys.filter(shouldClearPendingSync)
-                if (clearable.isNotEmpty()) {
-                    xmpStore.clearPendingCardSync(clearable, volumeId = session.volumeId)
-                }
             }
         } catch (wp: UsbWriteProtectedException) {
             val err = wp.message ?: "SD 卡已开启写保护"
@@ -665,477 +619,21 @@ class PhotoRepository(private val context: Context) {
         results
     }
 
-    suspend fun syncRatingsToCardViaHandoff(
-        photos: List<SdPhoto>,
-        extraSyncKeys: Set<String> = emptySet(),
-        writeMode: UsbDirectWriteMode = UsbDirectWriteMode.HANDOFF_ONLY,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
-    ): XmpSyncResult = withContext(Dispatchers.IO) {
-        val rated = photos.filter { it.rating > 0 || it.flag != PhotoFlag.NONE || it.key in extraSyncKeys }
-        if (rated.isEmpty()) return@withContext XmpSyncResult(emptySet(), 0)
-
-        val targetVolumeId = resolveVolumeIdForPhotos(rated)
-        val succeededKeys = mutableSetOf<String>()
-        var failCount = 0
-
-        OtgThumbnailLoader.withHighPriorityOtg {
-            val wasDirect = rated.any { UsbDirectDriveManager.isDirectUri(it.uri) }
-            if (!wasDirect) {
-                rated.forEachIndexed { idx, p ->
-                    val res = xmpStore.writeEvaluationToXmp(p, PhotoEvaluation(p.rating, p.flag))
-                    if (res.success) succeededKeys.add(p.key) else failCount++
-                    withContext(Dispatchers.Main) { onProgress(idx + 1, rated.size) }
-                }
-                return@withHighPriorityOtg
-            }
-
-            val activeSession = UsbDirectDriveManager.getActiveSession()
-            if (UsbDirectWriteEngine.shouldUseDirectWrite(activeSession, writeMode)) {
-                val xmpDirtyDirs = LinkedHashSet<String>()
-                for (p in rated) {
-                    resolveDirectXmpRelPath(p)?.let { xmpDirtyDirs.add(it.substringBeforeLast('/', "")) }
-                }
-                try {
-                    UsbDirectWriteEngine.withWriteTransaction(
-                        session = activeSession!!,
-                        tag = "xmp-batch",
-                        runStandardRecovery = true,
-                        acquireOtgPermit = false,
-                        dirtyParentDirs = xmpDirtyDirs.takeIf { it.isNotEmpty() }
-                    ) { vol ->
-                        rated.forEachIndexed { idx, photo ->
-                            val xmpRel = resolveDirectXmpRelPath(photo)
-                            if (xmpRel == null) {
-                                failCount++
-                            } else {
-                                val targetPath = "/$xmpRel"
-                                val existsOnCard = vol.exists(targetPath)
-                                if (!existsOnCard && photo.rating == 0 && photo.flag == PhotoFlag.NONE) {
-                                    succeededKeys.add(photo.key)
-                                } else {
-                                    val existingXml = if (existsOnCard) {
-                                        runCatching { String(vol.readBytes(targetPath, 512 * 1024), Charsets.UTF_8) }.getOrNull()
-                                    } else null
-                                    val xmlBytes = xmpStore.buildUpdatedXmpXml(
-                                        existingXml,
-                                        PhotoEvaluation(photo.rating, photo.flag)
-                                    ).toByteArray(Charsets.UTF_8)
-                                    FatFsAtomicOperations.atomicWriteFile(vol, targetPath, xmlBytes, recoverParentFirst = false)
-                                    succeededKeys.add(photo.key)
-                                }
-                            }
-                            postProgress(onProgress, idx + 1, rated.size)
-                        }
-                    }
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    failCount = (rated.size - succeededKeys.size).coerceAtLeast(1)
-                }
-                return@withHighPriorityOtg
-            }
-
-            val card = try {
-                handoffToSystemMountForWrite()
-            } catch (t: Throwable) {
-                withContext(NonCancellable) { reclaimDirectAfterWrite() }
-                throw t
-            }
-            try {
-                if (card == null) {
-                    failCount = rated.size
-                } else {
-                    rated.forEachIndexed { idx, photo ->
-                        val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                        if (relPath == null) {
-                            failCount++
-                        } else {
-                            val jpgFile = File(card.rootDir, relPath)
-                            val existingXmpRel = photo.relatedFiles
-                                .firstOrNull { it.name.lowercase().endsWith(".xmp") }
-                                ?.let { UsbDirectDriveManager.extractRelativePath(it.uri) }
-                            val existingXmpFile = existingXmpRel?.let { File(card.rootDir, it) }
-                            val res = xmpStore.writeEvaluationToXmpFile(
-                                jpgFile = jpgFile,
-                                existingXmpFile = existingXmpFile,
-                                eval = PhotoEvaluation(photo.rating, photo.flag)
-                            )
-                            if (res.success) succeededKeys.add(photo.key) else failCount++
-                        }
-                        withContext(Dispatchers.Main) { onProgress(idx + 1, rated.size) }
-                    }
-                }
-            } finally {
-                withContext(NonCancellable) { reclaimDirectAfterWrite() }
-            }
-        }
-        if (succeededKeys.isNotEmpty()) {
-            xmpStore.clearPendingCardSync(succeededKeys, volumeId = targetVolumeId ?: resolveVolumeIdForPhotos(rated))
-        }
-        XmpSyncResult(succeededKeys = succeededKeys, failedCount = failCount)
-    }
-
     /**
-     * Flushes any pending direct-mode XMP evaluations directly over system file:// mount
-     * with zero handoff overhead (called automatically when switching from direct mode to system mount).
+     * Writes a micro-batch of `.xmp` evaluations in System Mount mode (`file://` or SAF)
+     * inside a single high-priority OTG slot to avoid redundant IPC churn.
      */
-    suspend fun flushPendingXmpInSystemMode(
-        photos: List<SdPhoto>,
-        pendingKeys: Set<String>
-    ): SystemPendingXmpFlushResult = withContext(Dispatchers.IO) {
-        val targets = photos.filter { it.key in pendingKeys && !UsbDirectDriveManager.isDirectUri(it.uri) }
-        if (targets.isEmpty()) return@withContext SystemPendingXmpFlushResult(emptySet(), emptyMap(), 0)
-
-        val succeeded = mutableSetOf<String>()
-        val updatedXmp = mutableMapOf<String, RelatedFile>()
-        var failed = 0
-
+    suspend fun writeSystemXmpBatch(
+        items: List<Pair<SdPhoto, PhotoEvaluation>>
+    ): Map<String, XmpWriteResult> = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext emptyMap()
+        val results = LinkedHashMap<String, XmpWriteResult>(items.size)
         OtgThumbnailLoader.withHighPriorityOtg {
-            for (photo in targets) {
-                val res = xmpStore.writeEvaluationToXmp(photo, PhotoEvaluation(photo.rating, photo.flag))
-                if (res.success) {
-                    succeeded.add(photo.key)
-                    res.xmpFile?.let { updatedXmp[photo.key] = it }
-                } else {
-                    failed++
-                }
+            for ((photo, eval) in items) {
+                results[photo.key] = xmpStore.writeEvaluationToXmp(photo, eval)
             }
         }
-        if (succeeded.isNotEmpty()) {
-            xmpStore.clearPendingCardSync(succeeded, volumeId = resolveVolumeIdForPhotos(targets))
-        }
-        SystemPendingXmpFlushResult(
-            succeededKeys = succeeded,
-            updatedXmpFiles = updatedXmp,
-            failedCount = failed
-        )
-    }
-
-    /**
-     * Unified USB Direct-Drive commit: performs a SINGLE [handoffToSystemMountForWrite] to write
-     * all pending `.xmp` sidecars first and then delete all staged photos (plus optional RAW/crop/sidecar
-     * companions), reclaiming USB Direct-Drive immediately in `finally`.
-     */
-    suspend fun commitPendingChangesViaHandoff(
-        xmpPhotos: List<SdPhoto>,
-        deletePhotos: List<SdPhoto>,
-        deleteRelated: Boolean = true,
-        writeMode: UsbDirectWriteMode = UsbDirectWriteMode.HANDOFF_ONLY,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
-    ): DirectCommitResult = withContext(Dispatchers.IO) {
-        val deleteKeySet = deletePhotos.mapTo(HashSet(deletePhotos.size)) { it.key }
-        val effectiveXmpPhotos = xmpPhotos.filterNot { it.key in deleteKeySet }
-        val totalOps = effectiveXmpPhotos.size + deletePhotos.size
-        if (totalOps == 0) {
-            return@withContext DirectCommitResult(
-                xmpResult = XmpSyncResult(emptySet(), 0),
-                deleteResult = DeleteResult(0, 0, 0, 0, 0, 0L, emptySet())
-            )
-        }
-
-        val targetVolumeId = resolveVolumeIdForPhotos(effectiveXmpPhotos.ifEmpty { deletePhotos })
-        val xmpSucceededKeys = mutableSetOf<String>()
-        var xmpFailCount = 0
-
-        var deletedPhotos = 0
-        var deletedRawFiles = 0
-        var deletedSidecarFiles = 0
-        var deletedCropFiles = 0
-        var failedPhotos = 0
-        var skippedProtectedPhotos = 0
-        var freedBytes = 0L
-        val deletedKeys = mutableSetOf<String>()
-        val keysToUnmark = mutableSetOf<String>()
-        var doneOps = 0
-
-        OtgThumbnailLoader.withHighPriorityOtg {
-            val isDirect = effectiveXmpPhotos.any { UsbDirectDriveManager.isDirectUri(it.uri) } ||
-                deletePhotos.any { UsbDirectDriveManager.isDirectUri(it.uri) }
-
-            if (!isDirect) {
-                for (p in effectiveXmpPhotos) {
-                    val res = xmpStore.writeEvaluationToXmp(p, PhotoEvaluation(p.rating, p.flag))
-                    if (res.success) xmpSucceededKeys.add(p.key) else xmpFailCount++
-                    doneOps++
-                    withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                }
-                for (photo in deletePhotos) {
-                    if (isPhotoWriteProtectedOnOs(photo, deleteRelated)) {
-                        skippedProtectedPhotos++
-                        doneOps++
-                        withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                        continue
-                    }
-                    val jpgDeleted = deleteSingleUri(photo.uri)
-                    if (jpgDeleted) {
-                        deletedPhotos++
-                        freedBytes += photo.sizeBytes
-                        deletedKeys.add(photo.key)
-                        keysToUnmark.add(photo.key)
-                        if (deleteRelated) {
-                            for (related in photo.relatedFiles) {
-                                if (!isUriWriteProtectedOnOs(related.uri) && deleteSingleUri(related.uri)) {
-                                    freedBytes += related.sizeBytes
-                                    if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
-                                }
-                            }
-                            photo.croppedVariant?.let { crop ->
-                                if (!isUriWriteProtectedOnOs(crop.uri) && deleteSingleUri(crop.uri)) {
-                                    freedBytes += crop.sizeBytes
-                                    deletedCropFiles++
-                                    keysToUnmark.add(crop.importedKey)
-                                    OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
-                                }
-                            }
-                        }
-                        OtgThumbnailLoader.evictPhotoCache(context, photo)
-                    } else {
-                        failedPhotos++
-                    }
-                    doneOps++
-                    withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                }
-                return@withHighPriorityOtg
-            }
-
-            val activeSession = UsbDirectDriveManager.getActiveSession()
-            if (UsbDirectWriteEngine.shouldUseDirectWrite(activeSession, writeMode)) {
-                val commitDirtyDirs = LinkedHashSet<String>()
-                for (p in effectiveXmpPhotos) {
-                    resolveDirectXmpRelPath(p)?.let { commitDirtyDirs.add(it.substringBeforeLast('/', "")) }
-                }
-                for (p in deletePhotos) {
-                    UsbDirectDriveManager.extractRelativePath(p.uri)?.let {
-                        commitDirtyDirs.add(it.substringBeforeLast('/', ""))
-                    }
-                    if (deleteRelated) {
-                        for (r in p.relatedFiles) {
-                            UsbDirectDriveManager.extractRelativePath(r.uri)?.let {
-                                commitDirtyDirs.add(it.substringBeforeLast('/', ""))
-                            }
-                        }
-                        p.croppedVariant?.let { c ->
-                            UsbDirectDriveManager.extractRelativePath(c.uri)?.let {
-                                commitDirtyDirs.add(it.substringBeforeLast('/', ""))
-                            }
-                        }
-                    }
-                }
-                try {
-                    UsbDirectWriteEngine.withWriteTransaction(
-                        session = activeSession!!,
-                        tag = "commit-direct",
-                        runStandardRecovery = true,
-                        acquireOtgPermit = false,
-                        dirtyParentDirs = commitDirtyDirs.takeIf { it.isNotEmpty() }
-                    ) { vol ->
-                        for (photo in effectiveXmpPhotos) {
-                            val xmpRel = resolveDirectXmpRelPath(photo)
-                            if (xmpRel == null) {
-                                xmpFailCount++
-                            } else {
-                                val targetPath = "/$xmpRel"
-                                val existsOnCard = vol.exists(targetPath)
-                                if (!existsOnCard && photo.rating == 0 && photo.flag == PhotoFlag.NONE) {
-                                    xmpSucceededKeys.add(photo.key)
-                                } else {
-                                    val existingXml = if (existsOnCard) {
-                                        runCatching { String(vol.readBytes(targetPath, 512 * 1024), Charsets.UTF_8) }.getOrNull()
-                                    } else null
-                                    val xmlBytes = xmpStore.buildUpdatedXmpXml(
-                                        existingXml,
-                                        PhotoEvaluation(photo.rating, photo.flag)
-                                    ).toByteArray(Charsets.UTF_8)
-                                    FatFsAtomicOperations.atomicWriteFile(vol, targetPath, xmlBytes, recoverParentFirst = false)
-                                    xmpSucceededKeys.add(photo.key)
-                                }
-                            }
-                            doneOps++
-                            postProgress(onProgress, doneOps, totalOps)
-                        }
-
-                        for (photo in deletePhotos) {
-                            val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                            if (relPath != null) {
-                                val jpgTarget = "/$relPath"
-                                val jpgProtected = vol.stat(jpgTarget)?.isReadOnly == true
-                                val rawProtected = if (deleteRelated) {
-                                    photo.relatedFiles.any { r ->
-                                        r.isRaw && UsbDirectDriveManager.extractRelativePath(r.uri)
-                                            ?.let { vol.stat("/$it")?.isReadOnly } == true
-                                    }
-                                } else {
-                                    false
-                                }
-                                if (jpgProtected || rawProtected) {
-                                    skippedProtectedPhotos++
-                                } else {
-                                    val jpgRemoved = vol.unlinkIfExists(jpgTarget)
-                                    if (jpgRemoved) {
-                                        deletedPhotos++
-                                        freedBytes += photo.sizeBytes
-                                        deletedKeys.add(photo.key)
-                                        keysToUnmark.add(photo.key)
-                                        if (deleteRelated) {
-                                            for (related in photo.relatedFiles) {
-                                                val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
-                                                if (relSub != null) {
-                                                    val removedSub = runCatching {
-                                                        vol.unlinkIfExists("/$relSub")
-                                                    }.getOrDefault(false)
-                                                    if (removedSub) {
-                                                        freedBytes += related.sizeBytes
-                                                        if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
-                                                    }
-                                                }
-                                            }
-                                            photo.croppedVariant?.let { crop ->
-                                                val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
-                                                if (cropRel != null) {
-                                                    val removedCrop = runCatching {
-                                                        vol.unlinkIfExists("/$cropRel")
-                                                    }.getOrDefault(false)
-                                                    if (removedCrop) {
-                                                        freedBytes += crop.sizeBytes
-                                                        deletedCropFiles++
-                                                        keysToUnmark.add(crop.importedKey)
-                                                        OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        OtgThumbnailLoader.evictPhotoCache(context, photo)
-                                    } else {
-                                        failedPhotos++
-                                    }
-                                }
-                            } else {
-                                failedPhotos++
-                            }
-                            doneOps++
-                            postProgress(onProgress, doneOps, totalOps)
-                        }
-                        vol.sync()
-                    }
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    xmpFailCount = (effectiveXmpPhotos.size - xmpSucceededKeys.size).coerceAtLeast(xmpFailCount)
-                    failedPhotos = (deletePhotos.size - deletedPhotos - skippedProtectedPhotos).coerceAtLeast(failedPhotos)
-                }
-                return@withHighPriorityOtg
-            }
-
-            try {
-                val card = handoffToSystemMountForWrite()
-                if (card == null) {
-                    xmpFailCount = effectiveXmpPhotos.size
-                    failedPhotos = deletePhotos.size
-                } else {
-                    // 1. Write all pending .xmp sidecars first
-                    for (photo in effectiveXmpPhotos) {
-                        val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                        if (relPath == null) {
-                            xmpFailCount++
-                        } else {
-                            val jpgFile = File(card.rootDir, relPath)
-                            val existingXmpRel = photo.relatedFiles
-                                .firstOrNull { it.name.lowercase().endsWith(".xmp") }
-                                ?.let { UsbDirectDriveManager.extractRelativePath(it.uri) }
-                            val existingXmpFile = existingXmpRel?.let { File(card.rootDir, it) }
-                            val res = xmpStore.writeEvaluationToXmpFile(
-                                jpgFile = jpgFile,
-                                existingXmpFile = existingXmpFile,
-                                eval = PhotoEvaluation(photo.rating, photo.flag)
-                            )
-                            if (res.success) xmpSucceededKeys.add(photo.key) else xmpFailCount++
-                        }
-                        doneOps++
-                        withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                    }
-
-                    // 2. Delete all staged photos + companions in the same mount window
-                    for (photo in deletePhotos) {
-                        val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                        val jpgFile = relPath?.let { File(card.rootDir, it) }
-                        val dirWritable = jpgFile?.parentFile?.canWrite() ?: card.rootDir.canWrite()
-                        val jpgReadOnly = dirWritable && jpgFile != null && jpgFile.exists() && !jpgFile.canWrite()
-                        val rawReadOnly = dirWritable && deleteRelated && photo.relatedFiles.any { r ->
-                            if (!r.isRaw) return@any false
-                            val rf = UsbDirectDriveManager.extractRelativePath(r.uri)?.let { File(card.rootDir, it) }
-                            rf != null && rf.exists() && !rf.canWrite()
-                        }
-                        if (jpgReadOnly || rawReadOnly) {
-                            skippedProtectedPhotos++
-                            doneOps++
-                            withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                            continue
-                        }
-                        val jpgDeleted = jpgFile != null && (!jpgFile.exists() || jpgFile.delete())
-                        if (jpgDeleted) {
-                            deletedPhotos++
-                            freedBytes += photo.sizeBytes
-                            deletedKeys.add(photo.key)
-                            keysToUnmark.add(photo.key)
-                            if (deleteRelated) {
-                                for (related in photo.relatedFiles) {
-                                    val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
-                                    val relFile = relSub?.let { File(card.rootDir, it) }
-                                    if (relFile != null && !isFileWriteProtectedForDeletion(relFile) && (!relFile.exists() || relFile.delete())) {
-                                        freedBytes += related.sizeBytes
-                                        if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
-                                    }
-                                }
-                                photo.croppedVariant?.let { crop ->
-                                    val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
-                                    val cropFile = cropRel?.let { File(card.rootDir, it) }
-                                    if (cropFile != null && !isFileWriteProtectedForDeletion(cropFile) && (!cropFile.exists() || cropFile.delete())) {
-                                        freedBytes += crop.sizeBytes
-                                        deletedCropFiles++
-                                        keysToUnmark.add(crop.importedKey)
-                                        OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
-                                    }
-                                }
-                            }
-                            OtgThumbnailLoader.evictPhotoCache(context, photo)
-                        } else {
-                            failedPhotos++
-                        }
-                        doneOps++
-                        withContext(Dispatchers.Main) { onProgress(doneOps, totalOps) }
-                    }
-                }
-            } finally {
-                withContext(NonCancellable) { reclaimDirectAfterWrite() }
-            }
-        }
-
-        if (xmpSucceededKeys.isNotEmpty()) {
-            xmpStore.clearPendingCardSync(
-                xmpSucceededKeys,
-                volumeId = targetVolumeId ?: resolveVolumeIdForPhotos(effectiveXmpPhotos)
-            )
-        }
-        if (deletedKeys.isNotEmpty()) {
-            unmarkImported(keysToUnmark)
-            xmpStore.removeLocalEvaluations(deletedKeys)
-            xmpStore.clearPendingCardSync(
-                deletedKeys,
-                volumeId = targetVolumeId ?: resolveVolumeIdForPhotos(deletePhotos)
-            )
-        }
-
-        DirectCommitResult(
-            xmpResult = XmpSyncResult(succeededKeys = xmpSucceededKeys, failedCount = xmpFailCount),
-            deleteResult = DeleteResult(
-                deletedPhotos = deletedPhotos,
-                deletedRawFiles = deletedRawFiles,
-                deletedSidecarFiles = deletedSidecarFiles,
-                deletedCropFiles = deletedCropFiles,
-                failedPhotos = failedPhotos,
-                freedBytes = freedBytes,
-                deletedKeys = deletedKeys,
-                skippedProtectedPhotos = skippedProtectedPhotos
-            )
-        )
+        results
     }
 
     internal suspend fun handoffToSystemMountForWrite(): DetectedCard? {
@@ -1260,9 +758,6 @@ class PhotoRepository(private val context: Context) {
 
             val importedKeys = syncImportedKeysWithGallery()
             val volumeRoot = A7cPluginProtocol.resolveFileVolumeRoot(scanDir)
-            val pendingSyncKeys = xmpStore.getPendingCardSyncKeysForVolume(
-                extractVolumeIdFromMountPath(volumeRoot.absolutePath)
-            )
             val found = mutableListOf<SdPhoto>()
             val cropDir = volumeRoot.listFiles()?.firstOrNull {
                 it.isDirectory && it.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)
@@ -1324,7 +819,7 @@ class PhotoRepository(private val context: Context) {
                     val stemLower = extractBaseStemLower(name)
                     val related = relatedByStem[stemLower].orEmpty()
                     val key = "${name}|${size}"
-                    val eval = resolveInitialEvaluation(key, related, pendingSyncKeys)
+                    val eval = resolveInitialEvaluation(key, related)
                     found.add(
                         SdPhoto(
                             uri = Uri.fromFile(jpg),
@@ -1362,9 +857,6 @@ class PhotoRepository(private val context: Context) {
 
             val importedKeys = syncImportedKeysWithGallery()
             val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-            val pendingSyncKeys = xmpStore.getPendingCardSyncKeysForVolume(
-                extractVolumeIdFromSafDocId(rootDocId)
-            )
             val found = mutableListOf<SdPhoto>()
             val rootChildrenFast = if (rootDocId != null) querySafChildrenFast(treeUri, rootDocId) else null
 
@@ -1436,7 +928,7 @@ class PhotoRepository(private val context: Context) {
                         val stemLower = extractBaseStemLower(entry.name)
                         val related = relatedByStem[stemLower].orEmpty()
                         val key = "${entry.name}|${entry.sizeBytes}"
-                        val eval = resolveInitialEvaluation(key, related, pendingSyncKeys)
+                        val eval = resolveInitialEvaluation(key, related)
                         found.add(
                             SdPhoto(
                                 uri = entry.uri,
@@ -1532,7 +1024,7 @@ class PhotoRepository(private val context: Context) {
                     val stemLower = extractBaseStemLower(name)
                     val related = relatedByStem[stemLower].orEmpty()
                     val key = "${name}|${size}"
-                    val eval = resolveInitialEvaluation(key, related, pendingSyncKeys)
+                    val eval = resolveInitialEvaluation(key, related)
                     found.add(
                         SdPhoto(
                             uri = doc.uri,
@@ -1787,10 +1279,8 @@ class PhotoRepository(private val context: Context) {
     suspend fun deletePhotosFromCard(
         photos: List<SdPhoto>,
         deleteRelatedFiles: Boolean = true,
-        writeMode: UsbDirectWriteMode = UsbDirectWriteMode.HANDOFF_ONLY,
         onProgress: (completed: Int, total: Int) -> Unit
     ): DeleteResult = withContext(Dispatchers.IO) {
-        val targetVolumeId = resolveVolumeIdForPhotos(photos)
         var deletedPhotos = 0
         var deletedRawFiles = 0
         var deletedSidecarFiles = 0
@@ -1805,160 +1295,100 @@ class PhotoRepository(private val context: Context) {
             val isDirectMode = photos.any { UsbDirectDriveManager.isDirectUri(it.uri) }
             if (isDirectMode) {
                 val activeSession = UsbDirectDriveManager.getActiveSession()
-                if (UsbDirectWriteEngine.shouldUseDirectWrite(activeSession, writeMode)) {
-                    val deleteDirtyDirs = LinkedHashSet<String>()
-                    for (p in photos) {
-                        UsbDirectDriveManager.extractRelativePath(p.uri)?.let {
-                            deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
-                        }
-                        if (deleteRelatedFiles) {
-                            for (r in p.relatedFiles) {
-                                UsbDirectDriveManager.extractRelativePath(r.uri)?.let {
-                                    deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
-                                }
+                if (!UsbDirectWriteEngine.shouldUseDirectWrite(activeSession, UsbDirectWriteMode.ALL_VERIFIED)) {
+                    failedPhotos = photos.size
+                    return@withHighPriorityOtg
+                }
+                val deleteDirtyDirs = LinkedHashSet<String>()
+                for (p in photos) {
+                    UsbDirectDriveManager.extractRelativePath(p.uri)?.let {
+                        deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
+                    }
+                    if (deleteRelatedFiles) {
+                        for (r in p.relatedFiles) {
+                            UsbDirectDriveManager.extractRelativePath(r.uri)?.let {
+                                deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
                             }
-                            p.croppedVariant?.let { c ->
-                                UsbDirectDriveManager.extractRelativePath(c.uri)?.let {
-                                    deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
-                                }
+                        }
+                        p.croppedVariant?.let { c ->
+                            UsbDirectDriveManager.extractRelativePath(c.uri)?.let {
+                                deleteDirtyDirs.add(it.substringBeforeLast('/', ""))
                             }
                         }
                     }
-                    try {
-                        UsbDirectWriteEngine.withWriteTransaction(
-                            session = activeSession!!,
-                            tag = "delete-direct",
-                            acquireOtgPermit = false,
-                            dirtyParentDirs = deleteDirtyDirs.takeIf { it.isNotEmpty() }
-                        ) { vol ->
-                            photos.forEachIndexed { index, photo ->
-                                val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                                if (relPath != null) {
-                                    val jpgTarget = "/$relPath"
-                                    val jpgProtected = vol.stat(jpgTarget)?.isReadOnly == true
-                                    val rawProtected = if (deleteRelatedFiles) {
-                                        photo.relatedFiles.any { r ->
-                                            r.isRaw && UsbDirectDriveManager.extractRelativePath(r.uri)
-                                                ?.let { vol.stat("/$it")?.isReadOnly } == true
-                                        }
-                                    } else {
-                                        false
+                }
+                try {
+                    UsbDirectWriteEngine.withWriteTransaction(
+                        session = activeSession!!,
+                        tag = "delete-direct",
+                        acquireOtgPermit = false,
+                        dirtyParentDirs = deleteDirtyDirs.takeIf { it.isNotEmpty() }
+                    ) { vol ->
+                        photos.forEachIndexed { index, photo ->
+                            val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
+                            if (relPath != null) {
+                                val jpgTarget = "/$relPath"
+                                val jpgProtected = vol.stat(jpgTarget)?.isReadOnly == true
+                                val rawProtected = if (deleteRelatedFiles) {
+                                    photo.relatedFiles.any { r ->
+                                        r.isRaw && UsbDirectDriveManager.extractRelativePath(r.uri)
+                                            ?.let { vol.stat("/$it")?.isReadOnly } == true
                                     }
-                                    if (jpgProtected || rawProtected) {
-                                        skippedProtectedPhotos++
-                                    } else {
-                                        val jpgRemoved = vol.unlinkIfExists(jpgTarget)
-                                        if (jpgRemoved) {
-                                            deletedPhotos++
-                                            freedBytes += photo.sizeBytes
-                                            deletedKeys.add(photo.key)
-                                            keysToUnmark.add(photo.key)
-                                            if (deleteRelatedFiles) {
-                                                for (related in photo.relatedFiles) {
-                                                    val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
-                                                    if (relSub != null) {
-                                                        val removedSub = runCatching {
-                                                            vol.unlinkIfExists("/$relSub")
-                                                        }.getOrDefault(false)
-                                                        if (removedSub) {
-                                                            freedBytes += related.sizeBytes
-                                                            if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
-                                                        }
-                                                    }
-                                                }
-                                                photo.croppedVariant?.let { crop ->
-                                                    val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
-                                                    if (cropRel != null) {
-                                                        val removedCrop = runCatching {
-                                                            vol.unlinkIfExists("/$cropRel")
-                                                        }.getOrDefault(false)
-                                                        if (removedCrop) {
-                                                            freedBytes += crop.sizeBytes
-                                                            deletedCropFiles++
-                                                            keysToUnmark.add(crop.importedKey)
-                                                            OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
-                                                        }
+                                } else {
+                                    false
+                                }
+                                if (jpgProtected || rawProtected) {
+                                    skippedProtectedPhotos++
+                                } else {
+                                    val jpgRemoved = vol.unlinkIfExists(jpgTarget)
+                                    if (jpgRemoved) {
+                                        deletedPhotos++
+                                        freedBytes += photo.sizeBytes
+                                        deletedKeys.add(photo.key)
+                                        keysToUnmark.add(photo.key)
+                                        if (deleteRelatedFiles) {
+                                            for (related in photo.relatedFiles) {
+                                                val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
+                                                if (relSub != null) {
+                                                    val removedSub = runCatching {
+                                                        vol.unlinkIfExists("/$relSub")
+                                                    }.getOrDefault(false)
+                                                    if (removedSub) {
+                                                        freedBytes += related.sizeBytes
+                                                        if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
                                                     }
                                                 }
                                             }
-                                            OtgThumbnailLoader.evictPhotoCache(context, photo)
-                                        } else {
-                                            failedPhotos++
+                                            photo.croppedVariant?.let { crop ->
+                                                val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
+                                                if (cropRel != null) {
+                                                    val removedCrop = runCatching {
+                                                        vol.unlinkIfExists("/$cropRel")
+                                                    }.getOrDefault(false)
+                                                    if (removedCrop) {
+                                                        freedBytes += crop.sizeBytes
+                                                        deletedCropFiles++
+                                                        keysToUnmark.add(crop.importedKey)
+                                                        OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
+                                                    }
+                                                }
+                                            }
                                         }
-                                    }
-                                } else {
-                                    failedPhotos++
-                                }
-                                postProgress(onProgress, index + 1, photos.size)
-                            }
-                            vol.sync()
-                        }
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        failedPhotos = (photos.size - deletedPhotos - skippedProtectedPhotos).coerceAtLeast(1)
-                    }
-                    return@withHighPriorityOtg
-                }
-
-                try {
-                    val card = handoffToSystemMountForWrite()
-                    if (card == null) {
-                        failedPhotos = photos.size
-                    } else {
-                        photos.forEachIndexed { index, photo ->
-                            val relPath = UsbDirectDriveManager.extractRelativePath(photo.uri)
-                            val jpgFile = relPath?.let { File(card.rootDir, it) }
-                            val dirWritable = jpgFile?.parentFile?.canWrite() ?: card.rootDir.canWrite()
-                            val jpgReadOnly = dirWritable && jpgFile != null && jpgFile.exists() && !jpgFile.canWrite()
-                            val rawReadOnly = dirWritable && deleteRelatedFiles && photo.relatedFiles.any { r ->
-                                if (!r.isRaw) return@any false
-                                val rf = UsbDirectDriveManager.extractRelativePath(r.uri)?.let { File(card.rootDir, it) }
-                                rf != null && rf.exists() && !rf.canWrite()
-                            }
-                            if (jpgReadOnly || rawReadOnly) {
-                                skippedProtectedPhotos++
-                                withContext(Dispatchers.Main) {
-                                    onProgress(index + 1, photos.size)
-                                }
-                                return@forEachIndexed
-                            }
-                            val jpgDeleted = jpgFile != null && (!jpgFile.exists() || jpgFile.delete())
-                            if (jpgDeleted) {
-                                deletedPhotos++
-                                freedBytes += photo.sizeBytes
-                                deletedKeys.add(photo.key)
-                                keysToUnmark.add(photo.key)
-                                if (deleteRelatedFiles) {
-                                    for (related in photo.relatedFiles) {
-                                        val relSub = UsbDirectDriveManager.extractRelativePath(related.uri)
-                                        val relFile = relSub?.let { File(card.rootDir, it) }
-                                        if (relFile != null && !isFileWriteProtectedForDeletion(relFile) && (!relFile.exists() || relFile.delete())) {
-                                            freedBytes += related.sizeBytes
-                                            if (related.isRaw) deletedRawFiles++ else deletedSidecarFiles++
-                                        }
-                                    }
-                                    photo.croppedVariant?.let { crop ->
-                                        val cropRel = UsbDirectDriveManager.extractRelativePath(crop.uri)
-                                        val cropFile = cropRel?.let { File(card.rootDir, it) }
-                                        if (cropFile != null && !isFileWriteProtectedForDeletion(cropFile) && (!cropFile.exists() || cropFile.delete())) {
-                                            freedBytes += crop.sizeBytes
-                                            deletedCropFiles++
-                                            keysToUnmark.add(crop.importedKey)
-                                            OtgThumbnailLoader.evictPhotoCache(context, photo.toCroppedDisplayPhoto())
-                                        }
+                                        OtgThumbnailLoader.evictPhotoCache(context, photo)
+                                    } else {
+                                        failedPhotos++
                                     }
                                 }
-                                OtgThumbnailLoader.evictPhotoCache(context, photo)
                             } else {
                                 failedPhotos++
                             }
-                            withContext(Dispatchers.Main) {
-                                onProgress(index + 1, photos.size)
-                            }
+                            postProgress(onProgress, index + 1, photos.size)
                         }
+                        vol.sync()
                     }
-                } finally {
-                    withContext(NonCancellable) { reclaimDirectAfterWrite() }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    failedPhotos = (photos.size - deletedPhotos - skippedProtectedPhotos).coerceAtLeast(1)
                 }
             } else {
                 photos.forEachIndexed { index, photo ->
@@ -2009,10 +1439,8 @@ class PhotoRepository(private val context: Context) {
         }
 
         if (deletedKeys.isNotEmpty()) {
-            val deleteVolId = targetVolumeId ?: resolveVolumeIdForPhotos(photos)
             unmarkImported(keysToUnmark)
             xmpStore.removeLocalEvaluations(deletedKeys)
-            xmpStore.clearPendingCardSync(deletedKeys, volumeId = deleteVolId)
         }
 
         DeleteResult(
@@ -2046,19 +1474,6 @@ class PhotoRepository(private val context: Context) {
             val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching false
             root.listFiles().any { it.isDirectory && it.name.equals("AVF_INFO", ignoreCase = true) }
         }.getOrDefault(false)
-    }
-
-    private fun resolveVolumeIdForPhotos(photos: List<SdPhoto>): String? {
-        val sample = photos.firstOrNull() ?: return null
-        if (UsbDirectDriveManager.isDirectUri(sample.uri)) {
-            return UsbDirectDriveManager.getActiveSession()?.volumeId
-        }
-        if (sample.uri.scheme == "file") {
-            return extractVolumeIdFromMountPath(sample.uri.path)
-        }
-        val docId = runCatching { DocumentsContract.getDocumentId(sample.uri) }.getOrNull()
-            ?: sample.parentDirUri?.let { runCatching { DocumentsContract.getTreeDocumentId(it) }.getOrNull() }
-        return extractVolumeIdFromSafDocId(docId)
     }
 
     private fun isPhotoWriteProtectedOnOs(photo: SdPhoto, deleteRelated: Boolean): Boolean {

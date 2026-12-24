@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -608,9 +609,10 @@ internal fun ShutterSoundStudioSheet(
                         }
 
                         if (currentAudio.wasSourceTruncatedForDecode) {
+                            val cardPickColors = LocalCardPickColors.current
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                color = cardPickColors.amber.container,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -621,13 +623,13 @@ internal fun ShutterSoundStudioSheet(
                                     Icon(
                                         imageVector = Icons.Rounded.WarningAmber,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        tint = cardPickColors.amber.onContainer,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Text(
                                         text = stringResource(R.string.sound_studio_truncated_10s_banner),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        color = cardPickColors.amber.onContainer
                                     )
                                 }
                             }
@@ -653,6 +655,7 @@ internal fun ShutterSoundStudioSheet(
 
             // Editing workbench (shown once audio is decoded)
             if (currentAudio != null) {
+                val cardPickColors = LocalCardPickColors.current
                 val totalMs = ceil(currentAudio.decodedDurationMs).toInt().coerceAtLeast(1)
                 val clampedRange = ShutterSoundStudioMath.clampTrimRangeMs(trimStartMs, trimEndMs, totalMs)
                 val spanMs = clampedRange.last - clampedRange.first
@@ -687,7 +690,7 @@ internal fun ShutterSoundStudioSheet(
                                 text = stringResource(R.string.sound_studio_limit_ref),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (exceedsCameraLimit) {
-                                    MaterialTheme.colorScheme.tertiary
+                                    cardPickColors.amber.accent
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
@@ -738,7 +741,7 @@ internal fun ShutterSoundStudioSheet(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (exceedsCameraLimit) {
-                                    MaterialTheme.colorScheme.tertiary
+                                    cardPickColors.amber.accent
                                 } else {
                                     MaterialTheme.colorScheme.primary
                                 }
@@ -757,7 +760,7 @@ internal fun ShutterSoundStudioSheet(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                                color = cardPickColors.amber.container,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -768,13 +771,13 @@ internal fun ShutterSoundStudioSheet(
                                     Icon(
                                         imageVector = Icons.Rounded.WarningAmber,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        tint = cardPickColors.amber.onContainer,
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
                                         text = stringResource(R.string.sound_studio_over_limit_warn),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        color = cardPickColors.amber.onContainer
                                     )
                                 }
                             }
@@ -833,16 +836,16 @@ internal fun ShutterSoundStudioSheet(
                         )
 
                         // Real-time encoding status capsule
+                        val encoded = encodeResult
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = if (encodeError != null) {
-                                MaterialTheme.colorScheme.errorContainer
-                            } else {
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                            color = when {
+                                encodeError != null -> MaterialTheme.colorScheme.errorContainer
+                                !isEncoding && encoded != null -> cardPickColors.emerald.container
+                                else -> MaterialTheme.colorScheme.surfaceContainerHigh
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            val encoded = encodeResult
                             if (isEncoding) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -857,7 +860,7 @@ internal fun ShutterSoundStudioSheet(
                                     Text(
                                         text = stringResource(R.string.sound_studio_encoding),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             } else if (encodeError != null) {
@@ -884,7 +887,7 @@ internal fun ShutterSoundStudioSheet(
                                         ),
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = cardPickColors.emerald.onContainer,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -892,15 +895,15 @@ internal fun ShutterSoundStudioSheet(
                                         if (encoded.paddedFor512Alignment) {
                                             StatusMiniBadge(
                                                 text = stringResource(R.string.sound_studio_badge_512_pad),
-                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                                containerColor = cardPickColors.slate.container,
+                                                contentColor = cardPickColors.slate.onContainer
                                             )
                                         }
                                         if (encoded.wasTruncated || effectiveSpanMs > ShutterSoundStudioMath.MAX_CAMERA_DURATION_MS) {
                                             StatusMiniBadge(
                                                 text = stringResource(R.string.sound_studio_badge_truncated),
-                                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                                                containerColor = cardPickColors.amber.container,
+                                                contentColor = cardPickColors.amber.onContainer
                                             )
                                         }
                                     }
@@ -938,6 +941,20 @@ internal fun ShutterSoundStudioSheet(
                         },
                         enabled = !isDecoding,
                         shape = CircleShape,
+                        colors = if (isPlayingOrig) {
+                            ButtonDefaults.outlinedButtonColors(
+                                containerColor = cardPickColors.emerald.container,
+                                contentColor = cardPickColors.emerald.onContainer
+                            )
+                        } else {
+                            ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isPlayingOrig) cardPickColors.emerald.accent else MaterialTheme.colorScheme.outlineVariant
+                        ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f)
                     ) {
@@ -978,6 +995,17 @@ internal fun ShutterSoundStudioSheet(
                         },
                         enabled = encodeResult != null && !isEncoding,
                         shape = CircleShape,
+                        colors = if (isPlayingBin) {
+                            ButtonDefaults.filledTonalButtonColors(
+                                containerColor = cardPickColors.emerald.container,
+                                contentColor = cardPickColors.emerald.onContainer
+                            )
+                        } else {
+                            ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f)
                     ) {
@@ -1060,7 +1088,7 @@ internal fun ShutterSoundStudioSheet(
                             color = if (fb.isError) {
                                 MaterialTheme.colorScheme.errorContainer
                             } else {
-                                MaterialTheme.colorScheme.primaryContainer
+                                cardPickColors.emerald.container
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -1079,7 +1107,7 @@ internal fun ShutterSoundStudioSheet(
                                     tint = if (fb.isError) {
                                         MaterialTheme.colorScheme.onErrorContainer
                                     } else {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                        cardPickColors.emerald.onContainer
                                     },
                                     modifier = Modifier.size(16.dp)
                                 )
@@ -1089,7 +1117,7 @@ internal fun ShutterSoundStudioSheet(
                                     color = if (fb.isError) {
                                         MaterialTheme.colorScheme.onErrorContainer
                                     } else {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                        cardPickColors.emerald.onContainer
                                     }
                                 )
                             }
@@ -1258,12 +1286,13 @@ private fun SoundWaveformCanvas(
     effectiveStartMs: Int,
     modifier: Modifier = Modifier
 ) {
+    val cardPickColors = LocalCardPickColors.current
     val activeColor = MaterialTheme.colorScheme.primary
     val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)
     val selectionBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
     val trimmedBg = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
-    val truncatedColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f)
-    val limitLineColor = MaterialTheme.colorScheme.tertiary
+    val truncatedColor = cardPickColors.amber.accent.copy(alpha = 0.70f)
+    val limitLineColor = cardPickColors.amber.accent
 
     Canvas(modifier = modifier) {
         val w = size.width

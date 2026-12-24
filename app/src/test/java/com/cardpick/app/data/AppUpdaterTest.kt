@@ -351,7 +351,7 @@ class AppUpdaterTest {
               "draft": false,
               "prerelease": false,
               "published_at": "2026-12-22T09:00:00Z",
-              "body": "Updates: 🚀📸✨ & \uD83C\uDF89\r\nPath: E:\\导片\\CardPick\\literal\\nkeep\r\nQuote: \"OK\" \/ \u4E2D\u6587\r\nSHA-256: $sampleSha",
+              "body": "Updates: 🚀📸✨ & \uD83C\uDF89\r\nPath: C:\\demo\\CardPick\\literal\\nkeep\r\nQuote: \"OK\" \/ \u4E2D\u6587\r\nSHA-256: $sampleSha",
               "assets": [
                 {
                   "name": "CardPick-v2.7.0.apk",
@@ -368,7 +368,7 @@ class AppUpdaterTest {
         assertEquals("CardPick 🚀 v2.7.0", release.title)
         assertTrue(release.body.contains("🚀📸✨ & 🎉"))
         assertTrue(release.body.contains("\r\n"))
-        assertTrue(release.body.contains("E:\\导片\\CardPick\\literal\\nkeep"))
+        assertTrue(release.body.contains("C:\\demo\\CardPick\\literal\\nkeep"))
         assertTrue(release.body.contains("Quote: \"OK\" / 中文"))
         assertEquals(sampleSha, release.bodySha256)
         assertEquals(

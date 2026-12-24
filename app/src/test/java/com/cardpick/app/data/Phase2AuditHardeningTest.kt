@@ -29,7 +29,7 @@ class Phase2AuditHardeningTest {
     }
 
     @Test
-    fun p2_3_atomicXmpWriteAndVolumeScopedPendingSyncKeys() {
+    fun p2_3_atomicXmpWrite() {
         val dir = Files.createTempDirectory("cardpick_p2_xmp").toFile()
         try {
             val target = File(dir, "DSC00001.xmp")
@@ -43,23 +43,6 @@ class Phase2AuditHardeningTest {
         } finally {
             dir.deleteRecursively()
         }
-
-        val k1 = formatScopedPendingSyncKey("DSC00001.JPG|12345", "1A2B-3C4D")
-        val k2 = formatScopedPendingSyncKey("DSC00001.JPG|12345", "9999-8888")
-        val legacy = "DSC00002.JPG|67890"
-        val persisted = setOf(k1, k2, legacy)
-        val scanned = setOf("DSC00001.JPG|12345", "DSC00002.JPG|67890")
-
-        // Card 1A2B-3C4D sees its own scoped key + legacy key
-        assertEquals(
-            setOf("DSC00001.JPG|12345", "DSC00002.JPG|67890"),
-            restoreUnsyncedKeys(persisted, scanned, volumeId = "1A2B-3C4D")
-        )
-        // Different card 7777-6666 must NOT match k1 or k2, only legacy unscoped
-        assertEquals(
-            setOf("DSC00002.JPG|67890"),
-            restoreUnsyncedKeys(persisted, scanned, volumeId = "7777-6666")
-        )
     }
 
     @Test

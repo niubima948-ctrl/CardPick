@@ -39,9 +39,7 @@
     <string name="topbar_plugins_title">A7C Plugins</string>
     <string name="topbar_count_usb_direct">USB Direct · %1$d</string>
     <string name="topbar_count_photos">%1$d photos</string>
-    <string name="topbar_writing">Writing…</string>
-    <string name="topbar_pending_write">Pending</string>
-    <string name="topbar_write_to_card_cd">Write to SD card</string>
+    <string name="topbar_writing">Writing — do not unplug</string>
 
     <!-- Main Culling Screen & Empty States -->
     <string name="scanning_sd_card">Scanning SD card…</string>
@@ -116,19 +114,7 @@
     <string name="delete_extra_raw">%1$d RAW</string>
     <string name="delete_extra_crop">%1$d crop</string>
     <string name="delete_extra_sidecar">%1$d sidecar</string>
-    <string name="delete_action_queue">Add to write queue</string>
-    <string name="delete_action_now">Delete now</string>
 
-    <string name="pending_dialog_title">Write to SD Card</string>
-    <string name="pending_dialog_subtitle">Briefly switches to system mount to write changes, then restores USB Direct automatically. Do not unplug the card.</string>
-    <string name="pending_dialog_xmp_item">Write %1$d ratings (.xmp)</string>
-    <string name="pending_dialog_delete_item">Permanently delete %1$d photos</string>
-    <string name="pending_dialog_delete_detail_with_extras">Includes %1$s · Frees %2$s · Cannot undo</string>
-    <string name="pending_dialog_delete_detail">Frees %1$s · Cannot undo</string>
-    <string name="pending_dialog_empty">No pending ratings or deletions.</string>
-    <string name="pending_dialog_stage_rejected">Add %1$d rejected photos to delete queue</string>
-    <string name="pending_dialog_confirm_delete">Write &amp; Delete</string>
-    <string name="pending_dialog_confirm_write">Write now</string>
 
     <!-- Full-Screen Preview -->
     <string name="hd_status_error">Failed to load original, tap to retry</string>
@@ -230,7 +216,6 @@
     <string name="exif_path">Path</string>
     <string name="exif_no_raw">No RAW</string>
     <string name="exif_has_xmp">XMP saved</string>
-    <string name="exif_pending_xmp">XMP pending</string>
     <string name="exif_no_xmp">No XMP</string>
     <string name="exif_section_location">Location</string>
     <string name="exif_altitude_suffix"> · Alt %1$dm</string>
@@ -348,7 +333,7 @@
 
     <string name="settings_section_connection">Connection &amp; Storage</string>
     <string name="settings_usb_direct_title">USB Direct</string>
-    <string name="settings_usb_direct_on_sub">Connected · Direct read active</string>
+    <string name="settings_usb_direct_on_sub">Connected · Direct read/write active</string>
     <string name="settings_usb_direct_waiting_sub">On · Waiting for reader or camera</string>
     <string name="settings_usb_direct_off_sub">Enable if system card reading drops or glitches</string>
     <string name="settings_otg_health_title">Card Stability Test</string>
@@ -357,9 +342,8 @@
     <string name="settings_photo_folder_current">Current: %1$s</string>
     <string name="settings_photo_folder_empty">Choose SD card or local folder</string>
     <string name="settings_all_files_title">File Access Permission</string>
-    <string name="settings_all_files_denied_sub">Not granted · Enable for auto card detection</string>
-    <string name="settings_all_files_granted_sub">Granted · Auto-detects inserted cards</string>
-    <string name="settings_all_files_open_sub">Not granted · Tap to open system settings</string>
+    <string name="settings_all_files_granted_sub">Granted · Auto-detects cards in System Mount</string>
+    <string name="settings_all_files_open_sub">Not granted · Needed for auto-detect in System Mount</string>
     <string name="settings_cache_title">Local Cache</string>
     <string name="settings_cache_used">%1$s · Tap to clear</string>
     <string name="settings_cache_empty">Empty</string>
@@ -393,7 +377,6 @@
     <string name="settings_summary_xmp_on">.xmp on</string>
     <string name="settings_summary_delete_raw_on">Link RAW</string>
     <string name="settings_summary_delete_raw_off">JPG only</string>
-    <string name="settings_summary_pending_sync">Pending: %1$s</string>
     <string name="settings_summary_burst_off">Off</string>
     <string name="settings_summary_burst_ai_on">AI picks on</string>
     <string name="settings_summary_burst_ai_off">AI picks off</string>
@@ -455,16 +438,7 @@
     <string name="settings_compare_flags_title">Compare Bar Pick/Reject</string>
     <string name="settings_compare_flags_sub">Show Pick/Reject icons in compare bar</string>
     <string name="settings_write_xmp_title">Write .xmp Sidecars</string>
-    <string name="settings_write_xmp_direct_sub">Auto-writes ratings to SD card in USB Direct</string>
-    <string name="settings_write_xmp_local_sub">Saved locally; batch-write to SD card anytime</string>
-    <string name="settings_write_xmp_compat_sub">Compatible with Lightroom and Bridge</string>
-    <string name="settings_sync_xmp_writing">Writing to SD card…</string>
-    <string name="settings_sync_xmp_pending_changes">Write pending changes</string>
-    <string name="settings_sync_xmp_now">Write .xmp now</string>
-    <string name="settings_sync_xmp_writing_sub">Writing to SD card — do not unplug</string>
-    <string name="settings_sync_xmp_pending_sub">%1$s · Restores USB Direct</string>
-    <string name="settings_sync_xmp_unsynced_sub">%1$d pending · Restores USB Direct</string>
-    <string name="settings_sync_xmp_default_sub">Write rated photos to SD card .xmp files</string>
+    <string name="settings_write_xmp_compat_sub">Write ratings &amp; flags to SD card for Lightroom</string>
     <string name="settings_delete_raw_title">Delete Paired RAW</string>
     <string name="settings_delete_raw_sub">Also delete matching RAW and .xmp when deleting JPG</string>
 
@@ -486,8 +460,6 @@
     <string name="settings_advanced_title">Advanced &amp; Diagnostics</string>
     <string name="settings_advanced_sub">Direct write mode, plugin mirror, permissions &amp; stress tests</string>
     <string name="settings_about_sub">Camera Culling · Lossless Import · α7C Plugins</string>
-    <string name="settings_direct_write_mode_title">Direct Write Mode</string>
-    <string name="settings_direct_write_footnote">Every write is read-back verified without system dialogs or extra permissions. Switch to System Mount Write if an uncommon card reader has issues.</string>
     <string name="settings_plugin_mirror_title">Plugin Update Source</string>
     <string name="settings_plugin_mirror_auto_sub">Official checksum · Auto-accelerated download</string>
     <string name="settings_plugin_mirror_desc">Checksums fetch directly from GitHub while downloads use auto mirrors. Add a custom proxy prefix below if needed.</string>
@@ -525,12 +497,6 @@
     <string name="focus_mode_breathing_desc">Briefly pulses when switching photos or showing controls</string>
     <string name="vol_action_none">Off</string>
     <string name="vol_action_navigate">Previous / Next</string>
-    <string name="usb_write_all">Verified Direct (Rec.)</string>
-    <string name="usb_write_all_desc">Read-back verified direct writes on USB 2.0/3.0 without system prompts</string>
-    <string name="usb_write_usb2">USB 2.0 Direct Only</string>
-    <string name="usb_write_usb2_desc">Direct writes for cameras and USB 2.0 readers; system mount for USB 3.0</string>
-    <string name="usb_write_handoff">System Mount (Compat)</string>
-    <string name="usb_write_handoff_desc">Uses system mount for writing ratings, deleting, and plugin management</string>
 
     <!-- OTG Health Check Sheet & Engine -->
     <string name="otg_health_mode_quick">Quick Test</string>
@@ -600,38 +566,15 @@
     <!-- ViewModel Snackbars & Statuses -->
     <string name="snack_otg_unstable">System card reading is unstable. Try USB Direct.</string>
     <string name="snack_otg_enable_action">Enable</string>
-    <string name="summary_pending_both">%1$d ratings · %2$d to delete</string>
-    <string name="summary_pending_xmp">%1$d ratings</string>
-    <string name="summary_pending_del">%1$d to delete</string>
-    <string name="snack_uncommitted_changes">%1$s not yet written to SD card</string>
-    <string name="snack_xmp_direct_failed">Rating saved locally; failed to write to SD card: %1$s</string>
     <string name="snack_check_write_protect">Check write-protect switch</string>
     <string name="snack_switched_system_mount">Switched to system mount, waiting for card…</string>
-    <string name="snack_cleared_staged_and_switched">Cleared %1$d pending deletions; %2$s</string>
-    <string name="snack_added_to_delete_queue">Added to write queue (%1$d to delete)</string>
-    <string name="snack_no_unstaged_rejected">No rejected photos to add</string>
-    <string name="snack_staged_rejected">Added %1$d rejected photos to delete queue</string>
-    <string name="snack_no_pending_changes">No pending changes to write</string>
-    <string name="commit_res_xmp_ok">Wrote %1$d ratings</string>
-    <string name="commit_res_del_ok">Deleted %1$d photos</string>
-    <string name="commit_res_del_protected">Skipped %1$d camera-protected photos</string>
-    <string name="commit_res_xmp_fail">%1$d ratings failed</string>
-    <string name="commit_res_del_fail">%1$d deletions failed</string>
-    <string name="snack_commit_failed_perm">Write failed. Check file access permission.</string>
-    <string name="snack_no_rated_to_sync">No rated photos to sync</string>
-    <string name="snack_xmp_synced_ok">Wrote %1$d ratings (.xmp)</string>
-    <string name="snack_xmp_synced_partial">Wrote %1$d ratings, %2$d failed</string>
-    <string name="snack_xmp_sync_failed_perm">Write failed. Check file access permission.</string>
     <string name="snack_cache_cleared">Local cache cleared</string>
     <string name="snack_xmp_local_write_failed">Rating saved locally; failed to write .xmp: %1$s</string>
-    <string name="snack_check_write_perm">Check write permission</string>
-    <string name="snack_card_removed_cleared">SD card removed; cleared %1$d pending deletions</string>
     <string name="status_connecting_usb_direct">Connecting USB Direct…</string>
-    <string name="snack_usb_timeout">USB permission timed out; switched to system mount</string>
-    <string name="snack_usb_denied">USB permission denied; switched to system mount</string>
+    <string name="snack_usb_timeout">USB permission timed out. Retry or switch to System Mount.</string>
+    <string name="snack_usb_denied">USB permission denied. Retry or switch to System Mount.</string>
     <string name="snack_usb_direct_failed">USB Direct failed: %1$s</string>
     <string name="snack_no_jpg_found">No JPG photos found</string>
-    <string name="snack_auto_flushed_xmp">Auto-synced %1$d ratings (.xmp)</string>
     <string name="snack_need_2_to_compare">At least 2 photos are needed to compare</string>
     <string name="snack_crop_imported">Imported crop %1$s</string>
     <string name="snack_crop_import_failed">Failed to import crop</string>
@@ -1067,4 +1010,17 @@
     <string name="app_update_err_sha_mismatch">SHA-256 mismatch — temporary APK deleted and install aborted.</string>
     <string name="app_update_err_launch_installer">Unable to launch the system package installer: %1$s</string>
     <string name="app_update_err_open_settings">Unable to open unknown app install settings: %1$s</string>
+
+    <!-- USB Direct Mode Simplification -->
+    <string name="empty_usb_direct_waiting_title">Waiting for USB Direct</string>
+    <string name="empty_usb_direct_waiting_sub">Connect a card reader or camera to read via USB Direct</string>
+    <string name="empty_usb_direct_perm_title">USB Permission Required</string>
+    <string name="empty_usb_direct_denied_sub">USB permission denied. Retry permission or switch to System Mount.</string>
+    <string name="empty_usb_direct_timeout_sub">USB permission timed out. Retry permission or check connection.</string>
+    <string name="empty_usb_direct_failed_title">USB Direct Failed</string>
+    <string name="empty_usb_direct_failed_sub">Unable to mount SD card. Reconnect or switch to System Mount.</string>
+    <string name="action_retry_usb_permission">Retry permission</string>
+    <string name="action_reconnect_usb_direct">Reconnect</string>
+    <string name="action_switch_to_system_mount">Switch to System Mount</string>
+    <string name="settings_summary_advanced_default">File access &amp; diagnostics</string>
 </resources>

@@ -1,3 +1,5 @@
+@file:Suppress("DEPRECATION")
+
 package com.cardpick.app.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi

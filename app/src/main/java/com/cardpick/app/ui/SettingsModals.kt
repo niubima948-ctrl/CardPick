@@ -1,5 +1,7 @@
 package com.cardpick.app.ui
 
+import android.content.ClipData
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,17 +54,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -79,8 +82,8 @@ import com.cardpick.app.data.FocusPointDisplayMode
 import com.cardpick.app.data.OtgHealthLevel
 import com.cardpick.app.data.OtgHealthMode
 import com.cardpick.app.data.PortraitWeightPreset
-import com.cardpick.app.data.UsbDirectWriteMode
 import com.cardpick.app.data.UsbProbeMode
+import kotlinx.coroutines.launch
 
 /**
  * Single mutually-exclusive modal state for SettingsScreen.
@@ -90,7 +93,6 @@ internal sealed interface SettingsModal {
     val key: String
 
     data object Language : SettingsModal { override val key = "language" }
-    data object UsbWriteMode : SettingsModal { override val key = "usb_write_mode" }
     data object PluginMirror : SettingsModal { override val key = "plugin_mirror" }
     data object FocusPoint : SettingsModal { override val key = "focus_point" }
     data object BurstMode : SettingsModal { override val key = "burst_mode" }
@@ -105,7 +107,6 @@ internal sealed interface SettingsModal {
             restore = { saved ->
                 when (saved) {
                     Language.key -> Language
-                    UsbWriteMode.key -> UsbWriteMode
                     PluginMirror.key -> PluginMirror
                     FocusPoint.key -> FocusPoint
                     BurstMode.key -> BurstMode
@@ -147,7 +148,8 @@ internal fun SettingsModalHost(
 
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val clipboardManager = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val coroutineScope = rememberCoroutineScope()
 
     when (activeModal) {
         SettingsModal.Language -> {
@@ -162,22 +164,6 @@ internal fun SettingsModalHost(
                     if (lang != currentLanguage) {
                         onChangeLanguage(lang)
                     }
-                },
-                onDismiss = onDismiss
-            )
-        }
-
-        SettingsModal.UsbWriteMode -> {
-            ExpressiveSelectionBottomSheet(
-                title = stringResource(R.string.settings_direct_write_mode_title),
-                options = UsbDirectWriteMode.entries,
-                selected = settings.usbDirectWriteMode,
-                labelOf = { context.getString(it.labelRes) },
-                descriptionOf = { context.getString(it.descriptionRes) },
-                footnote = stringResource(R.string.settings_direct_write_footnote),
-                onSelect = { option ->
-                    onUpdateSettings(settings.copy(usbDirectWriteMode = option))
-                    onDismiss()
                 },
                 onDismiss = onDismiss
             )
@@ -478,8 +464,10 @@ internal fun SettingsModalHost(
                         otgReport.isNotBlank() -> {
                             Button(
                                 onClick = {
-                                    clipboardManager.setText(AnnotatedString(otgReport))
-                                    onShowMessage(context.getString(R.string.settings_otg_diag_copied))
+                                    coroutineScope.launch {
+                                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("OTG Diagnostics", otgReport)))
+                                        onShowMessage(context.getString(R.string.settings_otg_diag_copied))
+                                    }
                                 }
                             ) {
                                 Icon(
@@ -610,8 +598,10 @@ internal fun SettingsModalHost(
                     } else if (probeReport.isNotBlank() && !isOtherRunning) {
                         Button(
                             onClick = {
-                                clipboardManager.setText(AnnotatedString(probeReport))
-                                onShowMessage(context.getString(R.string.settings_usb_stress_copied))
+                                coroutineScope.launch {
+                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("USB Probe Report", probeReport)))
+                                    onShowMessage(context.getString(R.string.settings_usb_stress_copied))
+                                }
                             }
                         ) {
                             Icon(
@@ -1031,6 +1021,7 @@ private fun OtgHealthCheckBottomSheet(
                 }
 
                 is OtgHealthUiState.Done -> {
+                    val cardPickColors = LocalCardPickColors.current
                     val verdict = state.verdict
                     val (icon, tint, title, headline) = when (verdict.level) {
                         OtgHealthLevel.SEVERE -> Quadruple(
@@ -1041,19 +1032,19 @@ private fun OtgHealthCheckBottomSheet(
                         )
                         OtgHealthLevel.MILD -> Quadruple(
                             Icons.Rounded.WarningAmber,
-                            MaterialTheme.colorScheme.tertiary,
+                            cardPickColors.amber.accent,
                             stringResource(R.string.otg_health_res_mild_title),
                             stringResource(R.string.otg_health_res_mild_body)
                         )
                         OtgHealthLevel.QUICK_PASS -> Quadruple(
                             Icons.Rounded.CheckCircle,
-                            MaterialTheme.colorScheme.primary,
+                            cardPickColors.emerald.accent,
                             stringResource(R.string.otg_health_res_quick_pass_title),
                             stringResource(R.string.otg_health_res_quick_pass_body)
                         )
                         OtgHealthLevel.GOOD -> Quadruple(
                             Icons.Rounded.CheckCircle,
-                            MaterialTheme.colorScheme.primary,
+                            cardPickColors.emerald.accent,
                             stringResource(R.string.otg_health_res_good_title),
                             stringResource(R.string.otg_health_res_good_body)
                         )
@@ -1065,7 +1056,7 @@ private fun OtgHealthCheckBottomSheet(
                         )
                         OtgHealthLevel.NO_PERMISSION -> Quadruple(
                             Icons.Rounded.Info,
-                            MaterialTheme.colorScheme.tertiary,
+                            cardPickColors.amber.accent,
                             stringResource(R.string.otg_health_res_no_perm_title),
                             stringResource(R.string.otg_health_res_no_perm_body)
                         )
@@ -1269,6 +1260,7 @@ internal fun AppUpdateDialog(
         else -> Icons.Rounded.SystemUpdate
     }
 
+    val cardPickColors = LocalCardPickColors.current
     AlertDialog(
         onDismissRequest = { if (!isDownloading) onDismiss() },
         icon = {
@@ -1277,7 +1269,7 @@ internal fun AppUpdateDialog(
                 contentDescription = null,
                 tint = when (stage) {
                     is AppUpdateStage.SecurityBlocked, is AppUpdateStage.Error -> MaterialTheme.colorScheme.error
-                    is AppUpdateStage.AwaitingInstallPermission -> MaterialTheme.colorScheme.tertiary
+                    is AppUpdateStage.AwaitingInstallPermission -> cardPickColors.amber.accent
                     else -> MaterialTheme.colorScheme.primary
                 }
             )
@@ -1391,7 +1383,7 @@ internal fun AppUpdateDialog(
                         val shortHash = stage.release.resolvedSha256.orEmpty().take(12)
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            color = cardPickColors.emerald.container,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -1402,7 +1394,7 @@ internal fun AppUpdateDialog(
                                 Icon(
                                     imageVector = Icons.Rounded.VerifiedUser,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    tint = cardPickColors.emerald.onContainer,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
@@ -1411,7 +1403,7 @@ internal fun AppUpdateDialog(
                                         if (shortHash.isNotEmpty()) shortHash else "OK"
                                     ),
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    color = cardPickColors.emerald.onContainer
                                 )
                             }
                         }
@@ -1419,7 +1411,7 @@ internal fun AppUpdateDialog(
                             Text(
                                 text = stringResource(R.string.app_update_permission_granted_banner),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
+                                color = cardPickColors.emerald.accent
                             )
                         }
                         AppUpdateNotesBox(body = stage.release.body)
@@ -1428,13 +1420,13 @@ internal fun AppUpdateDialog(
                     is AppUpdateStage.AwaitingInstallPermission -> {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            color = cardPickColors.amber.container,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
                                 text = stringResource(R.string.app_update_permission_guide),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                color = cardPickColors.amber.onContainer,
                                 modifier = Modifier.padding(12.dp)
                             )
                         }

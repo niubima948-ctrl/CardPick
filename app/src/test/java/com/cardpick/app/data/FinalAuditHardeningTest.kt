@@ -527,31 +527,4 @@ class FinalAuditHardeningTest {
             )
         )
     }
-
-    @Test
-    fun opt2_filterClearableKeys_preservesPendingSyncWhenPhotoReRatedInFlight() {
-        val succeededKeys = listOf("DSC00001.JPG|100", "DSC00002.JPG|200", "DSC00003.JPG|300")
-        val snapshotRevisions = mapOf(
-            "DSC00001.JPG|100" to 1L,
-            "DSC00002.JPG|200" to 2L,
-            "DSC00003.JPG|300" to 3L
-        )
-        // DSC00001 unchanged & not re-queued -> safe to clear
-        // DSC00002 re-rated in flight (revision bumped to 5L) -> MUST NOT clear
-        // DSC00003 re-enqueued in pendingQueueKeys -> MUST NOT clear
-        val currentRevisions = mapOf(
-            "DSC00001.JPG|100" to 1L,
-            "DSC00002.JPG|200" to 5L,
-            "DSC00003.JPG|300" to 3L
-        )
-        val pendingQueueKeys = setOf("DSC00003.JPG|300")
-
-        val clearable = com.cardpick.app.ui.DirectXmpSyncPolicy.filterClearableKeys(
-            succeededKeys = succeededKeys,
-            snapshotRevisions = snapshotRevisions,
-            currentRevisions = currentRevisions,
-            pendingQueueKeys = pendingQueueKeys
-        )
-        assertEquals(setOf("DSC00001.JPG|100"), clearable)
-    }
 }

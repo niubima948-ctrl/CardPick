@@ -7,11 +7,6 @@
 -keep interface com.cardpick.app.data.FatFsDiskCallbacks { *; }
 -keep class * implements com.cardpick.app.data.FatFsDiskCallbacks { *; }
 
-# MediaPipe Tasks Vision & JNI callbacks
--keep class com.google.mediapipe.** { *; }
--keep class com.google.protobuf.** { *; }
--dontwarn com.google.mediapipe.**
--dontwarn com.google.protobuf.**
 -dontwarn org.checkerframework.**
 -dontwarn com.google.errorprone.**
 -dontwarn javax.annotation.**

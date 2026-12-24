@@ -127,7 +127,6 @@ import com.cardpick.app.data.AppSettings
 import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.data.OtgHealthMode
 import com.cardpick.app.data.OtgHealthRecord
-import com.cardpick.app.data.UsbDirectWriteMode
 import com.cardpick.app.data.UsbProbeMode
 import com.cardpick.app.data.VolumeKeyAction
 import com.cardpick.app.data.WatermarkExportMode
@@ -158,15 +157,10 @@ fun SettingsScreen(
     folderName: String,
     hasSource: Boolean,
     isUsbDirectActive: Boolean = false,
-    isSyncingXmp: Boolean = false,
-    unsyncedXmpCount: Int = 0,
-    stagedDeleteCount: Int = 0,
-    pendingCommitSummary: String = "",
     hasAllFilesAccess: Boolean,
     cacheSizeBytes: Long,
     onRefreshCacheSize: () -> Unit,
     onClearCache: () -> Unit,
-    onSyncRatingsToCardXmp: () -> Unit = {},
     onPickDirectory: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
@@ -284,10 +278,6 @@ fun SettingsScreen(
             folderName = folderName,
             hasSource = hasSource,
             isUsbDirectActive = isUsbDirectActive,
-            isSyncingXmp = isSyncingXmp,
-            unsyncedXmpCount = unsyncedXmpCount,
-            stagedDeleteCount = stagedDeleteCount,
-            pendingCommitSummary = pendingCommitSummary,
             hasAllFilesAccess = hasAllFilesAccess,
             cacheSizeBytes = cacheSizeBytes,
             isRunningDiagnostics = isRunningDiagnostics,
@@ -505,43 +495,11 @@ fun SettingsScreen(
                                     SettingsSwitchRow(
                                         icon = Icons.Rounded.Description,
                                         title = stringResource(R.string.settings_write_xmp_title),
-                                        subtitle = when {
-                                            isUsbDirectActive && settings.usbDirectWriteMode != UsbDirectWriteMode.HANDOFF_ONLY ->
-                                                stringResource(R.string.settings_write_xmp_direct_sub)
-                                            isUsbDirectActive ->
-                                                stringResource(R.string.settings_write_xmp_local_sub)
-                                            else ->
-                                                stringResource(R.string.settings_write_xmp_compat_sub)
-                                        },
+                                        subtitle = stringResource(R.string.settings_write_xmp_compat_sub),
                                         checked = settings.syncRatingToXmp,
                                         onCheckedChange = {
                                             onUpdateSettings(settings.copy(syncRatingToXmp = it))
                                         }
-                                    )
-                                }
-                            }
-                            AnimatedVisibility(
-                                visible = isUsbDirectActive && (settings.enableRatingTools || stagedDeleteCount > 0),
-                                enter = expandVertically(tween(240, easing = SettingsEaseOut)) + fadeIn(tween(200)),
-                                exit = shrinkVertically(tween(180, easing = SettingsEaseIn)) + fadeOut(tween(140))
-                            ) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    SettingsCardDivider()
-                                    SettingsActionRow(
-                                        icon = Icons.Rounded.Sync,
-                                        title = when {
-                                            isSyncingXmp -> stringResource(R.string.settings_sync_xmp_writing)
-                                            stagedDeleteCount > 0 -> stringResource(R.string.settings_sync_xmp_pending_changes)
-                                            else -> stringResource(R.string.settings_sync_xmp_now)
-                                        },
-                                        subtitle = when {
-                                            isSyncingXmp -> stringResource(R.string.settings_sync_xmp_writing_sub)
-                                            pendingCommitSummary.isNotBlank() -> stringResource(R.string.settings_sync_xmp_pending_sub, pendingCommitSummary)
-                                            unsyncedXmpCount > 0 -> stringResource(R.string.settings_sync_xmp_unsynced_sub, unsyncedXmpCount)
-                                            else -> stringResource(R.string.settings_sync_xmp_default_sub)
-                                        },
-                                        isLoading = isSyncingXmp,
-                                        onClick = { if (!isSyncingXmp) onSyncRatingsToCardXmp() }
                                     )
                                 }
                             }
@@ -663,7 +621,7 @@ fun SettingsScreen(
                             text = stringResource(R.string.settings_sub_wm_live_preview),
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(start = 8.dp, bottom = 8.dp)
                         )
                         LiveWatermarkPreviewCard(
@@ -699,7 +657,7 @@ fun SettingsScreen(
                                     text = stringResource(R.string.settings_wm_preview_title),
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(start = 16.dp)
                                 )
                                 WatermarkStyle.entries.chunked(2).forEach { rowItems ->
@@ -873,13 +831,6 @@ fun SettingsScreen(
                     item(key = "adv_storage_card") {
                         SettingsSection(title = stringResource(R.string.settings_sub_adv_storage_section)) {
                             SettingsActionRow(
-                                icon = Icons.Rounded.Tune,
-                                title = stringResource(R.string.settings_direct_write_mode_title),
-                                subtitle = stringResource(settings.usbDirectWriteMode.labelRes),
-                                onClick = { activeModal = SettingsModal.UsbWriteMode }
-                            )
-                            SettingsCardDivider()
-                            SettingsActionRow(
                                 icon = Icons.Rounded.CloudDownload,
                                 title = stringResource(R.string.settings_plugin_mirror_title),
                                 subtitle = if (settings.githubMirrorPrefix.isBlank()) {
@@ -962,9 +913,11 @@ fun SettingsScreen(
                     modifier = pageModifier
                 ) {
                     item(key = "about_identity") {
+                        val cardPickColors = LocalCardPickColors.current
                         Surface(
                             shape = RoundedCornerShape(28.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            color = cardPickColors.floatingCardSurface,
+                            border = cardPickColors.floatingCardBorder,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -979,12 +932,12 @@ fun SettingsScreen(
                                     modifier = Modifier
                                         .size(64.dp)
                                         .clip(RoundedCornerShape(20.dp))
-                                        .background(MaterialTheme.colorScheme.primaryContainer)
+                                        .background(cardPickColors.slate.container)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Info,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        tint = cardPickColors.slate.onContainer,
                                         modifier = Modifier.size(32.dp)
                                     )
                                 }
@@ -996,13 +949,13 @@ fun SettingsScreen(
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.secondaryContainer
+                                    color = cardPickColors.slate.container
                                 ) {
                                     Text(
                                         text = stringResource(R.string.settings_about_version_label, appVersionName),
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        color = cardPickColors.slate.onContainer,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
                                     )
                                 }
@@ -1038,6 +991,7 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                        val cardPickColors = LocalCardPickColors.current
                         SettingsSection(title = stringResource(R.string.settings_about_updates_section)) {
                             SettingsActionRow(
                                 icon = Icons.Rounded.SystemUpdate,
@@ -1045,7 +999,14 @@ fun SettingsScreen(
                                 subtitle = updateRowSubtitle,
                                 isLoading = appUpdateState.isChecking || appUpdateState.isDownloading,
                                 clickableWhileLoading = appUpdateState.isDownloading,
-                                highlightBadge = appUpdateState.hasAvailableUpdate,
+                                badgeContainerColor = cardPickColors.slate.container,
+                                badgeContentColor = cardPickColors.slate.onContainer,
+                                showErrorDot = appUpdateState.hasAvailableUpdate,
+                                subtitleColor = if (appUpdateState.hasAvailableUpdate) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    null
+                                },
                                 onClick = {
                                     if (appUpdateState.hasAvailableUpdate || appUpdateState.isDownloading) {
                                         onOpenAppUpdateDialog()
@@ -1145,10 +1106,6 @@ private fun SettingsRootPage(
     folderName: String,
     hasSource: Boolean,
     isUsbDirectActive: Boolean,
-    isSyncingXmp: Boolean,
-    unsyncedXmpCount: Int,
-    stagedDeleteCount: Int,
-    pendingCommitSummary: String,
     hasAllFilesAccess: Boolean,
     cacheSizeBytes: Long,
     isRunningDiagnostics: Boolean,
@@ -1166,6 +1123,7 @@ private fun SettingsRootPage(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
+    val cardPickColors = LocalCardPickColors.current
     val statusBarTop = WindowInsets.statusBars.union(WindowInsets.displayCutout)
         .asPaddingValues().calculateTopPadding()
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -1209,11 +1167,6 @@ private fun SettingsRootPage(
                 stringResource(R.string.settings_summary_delete_raw_off)
             }
         )
-        if (pendingCommitSummary.isNotBlank()) {
-            add(stringResource(R.string.settings_summary_pending_sync, pendingCommitSummary))
-        } else if (isUsbDirectActive && unsyncedXmpCount > 0) {
-            add(stringResource(R.string.settings_sync_xmp_unsynced_sub, unsyncedXmpCount))
-        }
     }.joinToString(sep)
 
     val burstSummary = if (!settings.enableBurstStacking) {
@@ -1260,9 +1213,14 @@ private fun SettingsRootPage(
         otgHealthState is OtgHealthUiState.Running -> stringResource(R.string.settings_summary_otg_health_running)
         isRunningDiagnostics -> stringResource(R.string.settings_summary_diag_running)
         else -> buildList {
-            add(stringResource(settings.usbDirectWriteMode.labelRes))
-            if (!hasAllFilesAccess) add(stringResource(R.string.settings_summary_all_files_missing))
-            else if (lastOtgHealthRecord != null) add(lastOtgHealthRecord.formatSummary())
+            if (!hasAllFilesAccess && !settings.enableUsbDirectDrive) {
+                add(stringResource(R.string.settings_summary_all_files_missing))
+            }
+            if (lastOtgHealthRecord != null) {
+                add(lastOtgHealthRecord.formatSummary())
+            }
+        }.ifEmpty {
+            listOf(stringResource(R.string.settings_summary_advanced_default))
         }.joinToString(sep)
     }
 
@@ -1303,13 +1261,13 @@ private fun SettingsRootPage(
                             },
                             shape = CircleShape,
                             color = when {
-                                isUsbDirectActive -> MaterialTheme.colorScheme.tertiaryContainer
-                                hasSource -> MaterialTheme.colorScheme.secondaryContainer
+                                isUsbDirectActive -> cardPickColors.emerald.container
+                                hasSource -> cardPickColors.slate.container
                                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
                             },
                             contentColor = when {
-                                isUsbDirectActive -> MaterialTheme.colorScheme.onTertiaryContainer
-                                hasSource -> MaterialTheme.colorScheme.onSecondaryContainer
+                                isUsbDirectActive -> cardPickColors.emerald.onContainer
+                                hasSource -> cardPickColors.slate.onContainer
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         ) {
@@ -1363,8 +1321,10 @@ private fun SettingsRootPage(
                 }
             }
 
-            // Group 1: 连接与存储 (3 rows)
+            // Group 1: 连接与存储 (3 rows) — Camera Blue icon badges
             item(key = "group_connection") {
+                val g1Bg = MaterialTheme.colorScheme.primaryContainer
+                val g1Fg = MaterialTheme.colorScheme.onPrimaryContainer
                 SettingsSection(title = stringResource(R.string.settings_section_connection)) {
                     SettingsSwitchRow(
                         icon = Icons.Rounded.Usb,
@@ -1375,6 +1335,8 @@ private fun SettingsRootPage(
                             else -> stringResource(R.string.settings_usb_direct_off_sub)
                         },
                         checked = settings.enableUsbDirectDrive,
+                        badgeContainerColor = g1Bg,
+                        badgeContentColor = g1Fg,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(enableUsbDirectDrive = it))
                         }
@@ -1388,6 +1350,8 @@ private fun SettingsRootPage(
                         } else {
                             stringResource(R.string.settings_photo_folder_empty)
                         },
+                        badgeContainerColor = g1Bg,
+                        badgeContentColor = g1Fg,
                         // P1-10: do not leave Settings tab when launching directory picker
                         onClick = onPickDirectory
                     )
@@ -1401,16 +1365,22 @@ private fun SettingsRootPage(
                             stringResource(R.string.settings_cache_empty)
                         },
                         enabled = cacheSizeBytes > 0L,
+                        badgeContainerColor = g1Bg,
+                        badgeContentColor = g1Fg,
                         onClick = onClearCache
                     )
                 }
             }
 
-            // Group 2: 选片与预览 (4 rows)
+            // Group 2: 选片与预览 (4 rows) — Emerald icon badges
             item(key = "group_culling") {
+                val g2Bg = cardPickColors.emerald.container
+                val g2Fg = cardPickColors.emerald.onContainer
                 SettingsSection(title = stringResource(R.string.settings_section_culling)) {
                     SettingsGridColumnsRow(
                         columns = settings.safeGridColumns,
+                        badgeContainerColor = g2Bg,
+                        badgeContentColor = g2Fg,
                         onSelectColumns = { cols ->
                             onUpdateSettings(settings.copy(gridColumns = cols))
                         }
@@ -1420,6 +1390,8 @@ private fun SettingsRootPage(
                         icon = Icons.Rounded.CenterFocusWeak,
                         title = stringResource(R.string.settings_entry_preview_gestures),
                         subtitle = previewSummary,
+                        badgeContainerColor = g2Bg,
+                        badgeContentColor = g2Fg,
                         onClick = { onOpenSubPage(SettingsSubPage.PREVIEW_GESTURES) }
                     )
                     SettingsCardDivider()
@@ -1427,9 +1399,8 @@ private fun SettingsRootPage(
                         icon = Icons.Rounded.StarOutline,
                         title = stringResource(R.string.settings_entry_rating_xmp),
                         subtitle = ratingSummary,
-                        highlightBadge = isUsbDirectActive && (unsyncedXmpCount > 0 || stagedDeleteCount > 0),
-                        isLoading = isSyncingXmp,
-                        clickableWhileLoading = true,
+                        badgeContainerColor = g2Bg,
+                        badgeContentColor = g2Fg,
                         onClick = { onOpenSubPage(SettingsSubPage.RATING_XMP) }
                     )
                     SettingsCardDivider()
@@ -1440,30 +1411,40 @@ private fun SettingsRootPage(
                             else R.string.settings_burst_fold_title
                         ),
                         subtitle = burstSummary,
+                        badgeContainerColor = g2Bg,
+                        badgeContentColor = g2Fg,
                         onClick = { onOpenSubPage(SettingsSubPage.BURST_AI) }
                     )
                 }
             }
 
-            // Group 3: 水印与导出 (1 row)
+            // Group 3: 水印与导出 (1 row) — Amber icon badge
             item(key = "group_watermark") {
+                val g3Bg = cardPickColors.amber.container
+                val g3Fg = cardPickColors.amber.onContainer
                 SettingsSection(title = stringResource(R.string.settings_section_watermark)) {
                     SettingsActionRow(
                         icon = Icons.Rounded.AutoAwesome,
                         title = stringResource(R.string.settings_entry_watermark_export),
                         subtitle = watermarkSummary,
+                        badgeContainerColor = g3Bg,
+                        badgeContentColor = g3Fg,
                         onClick = { onOpenSubPage(SettingsSubPage.WATERMARK_EXPORT) }
                     )
                 }
             }
 
-            // Group 4: 通用与高级 (3 rows)
+            // Group 4: 通用与高级 (3 rows) — Neutral Slate icon badges (vermilion dot & prompt only on update)
             item(key = "group_general_advanced") {
+                val g4Bg = cardPickColors.slate.container
+                val g4Fg = cardPickColors.slate.onContainer
                 SettingsSection(title = stringResource(R.string.settings_section_general_advanced)) {
                     SettingsActionRow(
                         icon = Icons.Rounded.Language,
                         title = stringResource(R.string.settings_entry_appearance_exp),
                         subtitle = appearanceSummary,
+                        badgeContainerColor = g4Bg,
+                        badgeContentColor = g4Fg,
                         onClick = { onOpenSubPage(SettingsSubPage.APPEARANCE_EXPERIENCE) }
                     )
                     SettingsCardDivider()
@@ -1471,7 +1452,9 @@ private fun SettingsRootPage(
                         icon = Icons.Rounded.Build,
                         title = stringResource(R.string.settings_advanced_title),
                         subtitle = advancedSummary,
-                        highlightBadge = !hasAllFilesAccess && !isDiagBusy,
+                        highlightBadge = !hasAllFilesAccess && !settings.enableUsbDirectDrive && !isDiagBusy,
+                        badgeContainerColor = g4Bg,
+                        badgeContentColor = g4Fg,
                         isLoading = isDiagBusy,
                         clickableWhileLoading = true,
                         onClick = { onOpenSubPage(SettingsSubPage.ADVANCED_DIAGNOSTICS) }
@@ -1485,7 +1468,10 @@ private fun SettingsRootPage(
                         } else {
                             stringResource(R.string.settings_about_sub)
                         },
-                        highlightBadge = hasAvailableUpdate,
+                        badgeContainerColor = g4Bg,
+                        badgeContentColor = g4Fg,
+                        showErrorDot = hasAvailableUpdate,
+                        subtitleColor = if (hasAvailableUpdate) MaterialTheme.colorScheme.error else null,
                         onClick = { onOpenSubPage(SettingsSubPage.ABOUT) }
                     )
                 }
@@ -1614,7 +1600,7 @@ private fun SettingsSection(
             text = title,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 16.dp, bottom = 10.dp)
         )
         SettingsSectionCard(content = content)
@@ -1626,9 +1612,11 @@ private fun SettingsSectionCard(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val cardPickColors = LocalCardPickColors.current
     Surface(
         shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = cardPickColors.floatingCardSurface,
+        border = cardPickColors.floatingCardBorder,
         modifier = modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -1639,11 +1627,10 @@ private fun SettingsSectionCard(
 
 @Composable
 private fun SettingsCardDivider(modifier: Modifier = Modifier) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(3.dp)
-            .background(MaterialTheme.colorScheme.surface)
+    HorizontalDivider(
+        thickness = 1.dp,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+        modifier = modifier.padding(horizontal = 16.dp)
     )
 }
 
@@ -1651,15 +1638,22 @@ private fun SettingsCardDivider(modifier: Modifier = Modifier) {
 private fun SettingsExpressiveIconBadge(
     icon: ImageVector,
     modifier: Modifier = Modifier,
-    active: Boolean = false
+    active: Boolean = false,
+    containerColor: Color? = null,
+    contentColor: Color? = null,
+    showErrorDot: Boolean = false
 ) {
+    val targetBg = containerColor
+        ?: if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
+    val targetFg = contentColor
+        ?: if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
     val bgColor by animateColorAsState(
-        targetValue = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        targetValue = targetBg,
         animationSpec = ExpressiveMotion.EffectsColor,
         label = "settingsBadgeBg"
     )
     val fgColor by animateColorAsState(
-        targetValue = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+        targetValue = targetFg,
         animationSpec = ExpressiveMotion.EffectsColor,
         label = "settingsBadgeFg"
     )
@@ -1668,23 +1662,37 @@ private fun SettingsExpressiveIconBadge(
         animationSpec = ExpressiveMotion.SpatialFast,
         label = "settingsBadgeScale"
     )
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .size(40.dp)
-            .graphicsLayer {
-                scaleX = iconScale
-                scaleY = iconScale
-            }
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgColor)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = fgColor,
-            modifier = Modifier.size(20.dp)
-        )
+    Box(modifier = modifier.size(40.dp)) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = iconScale
+                    scaleY = iconScale
+                }
+                .clip(RoundedCornerShape(14.dp))
+                .background(bgColor)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fgColor,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        if (showErrorDot) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(LocalCardPickColors.current.floatingCardSurface)
+                    .padding(1.5.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.error)
+            )
+        }
     }
 }
 
@@ -1699,6 +1707,10 @@ private fun SettingsItemRow(
     subtitle: String,
     modifier: Modifier = Modifier,
     activeBadge: Boolean = false,
+    badgeContainerColor: Color? = null,
+    badgeContentColor: Color? = null,
+    showErrorDot: Boolean = false,
+    subtitleColor: Color? = null,
     enabled: Boolean = true,
     clickable: Boolean = true,
     onClick: (() -> Unit)? = null,
@@ -1723,7 +1735,13 @@ private fun SettingsItemRow(
             )
             .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
-        SettingsExpressiveIconBadge(icon = icon, active = activeBadge)
+        SettingsExpressiveIconBadge(
+            icon = icon,
+            active = activeBadge,
+            containerColor = badgeContainerColor,
+            contentColor = badgeContentColor,
+            showErrorDot = showErrorDot
+        )
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1736,7 +1754,7 @@ private fun SettingsItemRow(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = subtitleColor ?: MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         if (trailingContent != null) {
@@ -1754,6 +1772,8 @@ private fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    badgeContainerColor: Color? = null,
+    badgeContentColor: Color? = null,
     enabled: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
@@ -1762,6 +1782,8 @@ private fun SettingsSwitchRow(
         title = title,
         subtitle = subtitle,
         activeBadge = checked,
+        badgeContainerColor = badgeContainerColor,
+        badgeContentColor = badgeContentColor,
         enabled = enabled,
         onClick = { onCheckedChange(!checked) },
         modifier = modifier,
@@ -1788,7 +1810,11 @@ private fun SettingsActionRow(
     isLoading: Boolean = false,
     enabled: Boolean = true,
     clickableWhileLoading: Boolean = false,
-    highlightBadge: Boolean = false
+    highlightBadge: Boolean = false,
+    badgeContainerColor: Color? = null,
+    badgeContentColor: Color? = null,
+    showErrorDot: Boolean = false,
+    subtitleColor: Color? = null
 ) {
     val trailing: (@Composable () -> Unit)? = when {
         isLoading -> {
@@ -1811,6 +1837,10 @@ private fun SettingsActionRow(
         title = title,
         subtitle = subtitle,
         activeBadge = highlightBadge,
+        badgeContainerColor = badgeContainerColor,
+        badgeContentColor = badgeContentColor,
+        showErrorDot = showErrorDot,
+        subtitleColor = subtitleColor,
         enabled = enabled,
         clickable = !isLoading || clickableWhileLoading,
         onClick = onClick,
@@ -1823,7 +1853,9 @@ private fun SettingsActionRow(
 private fun SettingsGridColumnsRow(
     columns: Int,
     onSelectColumns: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    badgeContainerColor: Color? = null,
+    badgeContentColor: Color? = null
 ) {
     val label3 = stringResource(R.string.settings_grid_3cols)
     val label4 = stringResource(R.string.settings_grid_4cols)
@@ -1837,6 +1869,8 @@ private fun SettingsGridColumnsRow(
         icon = Icons.Rounded.GridView,
         title = stringResource(R.string.settings_grid_columns_title),
         subtitle = stringResource(R.string.settings_grid_columns_sub),
+        badgeContainerColor = badgeContainerColor,
+        badgeContentColor = badgeContentColor,
         modifier = modifier,
         trailingContent = {
             ExpressiveConnectedButtonGroup(

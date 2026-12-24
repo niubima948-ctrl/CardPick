@@ -16,35 +16,46 @@ class AppSettingsTest {
         assertEquals(5, defaults.quickRatingStar)
         assertFalse(defaults.autoAdvanceAfterRating)
         assertFalse(defaults.enableUsbDirectDrive)
-        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, defaults.usbDirectWriteMode)
         assertEquals(WatermarkLookNameLanguage.ENGLISH, defaults.watermarkLookNameLanguage)
         assertTrue(defaults.autoCheckAppUpdates)
     }
 
     @Test
-    fun `watermarkLookNameLanguage defaults to ENGLISH and parses valid ids`() {
-        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId(null))
-        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId("unknown"))
-        assertEquals(WatermarkLookNameLanguage.ENGLISH, WatermarkLookNameLanguage.fromId("english"))
-        assertEquals(WatermarkLookNameLanguage.CHINESE, WatermarkLookNameLanguage.fromId("chinese"))
+    fun `usbDirectWriteMode silently normalizes legacy ids to ALL_VERIFIED`() {
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId(null))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("bad"))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("handoff_only"))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("usb2_only"))
+        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("all_verified"))
+
+        // Redline compatibility contract preserved on enum methods
+        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = true))
+        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = false))
+        assertTrue(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = true))
+        assertFalse(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = false))
+        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = true))
+        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = false))
     }
 
     @Test
-    fun `usbDirectWriteMode parses ids and enforces USB2 vs USB3 policy`() {
-        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId(null))
-        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("bad"))
-        assertEquals(UsbDirectWriteMode.HANDOFF_ONLY, UsbDirectWriteMode.fromId("handoff_only"))
-        assertEquals(UsbDirectWriteMode.USB2_ONLY, UsbDirectWriteMode.fromId("usb2_only"))
-        assertEquals(UsbDirectWriteMode.ALL_VERIFIED, UsbDirectWriteMode.fromId("all_verified"))
+    fun `usbAttachAliasController computes idempotent component state transitions`() {
+        val defaultState = android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+        val enabledState = android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        val disabledState = android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED
 
-        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = true))
-        assertFalse(UsbDirectWriteMode.HANDOFF_ONLY.allowsDirectWrite(isUsb2Connection = false))
+        assertEquals(enabledState, UsbAttachAliasController.computeDesiredAliasComponentState(true))
+        assertEquals(disabledState, UsbAttachAliasController.computeDesiredAliasComponentState(false))
 
-        assertTrue(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = true))
-        assertFalse(UsbDirectWriteMode.USB2_ONLY.allowsDirectWrite(isUsb2Connection = false))
-
-        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = true))
-        assertTrue(UsbDirectWriteMode.ALL_VERIFIED.allowsDirectWrite(isUsb2Connection = false))
+        // Fresh install (manifest enabled=false -> DEFAULT) in System Mount -> NO unnecessary write
+        assertFalse(UsbAttachAliasController.shouldChangeAliasComponentState(defaultState, false))
+        // Restored backup with Direct Drive enabled -> MUST enable
+        assertTrue(UsbAttachAliasController.shouldChangeAliasComponentState(defaultState, true))
+        // Already aligned -> NO unnecessary PACKAGE_CHANGED broadcast
+        assertFalse(UsbAttachAliasController.shouldChangeAliasComponentState(enabledState, true))
+        assertFalse(UsbAttachAliasController.shouldChangeAliasComponentState(disabledState, false))
+        // Mode switch -> MUST toggle
+        assertTrue(UsbAttachAliasController.shouldChangeAliasComponentState(enabledState, false))
+        assertTrue(UsbAttachAliasController.shouldChangeAliasComponentState(disabledState, true))
     }
 
     @Test

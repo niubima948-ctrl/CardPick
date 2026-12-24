@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -160,6 +161,9 @@ private data class PendingRenameBinFile(
 internal fun PluginToolboxScreen(
     snapshot: A7cPluginCardSnapshot,
     hasAllFilesAccess: Boolean,
+    isDirectDriveEnabled: Boolean = false,
+    usbDirectEmptyStatus: UsbDirectEmptyStatus = UsbDirectEmptyStatus.WAITING,
+    usbDirectFailureReason: String? = null,
     isLoading: Boolean,
     isBusy: Boolean,
     busyLabel: String,
@@ -177,6 +181,8 @@ internal fun PluginToolboxScreen(
     onRequestAllFilesAccess: () -> Unit,
     onPickDirectory: () -> Unit,
     onRefresh: () -> Unit,
+    onRetryUsbDirect: () -> Unit = onRefresh,
+    onSwitchToSystemMount: () -> Unit = {},
     onToggleSafeMode: (Boolean) -> Unit,
     onCreateMissingDirs: () -> Unit,
     onResolvePickedFileName: (Uri) -> String?,
@@ -364,10 +370,15 @@ internal fun PluginToolboxScreen(
                     PluginNoCardEmptyView(
                         topPadding = topPadding,
                         hasAllFilesAccess = hasAllFilesAccess,
+                        isDirectDriveEnabled = isDirectDriveEnabled,
+                        usbDirectEmptyStatus = usbDirectEmptyStatus,
+                        usbDirectFailureReason = usbDirectFailureReason,
                         isLoading = isLoading,
                         onRequestAllFilesAccess = onRequestAllFilesAccess,
                         onRefresh = onRefresh,
                         onPickDirectory = onPickDirectory,
+                        onRetryUsbDirect = onRetryUsbDirect,
+                        onSwitchToSystemMount = onSwitchToSystemMount,
                         onOpenSoundStudio = { showSoundStudioSheet = true }
                     )
                 }
@@ -609,10 +620,11 @@ internal fun PluginToolboxScreen(
                     }
 
                     if (plan.optionalSoftSkinOnCard) {
+                        val cardPickColors = LocalCardPickColors.current
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                            color = cardPickColors.amber.container,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
@@ -623,12 +635,12 @@ internal fun PluginToolboxScreen(
                                     text = stringResource(R.string.plugin_update_softskin_title),
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                    color = cardPickColors.amber.onContainer
                                 )
                                 Text(
                                     text = stringResource(R.string.plugin_update_softskin_warn),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                    color = cardPickColors.amber.onContainer
                                 )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -643,7 +655,7 @@ internal fun PluginToolboxScreen(
                                     Text(
                                         text = stringResource(R.string.plugin_update_softskin_check),
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        color = cardPickColors.amber.onContainer
                                     )
                                 }
                             }
@@ -675,13 +687,14 @@ internal fun PluginToolboxScreen(
     // Stock Safe Mode (A7C_OFF) confirmation dialog
     if (showSafeModeConfirm) {
         val isDisabling = snapshot.isSafeModeEnabled
+        val cardPickColors = LocalCardPickColors.current
         AlertDialog(
             onDismissRequest = { showSafeModeConfirm = false },
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.Shield,
                     contentDescription = null,
-                    tint = if (isDisabling) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                    tint = if (isDisabling) MaterialTheme.colorScheme.primary else cardPickColors.amber.accent
                 )
             },
             title = {
@@ -1278,179 +1291,82 @@ private fun AssetLibraryBottomSheet(
 private fun PluginNoCardEmptyView(
     topPadding: Dp,
     hasAllFilesAccess: Boolean,
+    isDirectDriveEnabled: Boolean = false,
+    usbDirectEmptyStatus: UsbDirectEmptyStatus = UsbDirectEmptyStatus.WAITING,
+    usbDirectFailureReason: String? = null,
     isLoading: Boolean,
     onRequestAllFilesAccess: () -> Unit,
     onRefresh: () -> Unit,
     onPickDirectory: () -> Unit,
+    onRetryUsbDirect: () -> Unit = onRefresh,
+    onSwitchToSystemMount: () -> Unit = {},
     onOpenSoundStudio: () -> Unit = {}
 ) {
-    val motion = rememberInfiniteTransition(label = "pluginEmptyMotion")
-    val backTilt by motion.animateFloat(
-        initialValue = -13.0f,
-        targetValue = -9.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pluginBackTilt"
-    )
-    val midTilt by motion.animateFloat(
-        initialValue = 7.0f,
-        targetValue = 10.5f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pluginMidTilt"
-    )
-    val floatY by motion.animateFloat(
-        initialValue = -3f,
-        targetValue = 3f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pluginFloatY"
-    )
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-            .padding(top = topPadding)
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Spacer(Modifier.weight(0.75f))
-
-        Box(
-            modifier = Modifier.size(164.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .size(width = 88.dp, height = 98.dp)
-                    .graphicsLayer {
-                        rotationZ = backTilt
-                        translationX = -10f
-                        translationY = floatY * 0.5f
-                    }
-            ) {}
-
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.tertiaryContainer,
-                modifier = Modifier
-                    .size(width = 88.dp, height = 98.dp)
-                    .graphicsLayer {
-                        rotationZ = midTilt
-                        translationX = 10f
-                        translationY = -floatY * 0.5f
-                    }
-            ) {}
-
-            Surface(
-                shape = ExpressiveSoftBurstShape(lobes = 10, depthFraction = 0.08f),
-                color = MaterialTheme.colorScheme.primaryContainer,
-                tonalElevation = 2.dp,
-                modifier = Modifier
-                    .size(106.dp)
-                    .graphicsLayer {
-                        translationY = floatY
-                    }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    if (isLoading) {
-                        ExpressiveWavyLoadingIndicator(size = 44.dp)
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Extension,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(44.dp)
-                        )
-                    }
-                }
-            }
+    val cardPickColors = LocalCardPickColors.current
+    if (isDirectDriveEnabled) {
+        val isPermIssue = usbDirectEmptyStatus == UsbDirectEmptyStatus.PERMISSION_DENIED ||
+            usbDirectEmptyStatus == UsbDirectEmptyStatus.PERMISSION_TIMEOUT
+        val title = when (usbDirectEmptyStatus) {
+            UsbDirectEmptyStatus.WAITING -> stringResource(R.string.empty_usb_direct_waiting_title)
+            UsbDirectEmptyStatus.PERMISSION_DENIED,
+            UsbDirectEmptyStatus.PERMISSION_TIMEOUT -> stringResource(R.string.empty_usb_direct_perm_title)
+            UsbDirectEmptyStatus.FAILED -> stringResource(R.string.empty_usb_direct_failed_title)
         }
-
-        Spacer(Modifier.height(24.dp))
-
-        Text(
-            text = stringResource(R.string.plugin_empty_title),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Center
+        val subtitle = when (usbDirectEmptyStatus) {
+            UsbDirectEmptyStatus.WAITING -> stringResource(R.string.empty_usb_direct_waiting_sub)
+            UsbDirectEmptyStatus.PERMISSION_DENIED -> stringResource(R.string.empty_usb_direct_denied_sub)
+            UsbDirectEmptyStatus.PERMISSION_TIMEOUT -> stringResource(R.string.empty_usb_direct_timeout_sub)
+            UsbDirectEmptyStatus.FAILED -> usbDirectFailureReason
+                ?.takeIf { it.isNotBlank() }
+                ?.let { stringResource(R.string.snack_usb_direct_failed, it) }
+                ?: stringResource(R.string.empty_usb_direct_failed_sub)
+        }
+        ExpressiveEmptyStateScaffold(
+            icon = Icons.Rounded.Usb,
+            title = title,
+            subtitle = subtitle,
+            badgeContainerColor = cardPickColors.emerald.container,
+            badgeContentColor = cardPickColors.emerald.onContainer,
+            badgeHaloColor = cardPickColors.emerald.accent.copy(alpha = 0.14f),
+            topPadding = topPadding,
+            isLoading = isLoading,
+            primaryLabel = stringResource(
+                if (isPermIssue) R.string.action_retry_usb_permission else R.string.action_reconnect_usb_direct
+            ),
+            primaryIcon = Icons.Rounded.Refresh,
+            onPrimaryClick = onRetryUsbDirect,
+            secondaryLabel = stringResource(R.string.action_switch_to_system_mount),
+            secondaryIcon = Icons.Rounded.SdCard,
+            onSecondaryClick = onSwitchToSystemMount,
+            tertiaryLabel = stringResource(R.string.sound_studio_entry_btn),
+            tertiaryIcon = Icons.Rounded.GraphicEq,
+            onTertiaryClick = onOpenSoundStudio
         )
-
-        Spacer(Modifier.height(10.dp))
-
-        Text(
-            text = stringResource(R.string.plugin_empty_sub),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 16.dp)
-        )
-
-        Spacer(Modifier.height(28.dp))
-
-        if (!hasAllFilesAccess) {
-            Button(
-                onClick = onRequestAllFilesAccess,
-                shape = CircleShape,
-                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
-            ) {
-                Text(stringResource(R.string.plugin_empty_grant_all))
-            }
-            Spacer(Modifier.height(12.dp))
-            FilledTonalButton(
-                onClick = onPickDirectory,
-                shape = CircleShape,
-                contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
-            ) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.plugin_empty_grant_root))
-            }
-        } else {
-            Button(
-                onClick = onRefresh,
-                shape = CircleShape,
-                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
-            ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.plugin_empty_refresh))
-            }
-            Spacer(Modifier.height(12.dp))
-            TextButton(
-                onClick = onPickDirectory,
-                shape = CircleShape
-            ) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.plugin_empty_pick_root))
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        OutlinedButton(
-            onClick = onOpenSoundStudio,
-            shape = CircleShape,
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp)
-        ) {
-            Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.sound_studio_entry_btn))
-        }
-
-        Spacer(Modifier.weight(1.25f))
+        return
     }
+    ExpressiveEmptyStateScaffold(
+        icon = Icons.Rounded.Extension,
+        title = stringResource(R.string.plugin_empty_title),
+        subtitle = stringResource(R.string.plugin_empty_sub),
+        badgeContainerColor = cardPickColors.emerald.container,
+        badgeContentColor = cardPickColors.emerald.onContainer,
+        badgeHaloColor = cardPickColors.emerald.accent.copy(alpha = 0.14f),
+        topPadding = topPadding,
+        isLoading = isLoading,
+        primaryLabel = stringResource(
+            if (hasAllFilesAccess) R.string.plugin_empty_refresh else R.string.plugin_empty_grant_all
+        ),
+        primaryIcon = if (hasAllFilesAccess) Icons.Rounded.Refresh else null,
+        onPrimaryClick = if (hasAllFilesAccess) onRefresh else onRequestAllFilesAccess,
+        secondaryLabel = stringResource(
+            if (hasAllFilesAccess) R.string.plugin_empty_pick_root else R.string.plugin_empty_grant_root
+        ),
+        secondaryIcon = Icons.Rounded.FolderOpen,
+        onSecondaryClick = onPickDirectory,
+        tertiaryLabel = stringResource(R.string.sound_studio_entry_btn),
+        tertiaryIcon = Icons.Rounded.GraphicEq,
+        onTertiaryClick = onOpenSoundStudio
+    )
 }
 
 @Composable
@@ -1466,6 +1382,7 @@ private fun PluginStatusNoticeView(
     onSecondaryClick: () -> Unit,
     onOpenSoundStudio: () -> Unit = {}
 ) {
+    val cardPickColors = LocalCardPickColors.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1477,8 +1394,8 @@ private fun PluginStatusNoticeView(
     ) {
         Surface(
             shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+            color = cardPickColors.floatingCardSurface,
+            border = cardPickColors.floatingCardBorder,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -1661,9 +1578,10 @@ private fun PluginCardManagementContent(
         // 2. Conditional directory alert (hidden completely when CROP/SOUNDS/ZVC are healthy)
         if (snapshot.missingRequiredDirs.isNotEmpty()) {
             item(key = "plugin_missing_dirs_alert") {
+                val cardPickColors = LocalCardPickColors.current
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    color = cardPickColors.amber.container,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -1676,7 +1594,7 @@ private fun PluginCardManagementContent(
                         Icon(
                             imageVector = Icons.Rounded.WarningAmber,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            tint = cardPickColors.amber.onContainer,
                             modifier = Modifier.size(20.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -1684,7 +1602,7 @@ private fun PluginCardManagementContent(
                                 text = stringResource(R.string.plugin_dirs_missing_title),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                                color = cardPickColors.amber.onContainer
                             )
                             Text(
                                 text = stringResource(
@@ -1692,7 +1610,7 @@ private fun PluginCardManagementContent(
                                     snapshot.missingRequiredDirs.joinToString(stringResource(R.string.common_list_separator)) { "$it/" }
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.9f),
+                                color = cardPickColors.amber.onContainer.copy(alpha = 0.9f),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1757,7 +1675,7 @@ private fun PluginCardManagementContent(
                             Text(
                                 text = stringResource(R.string.plugin_dir_auto_create),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary,
+                                color = LocalCardPickColors.current.amber.accent,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1842,9 +1760,11 @@ private fun PluginCardManagementContent(
             }
 
             item(key = "assets_list_card") {
+                val cardPickColors = LocalCardPickColors.current
                 Surface(
                     shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    color = cardPickColors.floatingCardSurface,
+                    border = cardPickColors.floatingCardBorder,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (activeFiles.isEmpty()) {
@@ -2039,7 +1959,7 @@ private fun PluginCardManagementContent(
                                 Icon(
                                     imageVector = Icons.Rounded.History,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = LocalCardPickColors.current.amber.accent,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Column {
@@ -2125,17 +2045,16 @@ private fun PluginCardManagementContent(
                         .removePrefix("Mirror (")
                         .removeSuffix(")")
 
+                    val cardPickColors = LocalCardPickColors.current
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (mirrorNeedsConfirm) {
-                                MaterialTheme.colorScheme.tertiary.copy(alpha = 0.6f)
-                            } else {
-                                MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-                            }
-                        ),
+                        color = cardPickColors.floatingCardSurface,
+                        border = if (mirrorNeedsConfirm) {
+                            BorderStroke(1.dp, cardPickColors.amber.accent.copy(alpha = 0.65f))
+                        } else {
+                            cardPickColors.floatingCardBorder
+                                ?: BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -2176,14 +2095,14 @@ private fun PluginCardManagementContent(
                                 Surface(
                                     shape = CircleShape,
                                     color = if (remoteRelease.isChecksumFromOfficialGitHub) {
-                                        MaterialTheme.colorScheme.primaryContainer
+                                        cardPickColors.emerald.container
                                     } else {
-                                        MaterialTheme.colorScheme.tertiaryContainer
+                                        cardPickColors.amber.container
                                     },
                                     contentColor = if (remoteRelease.isChecksumFromOfficialGitHub) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                        cardPickColors.emerald.onContainer
                                     } else {
-                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                        cardPickColors.amber.onContainer
                                     }
                                 ) {
                                     Row(
@@ -2226,7 +2145,7 @@ private fun PluginCardManagementContent(
                             if (mirrorNeedsConfirm) {
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                                    color = cardPickColors.amber.container,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(
@@ -2236,7 +2155,7 @@ private fun PluginCardManagementContent(
                                         Text(
                                             text = stringResource(R.string.plugin_mirror_warning, checksumShortSource),
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                            color = cardPickColors.amber.onContainer
                                         )
                                         Button(
                                             onClick = onConfirmMirrorChecksum,
@@ -2267,9 +2186,9 @@ private fun PluginCardManagementContent(
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Medium,
                                         color = if (comp.isUpToDate) {
-                                            MaterialTheme.colorScheme.primary
+                                            cardPickColors.emerald.accent
                                         } else {
-                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                            cardPickColors.amber.accent
                                         }
                                     )
                                 }
@@ -2335,14 +2254,14 @@ private fun PluginCardManagementContent(
                                                                 Surface(
                                                                     shape = RoundedCornerShape(6.dp),
                                                                     color = if (isOptUpdateAvailable) {
-                                                                        MaterialTheme.colorScheme.tertiaryContainer
+                                                                        cardPickColors.amber.container
                                                                     } else {
-                                                                        MaterialTheme.colorScheme.primaryContainer
+                                                                        cardPickColors.emerald.container
                                                                     },
                                                                     contentColor = if (isOptUpdateAvailable) {
-                                                                        MaterialTheme.colorScheme.onTertiaryContainer
+                                                                        cardPickColors.amber.onContainer
                                                                     } else {
-                                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                                        cardPickColors.emerald.onContainer
                                                                     }
                                                                 ) {
                                                                     Text(
@@ -2374,7 +2293,7 @@ private fun PluginCardManagementContent(
                                                         text = stringResource(hintRes ?: R.string.plugin_softskin_opt_hint),
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = if (optMod.isSoftSkin) {
-                                                            MaterialTheme.colorScheme.tertiary
+                                                            cardPickColors.amber.accent
                                                         } else {
                                                             MaterialTheme.colorScheme.onSurfaceVariant
                                                         },
@@ -2415,7 +2334,7 @@ private fun PluginCardManagementContent(
                                             Text(
                                                 text = stringResource(R.string.plugin_softskin_opt_hint),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.tertiary,
+                                                color = cardPickColors.amber.accent,
                                                 modifier = Modifier.padding(start = 12.dp, bottom = 4.dp)
                                             )
                                         }
@@ -2472,9 +2391,11 @@ private fun PluginCardManagementContent(
 
             // Installed .mod list (single-layer surface, semantic titles, no timestamps)
             item(key = "mods_list_card") {
+                val cardPickColors = LocalCardPickColors.current
                 Surface(
                     shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    color = cardPickColors.floatingCardSurface,
+                    border = cardPickColors.floatingCardBorder,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (snapshot.modFiles.isEmpty()) {
@@ -2513,6 +2434,7 @@ private fun PluginCardManagementContent(
                                         else -> null
                                     },
                                     isBadgeError = !file.isFormatValid,
+                                    isBadgeWarning = file.isSoftSkin,
                                     isBusy = isBusy,
                                     isDeleteProtected = file.isProtectedCore,
                                     onRename = null,
@@ -2611,6 +2533,7 @@ private fun PluginStatusSummaryCard(
     onRequestToggleSafeMode: () -> Unit,
     onDisableSafeMode: () -> Unit
 ) {
+    val cardPickColors = LocalCardPickColors.current
     val rawBudgetFraction = remember(snapshot.totalModsBytes, snapshot.modFiles.size) {
         computeModsBudgetFraction(snapshot.totalModsBytes, snapshot.modFiles.size)
     }
@@ -2623,14 +2546,15 @@ private fun PluginStatusSummaryCard(
         rawBudgetFraction >= 0.95f || snapshot.modFiles.size >= A7cPluginProtocol.MAX_MOD_COUNT ->
             MaterialTheme.colorScheme.error
         rawBudgetFraction >= 0.80f || snapshot.modFiles.size >= 14 ->
-            MaterialTheme.colorScheme.tertiary
+            cardPickColors.amber.accent
         else ->
-            MaterialTheme.colorScheme.primary
+            cardPickColors.emerald.accent
     }
 
     Surface(
         shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        color = cardPickColors.floatingCardSurface,
+        border = cardPickColors.floatingCardBorder,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -2658,9 +2582,9 @@ private fun PluginStatusSummaryCard(
                             },
                             contentDescription = null,
                             tint = if (snapshot.isSafeModeEnabled) {
-                                MaterialTheme.colorScheme.tertiary
+                                cardPickColors.amber.accent
                             } else {
-                                MaterialTheme.colorScheme.primary
+                                cardPickColors.emerald.accent
                             },
                             modifier = Modifier.size(16.dp)
                         )
@@ -2675,7 +2599,7 @@ private fun PluginStatusSummaryCard(
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = if (snapshot.isSafeModeEnabled) {
-                                MaterialTheme.colorScheme.tertiary
+                                cardPickColors.amber.accent
                             } else {
                                 MaterialTheme.colorScheme.onSurface
                             },
@@ -2732,7 +2656,7 @@ private fun PluginStatusSummaryCard(
                             imageVector = Icons.Rounded.Shield,
                             contentDescription = stringResource(R.string.plugin_safe_mode_cd),
                             tint = if (snapshot.isSafeModeEnabled) {
-                                MaterialTheme.colorScheme.tertiary
+                                cardPickColors.amber.accent
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
@@ -2767,7 +2691,7 @@ private fun PluginStatusSummaryCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    color = cardPickColors.amber.container,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -2780,13 +2704,13 @@ private fun PluginStatusSummaryCard(
                         Icon(
                             imageVector = Icons.Rounded.Shield,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            tint = cardPickColors.amber.onContainer,
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
                             text = stringResource(R.string.plugin_safe_mode_active_banner),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            color = cardPickColors.amber.onContainer,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
@@ -2795,7 +2719,7 @@ private fun PluginStatusSummaryCard(
                         ) {
                             Text(
                                 text = stringResource(R.string.plugin_safe_mode_disable_btn),
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                color = cardPickColors.amber.onContainer,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -2818,6 +2742,7 @@ private fun OnlineZvcPacksSection(
     onInstallPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallPack: (List<String>) -> Unit
 ) {
+    val cardPickColors = LocalCardPickColors.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
@@ -2830,7 +2755,7 @@ private fun OnlineZvcPacksSection(
                 text = stringResource(R.string.plugin_online_packs_title),
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             TextButton(
                 onClick = onCheckUpdate,
@@ -2848,7 +2773,8 @@ private fun OnlineZvcPacksSection(
 
         Surface(
             shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            color = cardPickColors.floatingCardSurface,
+            border = cardPickColors.floatingCardBorder,
             modifier = Modifier.fillMaxWidth()
         ) {
             val release = remoteRelease
@@ -2867,7 +2793,7 @@ private fun OnlineZvcPacksSection(
                     Text(
                         text = stringResource(R.string.plugin_online_mirror_gate),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary
+                        color = cardPickColors.amber.accent
                     )
                     FilledTonalButton(
                         onClick = onConfirmMirrorChecksum,
@@ -2929,8 +2855,8 @@ private fun OnlineZvcPacksSection(
                                         if (isInstalled) {
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.primaryContainer,
-                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                                color = cardPickColors.emerald.container,
+                                                contentColor = cardPickColors.emerald.onContainer
                                             ) {
                                                 Text(
                                                     text = stringResource(R.string.plugin_pack_installed),
@@ -2995,8 +2921,10 @@ private fun PluginConsoleFileRow(
     isBusy: Boolean,
     isDeleteProtected: Boolean,
     onRename: (() -> Unit)?,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    isBadgeWarning: Boolean = false
 ) {
+    val cardPickColors = LocalCardPickColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3019,18 +2947,20 @@ private fun PluginConsoleFileRow(
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 if (!badgeText.isNullOrBlank()) {
+                    val badgeContainer = when {
+                        isBadgeError -> MaterialTheme.colorScheme.errorContainer
+                        isBadgeWarning -> cardPickColors.amber.container
+                        else -> cardPickColors.emerald.container
+                    }
+                    val badgeContent = when {
+                        isBadgeError -> MaterialTheme.colorScheme.onErrorContainer
+                        isBadgeWarning -> cardPickColors.amber.onContainer
+                        else -> cardPickColors.emerald.onContainer
+                    }
                     Surface(
                         shape = RoundedCornerShape(6.dp),
-                        color = if (isBadgeError) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.primaryContainer
-                        },
-                        contentColor = if (isBadgeError) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        }
+                        color = badgeContainer,
+                        contentColor = badgeContent
                     ) {
                         Text(
                             text = badgeText,
