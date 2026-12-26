@@ -148,6 +148,62 @@ class FatFsAtomicOperationsTest {
         override fun sync() {
             syncCalls++
         }
+
+        var streamCancelAfterChunks: Int = Int.MAX_VALUE
+        var streamDiskFullAfterBytes: Long = Long.MAX_VALUE
+        var streamMaxChunkBytes: Int = 0
+        var streamLastTempPath: String? = null
+
+        override fun copyFileStreaming(
+            srcPath: String,
+            dstTmpPath: String,
+            dstFinalPath: String,
+            verifyJpeg: Boolean,
+            callback: FatFsStreamCopyCallback?
+        ): FatFsStreamCopyResult {
+            val normSrc = normalizePath(srcPath)
+            val normTmp = normalizePath(dstTmpPath)
+            val normFinal = normalizePath(dstFinalPath)
+            streamLastTempPath = normTmp
+            val srcData = files[normSrc]
+                ?: throw FatFsException(FatFsNativeBridge.FR_NO_FILE, "no src $normSrc")
+            if (verifyJpeg && srcData.size < 4) {
+                throw FatFsException(FatFsNativeBridge.FR_CORRUPT_JPEG, "jpeg too short")
+            }
+            if (callback?.isCancelled() == true) {
+                return FatFsStreamCopyResult(0L, cancelled = true)
+            }
+            val chunkSize = 65536
+            val out = java.io.ByteArrayOutputStream(srcData.size)
+            var offset = 0
+            var chunks = 0
+            while (offset < srcData.size) {
+                if (chunks >= streamCancelAfterChunks || callback?.isCancelled() == true) {
+                    files.remove(normTmp)
+                    return FatFsStreamCopyResult(offset.toLong(), cancelled = true)
+                }
+                val take = minOf(chunkSize, srcData.size - offset)
+                if (take > streamMaxChunkBytes) streamMaxChunkBytes = take
+                if (offset.toLong() + take > streamDiskFullAfterBytes) {
+                    files.remove(normTmp)
+                    throw FatFsException(FatFsNativeBridge.FR_DISK_FULL, "disk full")
+                }
+                out.write(srcData, offset, take)
+                offset += take
+                chunks++
+                if (offset == srcData.size || offset % (512 * 1024) == 0) {
+                    callback?.onProgress(offset.toLong(), srcData.size.toLong())
+                }
+            }
+            val written = out.toByteArray()
+            if (verifyJpeg && (!OtgIoEngine.hasJpegSoi(written) || !OtgIoEngine.hasJpegEoi(written))) {
+                files.remove(normTmp)
+                throw FatFsException(FatFsNativeBridge.FR_CORRUPT_JPEG, "bad jpeg markers")
+            }
+            files[normTmp] = written
+            rename(normTmp, normFinal)
+            return FatFsStreamCopyResult(written.size.toLong(), cancelled = false)
+        }
     }
 
     @Test
@@ -293,5 +349,75 @@ class FatFsAtomicOperationsTest {
         FatFsAtomicOperations.atomicWriteFile(vol, "/DCIM/100MSDCF/DSC00001.JPG", byteArrayOf(1, 2, 3))
         vol.setReadOnly("/DCIM/100MSDCF/DSC00001.JPG", true)
         FatFsAtomicOperations.forceUnlinkInternalArtifact(vol, "/DCIM/100MSDCF/DSC00001.JPG")
+    }
+
+    @Test
+    fun recoverStandardCardDirs_cleansCardPickPickedTempsAndReadOnlyArtifacts() {
+        val vol = InMemoryFatFsVolume()
+        vol.ensureDir(FatFsAtomicOperations.PICKED_DIR_PATH)
+        vol.writeFileRaw("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC01001.JPG", byteArrayOf(1, 2))
+        vol.writeFileRaw("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC01002.ARW._cp_tmp.part", byteArrayOf(3, 4))
+        vol.setReadOnly("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC01002.ARW._cp_tmp.part", true)
+        vol.writeFileRaw("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC01001.JPG._cp_bak.part", byteArrayOf(9))
+
+        val rep = FatFsAtomicOperations.recoverStandardCardDirs(vol)
+        assertEquals(1, rep.cleanedTemps)
+        assertEquals(1, rep.cleanedBackups)
+        assertEquals(listOf("DSC01001.JPG"), vol.listDir(FatFsAtomicOperations.PICKED_DIR_PATH).map { it.name })
+    }
+
+    @Test
+    fun atomicCopyFileStreaming_verifiesJpegHandlesCancelAndCleansTemp() {
+        val vol = InMemoryFatFsVolume()
+        vol.ensureDir("/DCIM/100MSDCF")
+        vol.ensureDir(FatFsAtomicOperations.PICKED_DIR_PATH)
+
+        val validJpeg = ByteArray(140 * 1024) { 0x42 }.apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xD8.toByte()
+            this[size - 2] = 0xFF.toByte()
+            this[size - 1] = 0xD9.toByte()
+        }
+        vol.writeFileRaw("/DCIM/100MSDCF/DSC00100.JPG", validJpeg)
+
+        // Happy path: copies cleanly and removes temp
+        val okRes = FatFsAtomicOperations.atomicCopyFileStreaming(
+            vol = vol,
+            srcPath = "/DCIM/100MSDCF/DSC00100.JPG",
+            targetPath = "${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00100.JPG",
+            verifyJpeg = true
+        )
+        assertFalse(okRes.cancelled)
+        assertEquals(validJpeg.size.toLong(), okRes.bytesCopied)
+        assertArrayEquals(validJpeg, vol.readBytes("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00100.JPG"))
+        assertFalse(vol.exists(FatFsAtomicOperations.tempPathFor("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00100.JPG")))
+
+        // Cancel mid-stream: returns cancelled=true and leaves zero temp/target
+        vol.streamCancelAfterChunks = 1
+        val cancelRes = FatFsAtomicOperations.atomicCopyFileStreaming(
+            vol = vol,
+            srcPath = "/DCIM/100MSDCF/DSC00100.JPG",
+            targetPath = "${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00101.JPG",
+            verifyJpeg = true
+        )
+        assertTrue(cancelRes.cancelled)
+        assertFalse(vol.exists("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00101.JPG"))
+        assertFalse(vol.exists(FatFsAtomicOperations.tempPathFor("${FatFsAtomicOperations.PICKED_DIR_PATH}/DSC00101.JPG")))
+
+        // Bad JPEG: throws FR_CORRUPT_JPEG and leaves zero temp/target
+        vol.streamCancelAfterChunks = Int.MAX_VALUE
+        val badJpeg = ByteArray(1024) { 0x11 }
+        vol.writeFileRaw("/DCIM/100MSDCF/BAD.JPG", badJpeg)
+        val err = runCatching {
+            FatFsAtomicOperations.atomicCopyFileStreaming(
+                vol = vol,
+                srcPath = "/DCIM/100MSDCF/BAD.JPG",
+                targetPath = "${FatFsAtomicOperations.PICKED_DIR_PATH}/BAD.JPG",
+                verifyJpeg = true
+            )
+        }.exceptionOrNull()
+        assertTrue(err is FatFsException && err.fresult == FatFsNativeBridge.FR_CORRUPT_JPEG)
+        assertFalse(vol.exists("${FatFsAtomicOperations.PICKED_DIR_PATH}/BAD.JPG"))
+        assertFalse(vol.exists(FatFsAtomicOperations.tempPathFor("${FatFsAtomicOperations.PICKED_DIR_PATH}/BAD.JPG")))
     }
 }

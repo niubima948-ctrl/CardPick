@@ -48,11 +48,23 @@ import com.cardpick.app.data.OtgThumbnailLoader
 import com.cardpick.app.data.PhotoDateGroup
 import com.cardpick.app.data.PhotoEvaluation
 import com.cardpick.app.data.PhotoFlag
+import com.cardpick.app.data.FatFsNativeBridge
 import com.cardpick.app.data.PhotoMetadata
 import com.cardpick.app.data.PhotoRepository
 import com.cardpick.app.data.PhotoWatermarkRenderer
 import com.cardpick.app.data.PortraitQualityScorer
+import com.cardpick.app.data.SdCardCopyEngine
+import com.cardpick.app.data.SdCardSafeCleanCore
+import com.cardpick.app.data.SdCardStorageCleanEngine
+import com.cardpick.app.data.SdCopyConflictStrategy
+import com.cardpick.app.data.SdCopyOptions
+import com.cardpick.app.data.SdCopyResult
+import com.cardpick.app.data.SdCopyTargetCheck
 import com.cardpick.app.data.SdPhoto
+import com.cardpick.app.data.SdSafeCleanProgress
+import com.cardpick.app.data.SdSafeCleanResult
+import com.cardpick.app.data.SdSafeCleanStage
+import com.cardpick.app.data.SdStorageScanResult
 import com.cardpick.app.data.SystemOtgHealthChecker
 import com.cardpick.app.data.UsbAttachAliasController
 import com.cardpick.app.data.UsbBotTarget
@@ -73,6 +85,7 @@ import com.cardpick.app.data.WatermarkStyle
 import com.cardpick.app.data.XmpWriteResult
 import com.cardpick.app.data.XmpWriteScheduler
 import com.cardpick.app.data.groupPhotosByDate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -93,6 +106,7 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.EmptyCoroutineContext
 
 enum class CompareFocusSlot {
@@ -210,6 +224,25 @@ data class XmpWriteFailureEvent(
     val detail: String
 )
 
+sealed interface StorageScanUiState {
+    data object Idle : StorageScanUiState
+    data object Scanning : StorageScanUiState
+    data class Ready(val result: SdStorageScanResult, val anchor: CardWriteAnchor) : StorageScanUiState
+    data class Error(val message: String) : StorageScanUiState
+}
+
+sealed interface SafeCleanPhase {
+    data object Idle : SafeCleanPhase
+    data class Running(
+        val progress: SdSafeCleanProgress,
+        val isCancelling: Boolean = false
+    ) : SafeCleanPhase
+    data class Finished(
+        val result: SdSafeCleanResult,
+        val isPluginCard: Boolean
+    ) : SafeCleanPhase
+}
+
 data class CardPickUiState(
     val hasAllFilesAccess: Boolean = false,
     val isUsbDirectActive: Boolean = false,
@@ -237,6 +270,10 @@ data class CardPickUiState(
     val isDeleting: Boolean = false,
     val deleteCompleted: Int = 0,
     val deleteTotal: Int = 0,
+    val isCopyingToSd: Boolean = false,
+    val copyToSdCompleted: Int = 0,
+    val copyToSdTotal: Int = 0,
+    val sdCopyPreflight: SdCopyTargetCheck = SdCopyTargetCheck.Checking,
     val isWritingXmp: Boolean = false,
     val isPluginWritingCard: Boolean = false,
     val pendingDeletePhotos: List<SdPhoto> = emptyList(),
@@ -260,12 +297,16 @@ data class CardPickUiState(
     val pluginPendingUpdatePlan: PendingPluginUpdatePlan? = null,
     val assetLibraryScan: AssetLibraryScanResult? = null,
     val isLoadingAssetLibrary: Boolean = false,
+    val storageScanState: StorageScanUiState = StorageScanUiState.Idle,
+    val safeCleanPhase: SafeCleanPhase = SafeCleanPhase.Idle,
+    val deleteLockedFilesOnClean: Boolean = false,
     val appUpdateState: AppUpdateUiState = AppUpdateUiState(),
     val message: String? = null
 ) {
     val hasSource: Boolean get() = isUsbDirectActive || autoDir != null || treeUri != null
-    val isBusy: Boolean get() = isImporting || isDeleting || isPluginBusy
-    val isCardWriting: Boolean get() = isWritingXmp || isDeleting || isPluginWritingCard
+    val isCleaningCard: Boolean get() = safeCleanPhase is SafeCleanPhase.Running
+    val isBusy: Boolean get() = isImporting || isDeleting || isCopyingToSd || isPluginBusy || isCleaningCard
+    val isCardWriting: Boolean get() = isWritingXmp || isDeleting || isCopyingToSd || isPluginWritingCard || isCleaningCard
 
     val availableLooks: List<String>
         get() = lookLogSnapshot?.distinctActiveLookNames.orEmpty()
@@ -302,6 +343,8 @@ internal fun computeVisiblePhotos(
     enableRatingTools: Boolean
 ): List<SdPhoto> {
     val lookEntries = lookLogSnapshot?.entries.orEmpty()
+    val lookTimestampZone = lookLogSnapshot?.resolveFilesystemTimestampZone()
+        ?: java.time.ZoneId.systemDefault()
     val activeLook = selectedLookFilter
     return allPhotos.filter { photo ->
         when (importFilter) {
@@ -310,7 +353,11 @@ internal fun computeVisiblePhotos(
             ImportFilter.IMPORTED -> if (!photo.imported) return@filter false
         }
         if (activeLook != null) {
-            val matched = A7cLookLogParser.matchByLastModifiedMillis(lookEntries, photo.lastModified)
+            val matched = A7cLookLogParser.matchByLastModifiedMillis(
+                entries = lookEntries,
+                lastModifiedMillis = photo.lastModified,
+                zoneId = lookTimestampZone
+            )
             if (matched == null || !matched.lookName.equals(activeLook, ignoreCase = true)) {
                 return@filter false
             }
@@ -376,6 +423,13 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     private var lastObservedUsbDeviceKey: String? = null
     private var appUpdateCheckJob: Job? = null
     private var appUpdateDownloadJob: Job? = null
+    private var copyToSdPreflightJob: Job? = null
+    private var copyToSdJob: Job? = null
+    private var copyToSdCancelFlag: AtomicBoolean? = null
+    private var storageScanJob: Job? = null
+    private var storageScanCancelFlag: AtomicBoolean? = null
+    private var safeCleanJob: Job? = null
+    private var safeCleanCancelFlag: AtomicBoolean? = null
     private var hasAttemptedSilentUpdateCheck: Boolean = false
 
     private val xmpWriteScheduler = XmpWriteScheduler(
@@ -2173,13 +2227,18 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun resolveLookMatch(photo: SdPhoto, metadata: PhotoMetadata? = null): A7cLookMatch? {
-        val entries = _uiState.value.lookLogSnapshot?.entries.orEmpty()
+        val snapshot = _uiState.value.lookLogSnapshot ?: return null
+        val entries = snapshot.entries
         if (entries.isEmpty()) return null
         val exifDt = metadata?.dateTimeOriginal
         if (!exifDt.isNullOrBlank()) {
             return A7cLookLogParser.matchByExifDateTime(entries, exifDt)
         }
-        return A7cLookLogParser.matchByLastModifiedMillis(entries, photo.lastModified)
+        return A7cLookLogParser.matchByLastModifiedMillis(
+            entries = entries,
+            lastModifiedMillis = photo.lastModified,
+            zoneId = snapshot.resolveFilesystemTimestampZone()
+        )
     }
 
     fun refreshImportedStatus() {
@@ -2417,6 +2476,226 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val targets = state.allPhotos.filter { it.key in state.selectedKeys }
         if (targets.isEmpty()) return
         importList(targets, clearCurrentSelection = true, includeCroppedVariants = true)
+    }
+
+    fun prepareCopyToSdPreflight() {
+        copyToSdPreflightJob?.cancel()
+        val state = _uiState.value
+        _uiState.update { it.copy(sdCopyPreflight = SdCopyTargetCheck.Checking) }
+        copyToSdPreflightJob = viewModelScope.launch {
+            val check = SdCardCopyEngine.inspectTarget(
+                context = getApplication<Application>(),
+                isUsbDirectActive = state.isUsbDirectActive,
+                enableUsbDirectDrive = state.settings.enableUsbDirectDrive,
+                autoDir = state.autoDir,
+                treeUri = state.treeUri,
+                folderName = state.folderName
+            )
+            _uiState.update { it.copy(sdCopyPreflight = check) }
+        }
+    }
+
+    fun startCopySelectedToSd(options: SdCopyOptions) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        val targets = state.allPhotos.filter { it.key in state.selectedKeys }
+        if (targets.isEmpty()) return
+
+        // Fixed safe strategy: identical name+size auto-skip, name conflict auto-number (paired stem)
+        val enforcedOptions = options.copy(conflictStrategy = SdCopyConflictStrategy.AUTO_NUMBER)
+        val summary = SdCardCopyEngine.summarizeSelection(targets, enforcedOptions)
+        val estimatedFiles = summary.plannedFileCount.coerceAtLeast(targets.size)
+
+        val cancelFlag = AtomicBoolean(false)
+        copyToSdCancelFlag = cancelFlag
+        copyToSdJob?.cancel()
+        copyToSdJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isCopyingToSd = true,
+                    copyToSdCompleted = 0,
+                    copyToSdTotal = estimatedFiles
+                )
+            }
+
+            var finalResult = SdCopyResult()
+            try {
+                // For USB Direct, validate active session without a redundant pre-write f_getfree
+                // mount; the write transaction itself enforces the authoritative free-space and
+                // write-protect checks.
+                val liveTarget: SdCopyTargetCheck = if (state.isUsbDirectActive || state.settings.enableUsbDirectDrive) {
+                    val session = UsbDirectDriveManager.getActiveSession()
+                    when {
+                        session == null || session.blockDevice.isClosed -> SdCopyTargetCheck.BlockedNoCard
+                        session.blockDevice.is32BitLbaSaturated -> SdCopyTargetCheck.BlockedUsbUnavailable(
+                            AppStrings.get(R.string.usb_err_over_2tb, "暂不支持超过 2 TB 的存储设备直连写入")
+                        )
+                        !FatFsNativeBridge.isAvailable() -> SdCopyTargetCheck.BlockedUsbUnavailable(
+                            AppStrings.get(R.string.usb_err_engine_missing, "直连写入引擎未加载")
+                        )
+                        else -> SdCopyTargetCheck.ReadyUsbDirect(
+                            sessionId = session.sessionId,
+                            availableBytes = (state.sdCopyPreflight as? SdCopyTargetCheck.ReadyUsbDirect)?.availableBytes
+                        )
+                    }
+                } else {
+                    SdCardCopyEngine.inspectTarget(
+                        context = getApplication<Application>(),
+                        isUsbDirectActive = state.isUsbDirectActive,
+                        enableUsbDirectDrive = state.settings.enableUsbDirectDrive,
+                        autoDir = state.autoDir,
+                        treeUri = state.treeUri,
+                        folderName = state.folderName
+                    )
+                }
+                _uiState.update { it.copy(sdCopyPreflight = liveTarget) }
+
+                val availBytes = when (liveTarget) {
+                    is SdCopyTargetCheck.ReadyFile -> liveTarget.availableBytes
+                    is SdCopyTargetCheck.ReadySaf -> liveTarget.availableBytes
+                    is SdCopyTargetCheck.ReadyUsbDirect -> liveTarget.availableBytes
+                    else -> null
+                }
+                val spaceCheck = SdCardCopyEngine.evaluateFreeSpace(
+                    plannedBytes = summary.plannedTotalBytes,
+                    availableBytes = availBytes
+                )
+
+                finalResult = if (liveTarget !is SdCopyTargetCheck.ReadyFile &&
+                    liveTarget !is SdCopyTargetCheck.ReadySaf &&
+                    liveTarget !is SdCopyTargetCheck.ReadyUsbDirect
+                ) {
+                    SdCardCopyEngine.copyPhotosToSd(
+                        context = getApplication<Application>(),
+                        target = liveTarget,
+                        photos = targets,
+                        options = enforcedOptions,
+                        isCancelled = { cancelFlag.get() },
+                        onProgress = { _, _ -> }
+                    )
+                } else if (!spaceCheck.sufficient) {
+                    SdCopyResult(
+                        failedPhotos = targets.size,
+                        failedFiles = estimatedFiles,
+                        outOfSpace = true
+                    )
+                } else {
+                    SdCardCopyEngine.copyPhotosToSd(
+                        context = getApplication<Application>(),
+                        target = liveTarget,
+                        photos = targets,
+                        options = enforcedOptions,
+                        isCancelled = { cancelFlag.get() }
+                    ) { done, total ->
+                        _uiState.update {
+                            it.copy(
+                                copyToSdCompleted = done,
+                                copyToSdTotal = total
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                if (!finalResult.cancelled) {
+                    finalResult = finalResult.copy(cancelled = true)
+                }
+            } finally {
+                copyToSdCancelFlag = null
+                copyToSdJob = null
+                val msg = formatSdCopyResultMessage(finalResult)
+                val shouldClearSelection = !finalResult.cancelled &&
+                    !finalResult.outOfSpace &&
+                    finalResult.failedPhotos == 0
+                _uiState.update { cur ->
+                    cur.copy(
+                        isCopyingToSd = false,
+                        selectedKeys = if (shouldClearSelection) emptySet() else cur.selectedKeys,
+                        message = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelCopyToSd() {
+        val flag = copyToSdCancelFlag
+        if (flag != null) {
+            flag.set(true)
+        } else {
+            copyToSdJob?.cancel()
+        }
+    }
+
+    private fun formatSdCopyResultMessage(result: SdCopyResult): String {
+        if (result.outOfSpace) {
+            return if (result.copiedPhotos > 0) {
+                AppStrings.get(
+                    R.string.sd_copy_snack_out_of_space_partial,
+                    "已复制 %1\$d 张，SD 卡可用空间不足已中止",
+                    result.copiedPhotos
+                )
+            } else {
+                AppStrings.get(
+                    R.string.sd_copy_snack_out_of_space,
+                    "SD 卡可用空间不足（需预留 64 MB 安全余量）"
+                )
+            }
+        }
+        if (result.cancelled) {
+            return when {
+                result.copiedPhotos > 0 && result.skippedPhotos > 0 -> AppStrings.get(
+                    R.string.sd_copy_snack_cancelled_copied_skipped,
+                    "已复制 %1\$d 张，跳过 %2\$d 张，已取消",
+                    result.copiedPhotos,
+                    result.skippedPhotos
+                )
+                result.copiedPhotos > 0 -> AppStrings.get(
+                    R.string.sd_copy_snack_cancelled_copied,
+                    "已复制 %1\$d 张，已取消",
+                    result.copiedPhotos
+                )
+                result.skippedPhotos > 0 -> AppStrings.get(
+                    R.string.sd_copy_snack_cancelled_skipped,
+                    "跳过 %1\$d 张，已取消",
+                    result.skippedPhotos
+                )
+                else -> AppStrings.get(R.string.sd_copy_snack_cancelled, "已取消复制到卡内收藏夹")
+            }
+        }
+        if (result.copiedPhotos == 0 && result.skippedPhotos == 0 && !result.errorMessage.isNullOrBlank()) {
+            return result.errorMessage
+        }
+        val parts = buildList {
+            if (result.copiedPhotos > 0 || (result.skippedPhotos == 0 && result.failedPhotos == 0)) {
+                add(
+                    AppStrings.get(
+                        R.string.sd_copy_snack_part_copied,
+                        "已复制 %1\$d 张到 CardPick_Picked",
+                        result.copiedPhotos
+                    )
+                )
+            }
+            if (result.skippedPhotos > 0) {
+                add(
+                    AppStrings.get(
+                        R.string.sd_copy_snack_part_skipped,
+                        "跳过 %1\$d 张",
+                        result.skippedPhotos
+                    )
+                )
+            }
+            if (result.failedPhotos > 0) {
+                add(
+                    AppStrings.get(
+                        R.string.sd_copy_snack_part_failed,
+                        "失败 %1\$d 张",
+                        result.failedPhotos
+                    )
+                )
+            }
+        }
+        val sep = AppStrings.get(R.string.sd_copy_snack_sep, "，")
+        return parts.joinToString(sep)
     }
 
     fun exportSingleWithWatermark(photo: SdPhoto, style: WatermarkStyle, metadataHint: PhotoMetadata? = null) {
@@ -2671,6 +2950,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             pendingDeletePhotos = if (clearPendingDelete) emptyList() else state.pendingDeletePhotos,
             pluginPendingUpdatePlan = if (shouldClear) null else state.pluginPendingUpdatePlan,
             pluginSnapshot = if (shouldClear) A7cPluginCardSnapshot.NoCard else state.pluginSnapshot,
+            storageScanState = if (shouldClear) StorageScanUiState.Idle else state.storageScanState,
+            deleteLockedFilesOnClean = if (shouldClear) false else state.deleteLockedFilesOnClean,
             message = nextMessage
         )
     }
@@ -3892,6 +4173,275 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun startStorageScan(force: Boolean = false) {
+        val state = _uiState.value
+        val status = state.pluginSnapshot.connectionStatus
+        if (status == com.cardpick.app.data.PluginCardConnectionStatus.NO_CARD ||
+            status == com.cardpick.app.data.PluginCardConnectionStatus.SAF_SUBDIR_NEED_ROOT
+        ) {
+            return
+        }
+        if (state.isCleaningCard ||
+            state.isRunningDiagnostics ||
+            state.otgHealthState is OtgHealthUiState.Running
+        ) {
+            return
+        }
+        val anchor = captureCardWriteAnchor(state)
+        val existingReady = state.storageScanState as? StorageScanUiState.Ready
+        if (!force && existingReady != null && existingReady.anchor == anchor) {
+            return
+        }
+        storageScanCancelFlag?.set(true)
+        storageScanJob?.cancel()
+        val cancelFlag = AtomicBoolean(false)
+        storageScanCancelFlag = cancelFlag
+        val isPluginCard = status == com.cardpick.app.data.PluginCardConnectionStatus.PLUGIN_CARD
+
+        storageScanJob = viewModelScope.launch {
+            _uiState.update { it.copy(storageScanState = StorageScanUiState.Scanning) }
+            try {
+                val res = SdCardStorageCleanEngine.scanStorage(
+                    context = getApplication(),
+                    isUsbDirectActive = state.isUsbDirectActive,
+                    autoDir = state.autoDir,
+                    treeUri = state.treeUri,
+                    folderName = state.folderName,
+                    isPluginCard = isPluginCard,
+                    isCancelled = { cancelFlag.get() }
+                )
+                if (cancelFlag.get()) {
+                    _uiState.update { cur ->
+                        if (cur.storageScanState is StorageScanUiState.Scanning) {
+                            cur.copy(storageScanState = StorageScanUiState.Idle)
+                        } else cur
+                    }
+                    return@launch
+                }
+                val latest = _uiState.value
+                if (!isCardWriteAnchorStillValid(anchor, latest)) {
+                    _uiState.update { it.copy(storageScanState = StorageScanUiState.Idle) }
+                    return@launch
+                }
+                res.onSuccess { scanResult ->
+                    _uiState.update { cur ->
+                        val prevReady = cur.storageScanState as? StorageScanUiState.Ready
+                        val anchorChanged = prevReady != null && prevReady.anchor != anchor
+                        cur.copy(
+                            storageScanState = StorageScanUiState.Ready(scanResult, anchor),
+                            deleteLockedFilesOnClean = if (anchorChanged) false else cur.deleteLockedFilesOnClean
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            storageScanState = StorageScanUiState.Error(
+                                err.message ?: AppStrings.get(R.string.storage_scan_failed, "存储空间扫描失败")
+                            )
+                        )
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { cur ->
+                    if (cur.storageScanState is StorageScanUiState.Scanning) {
+                        cur.copy(storageScanState = StorageScanUiState.Idle)
+                    } else cur
+                }
+            } finally {
+                if (storageScanCancelFlag === cancelFlag) {
+                    storageScanCancelFlag = null
+                    storageScanJob = null
+                }
+            }
+        }
+    }
+
+    fun cancelStorageScan() {
+        storageScanCancelFlag?.set(true)
+        storageScanJob?.cancel()
+        storageScanJob = null
+        storageScanCancelFlag = null
+        _uiState.update { cur ->
+            if (cur.storageScanState is StorageScanUiState.Scanning) {
+                cur.copy(storageScanState = StorageScanUiState.Idle)
+            } else {
+                cur
+            }
+        }
+    }
+
+    fun setDeleteLockedFilesOnClean(enabled: Boolean) {
+        _uiState.update { it.copy(deleteLockedFilesOnClean = enabled) }
+    }
+
+    fun dismissSafeCleanResult() {
+        _uiState.update { cur ->
+            if (cur.safeCleanPhase is SafeCleanPhase.Finished) {
+                cur.copy(safeCleanPhase = SafeCleanPhase.Idle)
+            } else {
+                cur
+            }
+        }
+    }
+
+    fun cancelSafeCardClean() {
+        val flag = safeCleanCancelFlag ?: return
+        flag.set(true)
+        _uiState.update { cur ->
+            val running = cur.safeCleanPhase as? SafeCleanPhase.Running ?: return@update cur
+            cur.copy(
+                safeCleanPhase = running.copy(
+                    progress = running.progress.copy(stage = SdSafeCleanStage.CANCELLING),
+                    isCancelling = true
+                )
+            )
+        }
+    }
+
+    fun startSafeCardClean() {
+        val state = _uiState.value
+        if (state.isBusy || state.isScanning || state.isRunningDiagnostics ||
+            state.otgHealthState is OtgHealthUiState.Running
+        ) {
+            return
+        }
+        val status = state.pluginSnapshot.connectionStatus
+        if (status == com.cardpick.app.data.PluginCardConnectionStatus.NO_CARD ||
+            status == com.cardpick.app.data.PluginCardConnectionStatus.SAF_SUBDIR_NEED_ROOT
+        ) {
+            return
+        }
+        val ready = state.storageScanState as? StorageScanUiState.Ready ?: return
+        val deleteLocked = state.deleteLockedFilesOnClean
+        val expectedTotalFiles = ready.result.effectiveDeletableFileCount(deleteLocked)
+        if (ready.result.isWriteProtected || expectedTotalFiles <= 0) {
+            return
+        }
+
+        val cardAnchor = captureCardWriteAnchor(state)
+        val isPluginCard = status == com.cardpick.app.data.PluginCardConnectionStatus.PLUGIN_CARD
+        val preCleanPhotos = state.allPhotos
+        val cancelFlag = AtomicBoolean(false)
+        safeCleanCancelFlag = cancelFlag
+
+        cancelStorageScan()
+        loadSourceJob?.cancel()
+        lookLogJob?.cancel()
+
+        safeCleanJob = viewModelScope.launch {
+            var finalResult = SdSafeCleanResult()
+            _uiState.update {
+                it.copy(
+                    isScanning = false,
+                    safeCleanPhase = SafeCleanPhase.Running(
+                        progress = SdSafeCleanProgress(
+                            deletedFiles = 0,
+                            totalFiles = expectedTotalFiles,
+                            freedBytes = 0L,
+                            currentRootName = "",
+                            stage = SdSafeCleanStage.PREPARING
+                        )
+                    )
+                )
+            }
+            try {
+                // Freeze & discard queued XMP writes and await any in-flight write before touching SD card
+                loadGeneration++
+                val nextWriteGen = ++sourceWriteGeneration
+                xmpWriteScheduler.discardPendingAndAwaitInFlight(nextWriteGen)
+
+                if (!isCardWriteAnchorStillValid(cardAnchor, _uiState.value)) {
+                    finalResult = SdSafeCleanResult(
+                        cancelled = true,
+                        errorMessage = AppStrings.get(R.string.plugin_err_card_changed, "存储卡已更换，已取消写入")
+                    )
+                    return@launch
+                }
+
+                finalResult = SdCardStorageCleanEngine.executeSafeClean(
+                    context = getApplication(),
+                    isUsbDirectActive = state.isUsbDirectActive,
+                    autoDir = state.autoDir,
+                    treeUri = state.treeUri,
+                    folderName = state.folderName,
+                    isPluginCard = isPluginCard,
+                    deleteLockedFiles = deleteLocked,
+                    expectedTotalFiles = expectedTotalFiles,
+                    isCancelled = { cancelFlag.get() },
+                    onProgress = { progress ->
+                        _uiState.update { cur ->
+                            val running = cur.safeCleanPhase as? SafeCleanPhase.Running ?: return@update cur
+                            cur.copy(
+                                safeCleanPhase = running.copy(
+                                    progress = if (cancelFlag.get()) {
+                                        progress.copy(stage = SdSafeCleanStage.CANCELLING)
+                                    } else {
+                                        progress
+                                    }
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (ce: CancellationException) {
+                finalResult = finalResult.copy(cancelled = true)
+            } catch (t: Throwable) {
+                finalResult = finalResult.copy(
+                    failedFiles = finalResult.failedFiles + 1,
+                    errorMessage = t.message ?: t.javaClass.simpleName
+                )
+            } finally {
+                withContext(NonCancellable) {
+                    loadSourceJob?.cancel()
+                    lookLogJob?.cancel()
+                    loadGeneration++
+                    advanceSourceWriteGeneration()
+
+                    val deletedKeys = resolveDeletedPhotoKeysAfterClean(preCleanPhotos, finalResult)
+                    if (deletedKeys.isNotEmpty()) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { repo.removeLocalEvaluations(deletedKeys) }
+                        }
+                    }
+                    OtgThumbnailLoader.clearAllCaches(getApplication())
+                    val newCacheBytes = OtgThumbnailLoader.calculateCacheSizeBytes(getApplication())
+
+                    safeCleanCancelFlag = null
+                    safeCleanJob = null
+
+                    _uiState.update { cur ->
+                        applyPostSafeCleanUiReset(
+                            state = cur,
+                            cacheSizeBytes = newCacheBytes,
+                            result = finalResult,
+                            isPluginCard = isPluginCard
+                        )
+                    }
+
+                    if (isCardWriteAnchorStillValid(cardAnchor, _uiState.value)) {
+                        refreshPluginCard()
+                        startStorageScan(force = true)
+                        if (finalResult.cancelled || finalResult.skippedLockedFiles > 0 || finalResult.failedFiles > 0) {
+                            reloadCurrentSourceAfterClean()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reloadCurrentSourceAfterClean() {
+        val state = _uiState.value
+        when {
+            state.isUsbDirectActive -> {
+                val session = UsbDirectDriveManager.getActiveSession() ?: return
+                mountAndLoadUsbDirect(requestPermission = false, trigger = UsbPromptTrigger.AUTO_PASSIVE)
+            }
+            state.autoDir != null -> loadAutoDirectory(state.autoDir, state.folderName)
+            state.treeUri != null -> loadTreeDirectory(state.treeUri)
+        }
+    }
+
     fun showMessage(msg: String) {
         _uiState.update { it.copy(message = msg) }
     }
@@ -3899,6 +4449,69 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun clearMessage() {
         _uiState.update { it.copy(message = null) }
     }
+}
+
+internal fun applyPostSafeCleanUiReset(
+    state: CardPickUiState,
+    cacheSizeBytes: Long,
+    result: SdSafeCleanResult,
+    isPluginCard: Boolean
+): CardPickUiState {
+    return state.copy(
+        isScanning = false,
+        allPhotos = emptyList(),
+        selectedKeys = emptySet(),
+        previewPhotoKey = null,
+        compareMode = CompareModeState.Inactive,
+        pendingDeletePhotos = emptyList(),
+        hasSonyAvfInfo = false,
+        lookLogSnapshot = null,
+        selectedLookFilter = null,
+        importFilter = ImportFilter.ALL,
+        flagFilter = FlagFilter.ALL,
+        selectedStarFilters = emptySet(),
+        cacheSizeBytes = cacheSizeBytes,
+        deleteLockedFilesOnClean = false,
+        storageScanState = StorageScanUiState.Idle,
+        safeCleanPhase = SafeCleanPhase.Finished(
+            result = result,
+            isPluginCard = isPluginCard
+        )
+    )
+}
+
+internal fun resolveDeletedPhotoKeysAfterClean(
+    preCleanPhotos: List<SdPhoto>,
+    result: SdSafeCleanResult,
+    extractRelPath: (SdPhoto) -> String? = { UsbDirectDriveManager.extractRelativePath(it.uri) }
+): Set<String> {
+    if (preCleanPhotos.isEmpty()) return emptySet()
+    return resolveDeletedKeysByDescriptor(
+        preCleanEntries = preCleanPhotos.map { Triple(it.key, it.name, extractRelPath(it)) },
+        result = result
+    )
+}
+
+internal fun resolveDeletedKeysByDescriptor(
+    preCleanEntries: List<Triple<String, String, String?>>,
+    result: SdSafeCleanResult
+): Set<String> {
+    if (preCleanEntries.isEmpty()) return emptySet()
+    if (!result.cancelled && result.skippedLockedFiles == 0 && result.failedFiles == 0) {
+        return preCleanEntries.map { it.first }.toSet()
+    }
+    if (result.deletedRelativePaths.isEmpty()) return emptySet()
+    val deletedLower = result.deletedRelativePaths.map { it.replace('\\', '/').trimStart('/').lowercase() }.toSet()
+    val deletedNamesLower = deletedLower.map { it.substringAfterLast('/') }.toSet()
+    return preCleanEntries.mapNotNull { (key, name, rawRelPath) ->
+        val relPath = rawRelPath?.replace('\\', '/')?.trimStart('/')?.lowercase()
+        val matched = when {
+            relPath != null && relPath in deletedLower -> true
+            else -> name.lowercase() in deletedNamesLower &&
+                deletedLower.any { it.contains("dcim/") && it.endsWith("/${name.lowercase()}") }
+        }
+        if (matched) key else null
+    }.toSet()
 }
 
 internal fun shouldAbortSystemDetectLoop(
@@ -3986,7 +4599,7 @@ internal class AutoDetectCoalescer {
     }
 }
 
-internal data class CardWriteAnchor(
+data class CardWriteAnchor(
     val isUsbDirectActive: Boolean,
     val directSessionId: Long?,
     val directVolumeId: String?,

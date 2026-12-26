@@ -103,6 +103,7 @@ import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
@@ -118,6 +119,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
@@ -135,6 +137,8 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SplitButtonDefaults
+import androidx.compose.material3.SplitButtonLayout
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -215,6 +219,15 @@ import androidx.compose.ui.res.stringResource
 import com.cardpick.app.R
 import com.cardpick.app.data.A7cLookMatch
 import com.cardpick.app.FeatureFlags
+import com.cardpick.app.remote.RemoteConnectErrorDialog
+import com.cardpick.app.remote.RemoteDropletDockContainer
+import com.cardpick.app.remote.RemoteErrorBanner
+import com.cardpick.app.remote.RemoteErrorGuide
+import com.cardpick.app.remote.RemoteOriginContainerOverlay
+import com.cardpick.app.remote.RemoteSessionState
+import com.cardpick.app.remote.RemoteTransferScreen
+import com.cardpick.app.remote.RemoteTransferViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cardpick.app.data.AppLanguage
 import com.cardpick.app.data.AppThemeMode
 import com.cardpick.app.data.BurstDetectionMode
@@ -345,10 +358,117 @@ fun CardPickScreen(
     onChangeLanguage: (AppLanguage) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
+    val remoteVmFactory = remember(context) {
+        RemoteTransferViewModel.factory(context)
+    }
+    val remoteViewModel: RemoteTransferViewModel? = if (FeatureFlags.ENABLE_USB_REMOTE_TRANSFER) {
+        viewModel(factory = remoteVmFactory)
+    } else {
+        null
+    }
+    val remoteUiState = remoteViewModel?.uiState?.collectAsState()?.value
+
+    var bubbleConnectRequested by remember { mutableStateOf(false) }
+    var isRemoteOverlayOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteErrorDialogBanner by remember { mutableStateOf<RemoteErrorBanner?>(null) }
+    var remoteErrorShakeCount by remember { mutableIntStateOf(0) }
+
+    if (remoteViewModel != null) {
+        DisposableEffect(remoteViewModel) {
+            remoteViewModel.startDiscovery()
+            onDispose {
+                if (context.findActivity()?.isChangingConfigurations != true) {
+                    remoteViewModel.onExitScreen()
+                }
+            }
+        }
+    }
+
+    val remoteSessionState = remoteUiState?.sessionState
+    val remoteDetectedDevice = remoteUiState?.detectedDevice
+
+    LaunchedEffect(bubbleConnectRequested, remoteSessionState) {
+        if (!bubbleConnectRequested) return@LaunchedEffect
+        when (remoteSessionState) {
+            is RemoteSessionState.Ready -> {
+                bubbleConnectRequested = false
+                remoteErrorDialogBanner = null
+                isRemoteOverlayOpen = true
+            }
+            is RemoteSessionState.Error -> {
+                bubbleConnectRequested = false
+                remoteErrorShakeCount++
+                remoteErrorDialogBanner = remoteUiState?.errorBanner
+                    ?: RemoteErrorGuide.buildBanner(
+                        kind = remoteSessionState.kind,
+                        codeHex = remoteSessionState.codeHex,
+                        rawMessage = remoteSessionState.message,
+                    )
+            }
+            else -> Unit
+        }
+    }
+
+    LaunchedEffect(isRemoteOverlayOpen, remoteDetectedDevice) {
+        if (remoteDetectedDevice == null) {
+            if (bubbleConnectRequested) {
+                bubbleConnectRequested = false
+            }
+            if (isRemoteOverlayOpen) {
+                isRemoteOverlayOpen = false
+                viewModel.showMessage("相机已断开")
+            }
+        }
+    }
+
     CardPickMainContent(
         state = state,
         currentLanguage = currentLanguage,
         onChangeLanguage = onChangeLanguage,
+        remoteCameraDetected = FeatureFlags.ENABLE_USB_REMOTE_TRANSFER && remoteDetectedDevice != null,
+        isRemoteCameraConnecting = remoteSessionState is RemoteSessionState.Connecting,
+        remoteErrorShakeCount = remoteErrorShakeCount,
+        remoteErrorDialogBanner = remoteErrorDialogBanner,
+        isRemoteOverlayOpen = isRemoteOverlayOpen,
+        onRemoteBubbleClick = {
+            val rvm = remoteViewModel ?: return@CardPickMainContent
+            if (remoteSessionState is RemoteSessionState.Connecting) {
+                bubbleConnectRequested = false
+                rvm.disconnect()
+            } else {
+                remoteErrorDialogBanner = null
+                bubbleConnectRequested = true
+                rvm.connect()
+            }
+        },
+        onDismissRemoteErrorDialog = {
+            remoteErrorDialogBanner = null
+            remoteViewModel?.dismissErrorBanner()
+        },
+        onRetryRemoteConnect = {
+            val rvm = remoteViewModel ?: return@CardPickMainContent
+            remoteErrorDialogBanner = null
+            bubbleConnectRequested = true
+            rvm.connect()
+        },
+        onRequestCloseRemoteOverlay = {
+            isRemoteOverlayOpen = false
+        },
+        onRemoteOverlayClosed = {
+            remoteViewModel?.disconnect()
+        },
+        remoteOverlayContent = { onRequestClose ->
+            if (remoteViewModel != null) {
+                RemoteTransferScreen(
+                    onBack = onRequestClose,
+                    keepDiscoveryOnExit = true,
+                    disconnectOnExit = false,
+                    manageSystemChrome = false,
+                    viewModel = remoteViewModel,
+                )
+            }
+        },
         volumeNavigateEvents = viewModel.volumeNavigateEvents,
         fallbackRecommendationEvents = viewModel.fallbackRecommendationEvents,
         xmpWriteFailureEvents = viewModel.xmpWriteFailureEvents,
@@ -376,6 +496,9 @@ fun CardPickScreen(
         onRequestDeleteSelected = { viewModel.requestDeleteSelected() },
         onImportSelected = { viewModel.importSelected() },
         onExportSelectedWithWatermark = { viewModel.exportSelectedWithWatermark(it) },
+        onPrepareCopyToSd = { viewModel.prepareCopyToSdPreflight() },
+        onStartCopySelectedToSd = { viewModel.startCopySelectedToSd(it) },
+        onCancelCopyToSd = { viewModel.cancelCopyToSd() },
         onToggleRotateLandscape = { viewModel.toggleRotateLandscapeInPortrait() },
         onSetRating = { photo, stars -> viewModel.setPhotoRating(photo, stars) },
         onToggleFlag = { photo, flag -> viewModel.togglePhotoFlag(photo, flag) },
@@ -429,6 +552,12 @@ fun CardPickScreen(
         onImportPluginBin = { dir, uri, name, overwrite -> viewModel.importPluginBin(dir, uri, name, overwrite) },
         onRenamePluginBin = { dir, oldName, newInput -> viewModel.renamePluginBin(dir, oldName, newInput) },
         onDeletePluginBin = { dir, name -> viewModel.deletePluginBin(dir, name) },
+        onStartStorageScan = { force -> viewModel.startStorageScan(force) },
+        onCancelStorageScan = { viewModel.cancelStorageScan() },
+        onToggleDeleteLockedFiles = { viewModel.setDeleteLockedFilesOnClean(it) },
+        onStartSafeCardClean = { viewModel.startSafeCardClean() },
+        onCancelSafeCardClean = { viewModel.cancelSafeCardClean() },
+        onDismissSafeCleanResult = { viewModel.dismissSafeCleanResult() },
         onCheckAppUpdate = { viewModel.checkForAppUpdate(manual = true) },
         onOpenAppUpdateDialog = { viewModel.openAppUpdateDialog() },
         onDismissAppUpdateDialog = { viewModel.dismissAppUpdateDialog() },
@@ -474,6 +603,9 @@ internal fun CardPickMainContent(
     onRequestDeleteSelected: () -> Unit = {},
     onImportSelected: () -> Unit = {},
     onExportSelectedWithWatermark: (WatermarkStyle) -> Unit = {},
+    onPrepareCopyToSd: () -> Unit = {},
+    onStartCopySelectedToSd: (com.cardpick.app.data.SdCopyOptions) -> Unit = {},
+    onCancelCopyToSd: () -> Unit = {},
     onToggleRotateLandscape: () -> Unit = {},
     onSetRating: (SdPhoto, Int) -> Unit = { _, _ -> },
     onToggleFlag: (SdPhoto, PhotoFlag) -> Unit = { _, _ -> },
@@ -527,18 +659,37 @@ internal fun CardPickMainContent(
     onImportPluginBin: (String, android.net.Uri, String, Boolean) -> Unit = { _, _, _, _ -> },
     onRenamePluginBin: (String, String, String) -> Unit = { _, _, _ -> },
     onDeletePluginBin: (String, String) -> Unit = { _, _ -> },
+    onStartStorageScan: (Boolean) -> Unit = {},
+    onCancelStorageScan: () -> Unit = {},
+    onToggleDeleteLockedFiles: (Boolean) -> Unit = {},
+    onStartSafeCardClean: () -> Unit = {},
+    onCancelSafeCardClean: () -> Unit = {},
+    onDismissSafeCleanResult: () -> Unit = {},
     onCheckAppUpdate: () -> Unit = {},
     onOpenAppUpdateDialog: () -> Unit = {},
     onDismissAppUpdateDialog: () -> Unit = {},
     onIgnoreAppUpdate: () -> Unit = {},
     onStartAppUpdateDownload: () -> Unit = {},
     onCancelAppUpdateDownload: () -> Unit = {},
-    onRequestInstallAppUpdate: (() -> Unit, (java.io.File) -> Unit) -> Unit = { _, _ -> }
+    onRequestInstallAppUpdate: (() -> Unit, (java.io.File) -> Unit) -> Unit = { _, _ -> },
+    remoteCameraDetected: Boolean = false,
+    isRemoteCameraConnecting: Boolean = false,
+    remoteErrorShakeCount: Int = 0,
+    remoteErrorDialogBanner: RemoteErrorBanner? = null,
+    isRemoteOverlayOpen: Boolean = false,
+    onRemoteBubbleClick: () -> Unit = {},
+    onDismissRemoteErrorDialog: () -> Unit = {},
+    onRetryRemoteConnect: () -> Unit = {},
+    onRequestCloseRemoteOverlay: () -> Unit = {},
+    onRemoteOverlayClosed: () -> Unit = {},
+    remoteOverlayContent: @Composable (onBack: () -> Unit) -> Unit = {},
+    remotePreviewRingProgress: Float? = null,
+    remotePreviewEntryFlashAlpha: Float = 0f
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val comparePicking = state.compareMode as? CompareModeState.PickingSecond
     val compareActive = state.compareMode as? CompareModeState.Active
-    val showBottomPill = comparePicking == null && (state.selectedKeys.isNotEmpty() || state.isImporting || state.isDeleting)
+    val showBottomPill = comparePicking == null && (state.selectedKeys.isNotEmpty() || state.isImporting || state.isDeleting || state.isCopyingToSd)
     val density = LocalDensity.current
     @Suppress("DEPRECATION")
     val gridState = rememberLazyGridState(
@@ -590,6 +741,7 @@ internal fun CardPickMainContent(
     var isCompareDarkActive by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showBatchWatermarkSheet by remember { mutableStateOf(false) }
+    var showCopyToSdSheet by remember { mutableStateOf(false) }
     var compareAnchorDockRect by remember { mutableStateOf<Rect?>(null) }
     var compareSecondStartRect by remember { mutableStateOf<Rect?>(null) }
     var previewReturnFromDockRect by remember { mutableStateOf<Rect?>(null) }
@@ -607,6 +759,9 @@ internal fun CardPickMainContent(
     var openBurstGroupId by remember { mutableStateOf<String?>(null) }
     var openBurstSourceRect by remember { mutableStateOf<Rect?>(null) }
     var burstFocusProgress by remember { mutableFloatStateOf(0f) }
+    var remoteBubbleBounds by remember { mutableStateOf<Rect?>(null) }
+    var isRemoteOverlayActive by remember { mutableStateOf(false) }
+    val remoteOverlayProgressState = remember { mutableFloatStateOf(0f) }
     var isRefiningBurstOriginal by remember { mutableStateOf(false) }
 
     val burstDetectionMode = state.settings.burstDetectionMode
@@ -939,6 +1094,7 @@ internal fun CardPickMainContent(
         state.selectedKeys.isEmpty() &&
         !showFilterSheet &&
         !showBatchWatermarkSheet &&
+        !showCopyToSdSheet &&
         state.pendingDeletePhotos.isEmpty() &&
         !state.isRunningDiagnostics &&
         state.otgHealthState !is OtgHealthUiState.Running &&
@@ -1094,7 +1250,7 @@ internal fun CardPickMainContent(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val bp = burstFocusProgress.coerceIn(0f, 1f)
+                    val bp = maxOf(burstFocusProgress, remoteOverlayProgressState.floatValue).coerceIn(0f, 1f)
                     if (bp > 0.001f) {
                         val sinkScale = lerpFloat(1f, 0.94f, bp)
                         scaleX = sinkScale
@@ -1432,6 +1588,12 @@ internal fun CardPickMainContent(
                                 pendingUpdatePlan = state.pluginPendingUpdatePlan,
                                 assetLibraryScan = state.assetLibraryScan,
                                 isLoadingAssetLibrary = state.isLoadingAssetLibrary,
+                                storageScanState = state.storageScanState,
+                                safeCleanPhase = state.safeCleanPhase,
+                                deleteLockedFilesOnClean = state.deleteLockedFilesOnClean,
+                                isGlobalBusy = state.isBusy,
+                                isGlobalScanning = state.isScanning,
+                                isRunningDiagnostics = state.isRunningDiagnostics,
                                 topPadding = statusBarTop,
                                 onRequestAllFilesAccess = onRequestAllFilesAccess,
                                 onPickDirectory = onPickDirectory,
@@ -1463,6 +1625,12 @@ internal fun CardPickMainContent(
                                 onImportBin = onImportPluginBin,
                                 onRenameBin = onRenamePluginBin,
                                 onDeleteBin = onDeletePluginBin,
+                                onStartStorageScan = onStartStorageScan,
+                                onCancelStorageScan = onCancelStorageScan,
+                                onToggleDeleteLockedFiles = onToggleDeleteLockedFiles,
+                                onStartSafeCardClean = onStartSafeCardClean,
+                                onCancelSafeCardClean = onCancelSafeCardClean,
+                                onDismissSafeCleanResult = onDismissSafeCleanResult,
                                 onShowMessage = onShowMessage
                             )
                         } else {
@@ -1504,12 +1672,17 @@ internal fun CardPickMainContent(
 
                     // Unified M3 Expressive bottom floating dock: morphs smoothly between 3-tab Nav Dock and Batch Action Pill
                     val showFloatingNav = !showBottomPill && comparePicking == null && !(activeTab == 2 && isSettingsInSubPage)
+                    val dockHorizontalPadding by animateDpAsState(
+                        targetValue = if (showBottomPill) 14.dp else 20.dp,
+                        animationSpec = ExpressiveMotion.SpatialDpDefault,
+                        label = "dockHorizontalPadding"
+                    )
                     Box(
                         contentAlignment = Alignment.BottomCenter,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
-                            .padding(horizontal = 20.dp, vertical = 14.dp)
+                            .padding(horizontal = dockHorizontalPadding, vertical = 14.dp)
                     ) {
                         AnimatedVisibility(
                             visible = showFloatingNav,
@@ -1523,34 +1696,45 @@ internal fun CardPickMainContent(
                             ) + fadeOut(tween(120))
                         ) {
                             val cardPickColors = LocalCardPickColors.current
-                            ExpressiveFloatingNavDock(
-                                destinations = listOf(
-                                    ExpressiveNavDestination(
-                                        label = stringResource(R.string.nav_photos),
-                                        icon = Icons.Rounded.PhotoLibrary,
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        selectedContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            RemoteDropletDockContainer(
+                                cameraDetected = remoteCameraDetected,
+                                isConnecting = isRemoteCameraConnecting,
+                                errorFeedbackTrigger = remoteErrorShakeCount,
+                                hideBubbleForOverlay = isRemoteOverlayActive,
+                                onBubbleClick = onRemoteBubbleClick,
+                                onBubbleBoundsChanged = { remoteBubbleBounds = it },
+                                previewEntryFlashAlpha = remotePreviewEntryFlashAlpha,
+                                previewRingProgress = remotePreviewRingProgress
+                            ) {
+                                ExpressiveFloatingNavDock(
+                                    destinations = listOf(
+                                        ExpressiveNavDestination(
+                                            label = stringResource(R.string.nav_photos),
+                                            icon = Icons.Rounded.PhotoLibrary,
+                                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            selectedContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                        ),
+                                        ExpressiveNavDestination(
+                                            label = stringResource(R.string.nav_plugins),
+                                            icon = Icons.Rounded.Extension,
+                                            selectedContainerColor = cardPickColors.emerald.container,
+                                            selectedContentColor = cardPickColors.emerald.onContainer
+                                        ),
+                                        ExpressiveNavDestination(
+                                            label = stringResource(R.string.nav_settings),
+                                            icon = Icons.Rounded.Settings,
+                                            selectedContainerColor = cardPickColors.amber.container,
+                                            selectedContentColor = cardPickColors.amber.onContainer
+                                        )
                                     ),
-                                    ExpressiveNavDestination(
-                                        label = stringResource(R.string.nav_plugins),
-                                        icon = Icons.Rounded.Extension,
-                                        selectedContainerColor = cardPickColors.emerald.container,
-                                        selectedContentColor = cardPickColors.emerald.onContainer
-                                    ),
-                                    ExpressiveNavDestination(
-                                        label = stringResource(R.string.nav_settings),
-                                        icon = Icons.Rounded.Settings,
-                                        selectedContainerColor = cardPickColors.amber.container,
-                                        selectedContentColor = cardPickColors.amber.onContainer
-                                    )
-                                ),
-                                selectedIndex = activeTab,
-                                onSelect = { targetPage ->
-                                    if (allowTopTabSwitch) {
-                                        activeTab = targetPage
+                                    selectedIndex = activeTab,
+                                    onSelect = { targetPage ->
+                                        if (allowTopTabSwitch) {
+                                            activeTab = targetPage
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
 
                         AnimatedVisibility(
@@ -1572,10 +1756,19 @@ internal fun CardPickMainContent(
                                 isDeleting = state.isDeleting,
                                 deleteCompleted = state.deleteCompleted,
                                 deleteTotal = state.deleteTotal,
+                                isCopyingToSd = state.isCopyingToSd,
+                                copyCompleted = state.copyToSdCompleted,
+                                copyTotal = state.copyToSdTotal,
+                                isCopySheetOpen = showCopyToSdSheet,
                                 onClear = onClearSelection,
                                 onDelete = onRequestDeleteSelected,
                                 onWatermarkExport = { showBatchWatermarkSheet = true },
-                                onImport = onImportSelected
+                                onImport = onImportSelected,
+                                onOpenCopyToSdSheet = {
+                                    onPrepareCopyToSd()
+                                    showCopyToSdSheet = true
+                                },
+                                onCancelCopyToSd = onCancelCopyToSd
                             )
                         }
                     }
@@ -1825,6 +2018,27 @@ internal fun CardPickMainContent(
             )
         }
 
+        // Origin-to-fullscreen Remote Transfer overlay expanding directly out of the split camera bubble
+        RemoteOriginContainerOverlay(
+            visible = isRemoteOverlayOpen,
+            originRect = remoteBubbleBounds,
+            rootOffset = rootOffset,
+            rootSize = rootSize,
+            onActiveChanged = { isRemoteOverlayActive = it },
+            onProgressChanged = { remoteOverlayProgressState.floatValue = it },
+            onRequestClose = onRequestCloseRemoteOverlay,
+            onClosed = onRemoteOverlayClosed,
+            content = remoteOverlayContent
+        )
+
+        if (remoteErrorDialogBanner != null) {
+            RemoteConnectErrorDialog(
+                banner = remoteErrorDialogBanner,
+                onRetry = onRetryRemoteConnect,
+                onDismiss = onDismissRemoteErrorDialog
+            )
+        }
+
         // Root-level M3 Expressive floating capsule SnackbarHost: always visible above Grid, FullScreen Preview, and Settings
         SnackbarHost(
             hostState = snackbarHostState,
@@ -1882,6 +2096,23 @@ internal fun CardPickMainContent(
                 onConfirm = { style ->
                     showBatchWatermarkSheet = false
                     onExportSelectedWithWatermark(style)
+                }
+            )
+        }
+
+        if (showCopyToSdSheet && state.selectedKeys.isNotEmpty()) {
+            val selectedPhotos = remember(state.allPhotos, state.selectedKeys) {
+                state.allPhotos.filter { it.key in state.selectedKeys }
+            }
+            SdCardCopySheet(
+                selectedPhotos = selectedPhotos,
+                preflight = state.sdCopyPreflight,
+                isBusy = state.isBusy,
+                onDismiss = { showCopyToSdSheet = false },
+                onReauthorizeSafRoot = onPickDirectory,
+                onStartCopy = { options ->
+                    showCopyToSdSheet = false
+                    onStartCopySelectedToSd(options)
                 }
             )
         }
@@ -3521,6 +3752,7 @@ private fun PhotoGridCell(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun FloatingActionPillBar(
     selectedCount: Int,
@@ -3530,10 +3762,16 @@ private fun FloatingActionPillBar(
     isDeleting: Boolean,
     deleteCompleted: Int,
     deleteTotal: Int,
+    isCopyingToSd: Boolean = false,
+    copyCompleted: Int = 0,
+    copyTotal: Int = 0,
+    isCopySheetOpen: Boolean = false,
     onClear: () -> Unit,
     onDelete: () -> Unit,
     onWatermarkExport: () -> Unit,
-    onImport: () -> Unit
+    onImport: () -> Unit,
+    onOpenCopyToSdSheet: () -> Unit = {},
+    onCancelCopyToSd: () -> Unit = {}
 ) {
     Surface(
         shape = RoundedCornerShape(32.dp),
@@ -3542,7 +3780,7 @@ private fun FloatingActionPillBar(
         shadowElevation = 10.dp,
         modifier = Modifier.fillMaxWidth()
     ) {
-        val isBusy = isImporting || isDeleting
+        val isBusy = isImporting || isDeleting || isCopyingToSd
         AnimatedContent(
             targetState = isBusy,
             transitionSpec = {
@@ -3559,9 +3797,23 @@ private fun FloatingActionPillBar(
                 )
         ) { busy ->
             if (busy) {
-                val label = stringResource(if (isDeleting) R.string.progress_deleting else R.string.progress_importing)
-                val completed = if (isDeleting) deleteCompleted else importCompleted
-                val total = if (isDeleting) deleteTotal else importTotal
+                val label = stringResource(
+                    when {
+                        isDeleting -> R.string.progress_deleting
+                        isCopyingToSd -> R.string.progress_copying_to_sd
+                        else -> R.string.progress_importing
+                    }
+                )
+                val completed = when {
+                    isDeleting -> deleteCompleted
+                    isCopyingToSd -> copyCompleted
+                    else -> importCompleted
+                }
+                val total = when {
+                    isDeleting -> deleteTotal
+                    isCopyingToSd -> copyTotal
+                    else -> importTotal
+                }
                 val accentColor by animateColorAsState(
                     targetValue = if (isDeleting) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     animationSpec = tween(220),
@@ -3577,7 +3829,7 @@ private fun FloatingActionPillBar(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 22.dp, vertical = 16.dp)
+                        .padding(horizontal = 20.dp, vertical = 14.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3587,14 +3839,35 @@ private fun FloatingActionPillBar(
                         Text(
                             text = label,
                             style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
-                        Text(
-                            text = "$completed / $total",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = accentColor,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "$completed / $total",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = accentColor,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (isCopyingToSd) {
+                                TextButton(
+                                    onClick = onCancelCopyToSd,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.common_cancel),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                     ExpressiveLinearWavyProgress(
@@ -3605,84 +3878,169 @@ private fun FloatingActionPillBar(
                     )
                 }
             } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val compactWidth = maxWidth < 360.dp
+                    val actionGap = if (compactWidth) 4.dp else 6.dp
+                    val splitHeight = 40.dp
+                    val trailingChevronRotation by animateFloatAsState(
+                        targetValue = if (isCopySheetOpen) 180f else 0f,
+                        animationSpec = ExpressiveMotion.SpatialFast,
+                        label = "splitChevronRotation"
+                    )
+
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = if (compactWidth) 4.dp else 8.dp,
+                                end = if (compactWidth) 8.dp else 10.dp,
+                                top = 8.dp,
+                                bottom = 8.dp
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f, fill = false)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        IconButton(onClick = onClear) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = stringResource(R.string.action_clear_selection_cd)
-                            )
-                        }
-                        AnimatedContent(
-                            targetState = selectedCount,
-                            transitionSpec = {
-                                val up = targetState > initialState
-                                (slideInVertically(tween(180)) { if (up) it / 2 else -it / 2 } + fadeIn(tween(180))) togetherWith
-                                    (slideOutVertically(tween(140)) { if (up) -it / 2 else it / 2 } + fadeOut(tween(140)))
-                            },
-                            label = "selectedCountAnim"
-                        ) { count ->
-                            Text(
-                                text = stringResource(R.string.selected_count, count),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        FilledTonalIconButton(
-                            onClick = onDelete,
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .padding(end = 4.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = stringResource(R.string.action_delete_with_related_cd)
-                            )
+                            IconButton(
+                                onClick = onClear,
+                                modifier = Modifier.size(if (compactWidth) 36.dp else 40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.action_clear_selection_cd),
+                                    modifier = Modifier.size(if (compactWidth) 19.dp else 20.dp)
+                                )
+                            }
+                            AnimatedContent(
+                                targetState = selectedCount,
+                                transitionSpec = {
+                                    val up = targetState > initialState
+                                    (slideInVertically(tween(180)) { if (up) it / 2 else -it / 2 } + fadeIn(tween(180))) togetherWith
+                                        (slideOutVertically(tween(140)) { if (up) -it / 2 else it / 2 } + fadeOut(tween(140)))
+                                },
+                                label = "selectedCountAnim"
+                            ) { count ->
+                                Text(
+                                    text = stringResource(R.string.selected_count, count),
+                                    style = if (compactWidth) {
+                                        MaterialTheme.typography.labelLarge
+                                    } else {
+                                        MaterialTheme.typography.titleSmall
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
 
-                        FilledTonalButton(
-                            onClick = onWatermarkExport,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(actionGap)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.action_watermark), maxLines = 1, softWrap = false)
-                        }
+                            FilledTonalIconButton(
+                                onClick = onDelete,
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                                    contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                ),
+                                modifier = Modifier.size(splitHeight)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = stringResource(R.string.action_delete_with_related_cd),
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
 
-                        Button(
-                            onClick = onImport,
-                            shape = CircleShape,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(17.dp)
+                            FilledTonalButton(
+                                onClick = onWatermarkExport,
+                                shape = CircleShape,
+                                contentPadding = PaddingValues(
+                                    horizontal = if (compactWidth) 9.dp else 12.dp,
+                                    vertical = 0.dp
+                                ),
+                                modifier = Modifier.height(splitHeight)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(if (compactWidth) 3.dp else 4.dp))
+                                Text(
+                                    text = stringResource(R.string.action_watermark),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+
+                            SplitButtonLayout(
+                                spacing = SplitButtonDefaults.Spacing,
+                                leadingButton = {
+                                    SplitButtonDefaults.LeadingButton(
+                                        onClick = onImport,
+                                        shapes = SplitButtonDefaults.leadingButtonShapesFor(splitHeight),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(
+                                            start = if (compactWidth) 10.dp else 13.dp,
+                                            end = if (compactWidth) 8.dp else 10.dp,
+                                            top = 0.dp,
+                                            bottom = 0.dp
+                                        ),
+                                        modifier = Modifier.height(splitHeight)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(if (compactWidth) 3.dp else 4.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_import),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                },
+                                trailingButton = {
+                                    SplitButtonDefaults.TrailingButton(
+                                        checked = isCopySheetOpen,
+                                        onCheckedChange = { onOpenCopyToSdSheet() },
+                                        shapes = SplitButtonDefaults.trailingButtonShapesFor(splitHeight),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 0.dp),
+                                        modifier = Modifier
+                                            .height(splitHeight)
+                                            .widthIn(min = 34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = stringResource(R.string.action_copy_to_sd_cd),
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .graphicsLayer {
+                                                    rotationZ = trailingChevronRotation
+                                                }
+                                        )
+                                    }
+                                }
                             )
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.action_import), maxLines = 1, softWrap = false)
                         }
                     }
                 }

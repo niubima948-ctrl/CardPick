@@ -1062,3 +1062,335 @@ Java_com_cardpick_app_data_FatFsNativeBridge_nativeSync(
     pthread_mutex_unlock(&g_mutex);
     return (jint)fr;
 }
+
+#define CP_STREAM_BUF_SIZE 65536U
+#define CP_EOI_TAIL_SCAN_BYTES 4096U
+#define CP_PROGRESS_THROTTLE_BYTES (512U * 1024U)
+
+#define CP_FR_CANCELLED 100
+#define CP_FR_CORRUPT_JPEG 101
+#define CP_FR_SIZE_MISMATCH 102
+#define CP_FR_DISK_FULL 103
+
+static int stream_cb_is_cancelled(JNIEnv *env, jobject cb, jmethodID mid_is_cancelled) {
+    if (cb == NULL || mid_is_cancelled == NULL) return 0;
+    jboolean cancelled = (*env)->CallBooleanMethod(env, cb, mid_is_cancelled);
+    if ((*env)->ExceptionCheck(env)) {
+        capture_pending_exception(env);
+        return 1;
+    }
+    return (cancelled == JNI_TRUE) ? 1 : 0;
+}
+
+static void stream_cb_on_progress(
+    JNIEnv *env, jobject cb, jmethodID mid_on_progress, uint64_t copied, uint64_t total
+) {
+    if (cb == NULL || mid_on_progress == NULL) return;
+    (*env)->CallVoidMethod(env, cb, mid_on_progress, (jlong)copied, (jlong)total);
+    if ((*env)->ExceptionCheck(env)) {
+        capture_pending_exception(env);
+    }
+}
+
+static int has_jpeg_eoi_tail(const uint8_t *tail, size_t len) {
+    if (len < 2U) return 0;
+    for (size_t i = len - 2U; ; i--) {
+        if (tail[i] == 0xFFU && tail[i + 1U] == 0xD9U) {
+            return 1;
+        }
+        if (i == 0U) break;
+    }
+    return 0;
+}
+
+/*
+ * Native 64 KiB dual-handle same-card streaming copy inside an already-mounted FatFs session.
+ * - Uses fixed 64 KiB heap buffer (never allocates whole-file buffer, supports >64 MB RAW files).
+ * - Checks callback.isCancelled() at every 64 KiB chunk boundary; immediately closes handles and
+ *   unlinks dstTmpPath on cancel, short write (disk full), I/O error, or JPEG validation failure.
+ * - For JPEG files (verifyJpeg == JNI_TRUE), validates SOI (FF D8) on first bytes and EOI (FF D9)
+ *   within a 4096-byte trailing sliding window without any full-file read-back.
+ * - Calls f_sync(dst), closes both handles, then commits atomically via f_rename(tmp -> final).
+ */
+JNIEXPORT jint JNICALL
+Java_com_cardpick_app_data_FatFsNativeBridge_nativeCopyFileStream(
+    JNIEnv *env,
+    jobject thiz,
+    jbyteArray jSrcPath,
+    jbyteArray jDstTmpPath,
+    jbyteArray jDstFinalPath,
+    jboolean verifyJpeg,
+    jobject callback,
+    jlongArray outBytesCopied
+) {
+    (void)thiz;
+    if (jSrcPath == NULL || jDstTmpPath == NULL || jDstFinalPath == NULL ||
+        outBytesCopied == NULL || (*env)->GetArrayLength(env, outBytesCopied) < 1) {
+        return (jint)FR_INVALID_PARAMETER;
+    }
+
+    pthread_mutex_lock(&g_mutex);
+    if (!g_mounted) {
+        pthread_mutex_unlock(&g_mutex);
+        return (jint)FR_NOT_READY;
+    }
+    g_env = env;
+    clear_pending_exception(env);
+
+    char *src_path = NULL;
+    char *tmp_path = NULL;
+    char *final_path = NULL;
+    uint8_t *buf = NULL;
+    uint8_t *tail_ring = NULL;
+    FIL *src_fil = NULL;
+    FIL *dst_fil = NULL;
+    int src_open = 0;
+    int dst_open = 0;
+    int tmp_created = 0;
+    int result_code = (int)FR_OK;
+    uint64_t total_copied = 0ULL;
+    jmethodID mid_is_cancelled = NULL;
+    jmethodID mid_on_progress = NULL;
+
+    FRESULT path_fr = FR_OK;
+    src_path = copy_utf8_path(env, jSrcPath, &path_fr);
+    if (src_path == NULL) {
+        result_code = (int)path_fr;
+        goto cleanup;
+    }
+    tmp_path = copy_utf8_path(env, jDstTmpPath, &path_fr);
+    if (tmp_path == NULL) {
+        result_code = (int)path_fr;
+        goto cleanup;
+    }
+    final_path = copy_utf8_path(env, jDstFinalPath, &path_fr);
+    if (final_path == NULL) {
+        result_code = (int)path_fr;
+        goto cleanup;
+    }
+    if (strcmp(src_path, tmp_path) == 0 || strcmp(src_path, final_path) == 0) {
+        result_code = (int)FR_INVALID_PARAMETER;
+        goto cleanup;
+    }
+
+    if (callback != NULL) {
+        jclass cb_cls = (*env)->GetObjectClass(env, callback);
+        if (cb_cls == NULL || (*env)->ExceptionCheck(env)) {
+            capture_pending_exception(env);
+            result_code = (int)FR_INT_ERR;
+            goto cleanup;
+        }
+        mid_is_cancelled = (*env)->GetMethodID(env, cb_cls, "isCancelled", "()Z");
+        if (mid_is_cancelled == NULL || (*env)->ExceptionCheck(env)) {
+            capture_pending_exception(env);
+            (*env)->DeleteLocalRef(env, cb_cls);
+            result_code = (int)FR_INT_ERR;
+            goto cleanup;
+        }
+        mid_on_progress = (*env)->GetMethodID(env, cb_cls, "onProgress", "(JJ)V");
+        if (mid_on_progress == NULL || (*env)->ExceptionCheck(env)) {
+            capture_pending_exception(env);
+            (*env)->DeleteLocalRef(env, cb_cls);
+            result_code = (int)FR_INT_ERR;
+            goto cleanup;
+        }
+        (*env)->DeleteLocalRef(env, cb_cls);
+    }
+
+    if (stream_cb_is_cancelled(env, callback, mid_is_cancelled)) {
+        result_code = (g_pending_exception != NULL) ? (int)FR_INT_ERR : CP_FR_CANCELLED;
+        goto cleanup;
+    }
+
+    buf = (uint8_t *)malloc(CP_STREAM_BUF_SIZE);
+    src_fil = (FIL *)calloc(1U, sizeof(FIL));
+    dst_fil = (FIL *)calloc(1U, sizeof(FIL));
+    if (verifyJpeg == JNI_TRUE) {
+        tail_ring = (uint8_t *)malloc(CP_EOI_TAIL_SCAN_BYTES);
+    }
+    if (buf == NULL || src_fil == NULL || dst_fil == NULL ||
+        (verifyJpeg == JNI_TRUE && tail_ring == NULL)) {
+        result_code = (int)FR_NOT_ENOUGH_CORE;
+        goto cleanup;
+    }
+
+    FRESULT fr = f_open(src_fil, src_path, FA_READ);
+    if (fr != FR_OK) {
+        result_code = (int)fr;
+        goto cleanup;
+    }
+    src_open = 1;
+
+    uint64_t expected_size = (uint64_t)f_size(src_fil);
+    if (verifyJpeg == JNI_TRUE && expected_size < 4ULL) {
+        result_code = CP_FR_CORRUPT_JPEG;
+        goto cleanup;
+    }
+
+    /* Best-effort cleanup of any stale temp artifact before opening */
+    (void)f_chmod(tmp_path, 0, AM_RDO);
+    if (g_pending_exception != NULL) {
+        result_code = (int)FR_DISK_ERR;
+        goto cleanup;
+    }
+    (void)f_unlink(tmp_path);
+    if (g_pending_exception != NULL) {
+        result_code = (int)FR_DISK_ERR;
+        goto cleanup;
+    }
+
+    fr = f_open(dst_fil, tmp_path, FA_CREATE_ALWAYS | FA_WRITE);
+    if (fr != FR_OK) {
+        result_code = (int)fr;
+        goto cleanup;
+    }
+    dst_open = 1;
+    tmp_created = 1;
+
+    uint8_t head[2] = {0, 0};
+    size_t head_filled = 0U;
+    size_t tail_valid_len = 0U;
+    uint64_t last_reported = 0ULL;
+
+    while (total_copied < expected_size) {
+        if (stream_cb_is_cancelled(env, callback, mid_is_cancelled)) {
+            result_code = (g_pending_exception != NULL) ? (int)FR_INT_ERR : CP_FR_CANCELLED;
+            break;
+        }
+
+        uint64_t remaining = expected_size - total_copied;
+        UINT to_read = (UINT)(remaining > (uint64_t)CP_STREAM_BUF_SIZE
+            ? CP_STREAM_BUF_SIZE
+            : (UINT)remaining);
+        UINT br = 0;
+        FRESULT rfr = f_read(src_fil, buf, to_read, &br);
+        if (rfr != FR_OK) {
+            result_code = (int)rfr;
+            break;
+        }
+        if (br == 0) {
+            result_code = CP_FR_SIZE_MISMATCH;
+            break;
+        }
+
+        UINT bw = 0;
+        FRESULT wfr = f_write(dst_fil, buf, br, &bw);
+        if (wfr != FR_OK) {
+            result_code = (int)wfr;
+            break;
+        }
+        if (bw != br) {
+            /* ChaN FatFs reports disk full via short write (bw < br) */
+            result_code = CP_FR_DISK_FULL;
+            break;
+        }
+
+        if (verifyJpeg == JNI_TRUE) {
+            if (head_filled < 2U) {
+                size_t take = 2U - head_filled;
+                if (take > (size_t)bw) take = (size_t)bw;
+                memcpy(head + head_filled, buf, take);
+                head_filled += take;
+            }
+            if ((size_t)bw >= CP_EOI_TAIL_SCAN_BYTES) {
+                memcpy(tail_ring, buf + ((size_t)bw - CP_EOI_TAIL_SCAN_BYTES), CP_EOI_TAIL_SCAN_BYTES);
+                tail_valid_len = CP_EOI_TAIL_SCAN_BYTES;
+            } else if (tail_valid_len + (size_t)bw <= CP_EOI_TAIL_SCAN_BYTES) {
+                memcpy(tail_ring + tail_valid_len, buf, (size_t)bw);
+                tail_valid_len += (size_t)bw;
+            } else {
+                size_t keep = CP_EOI_TAIL_SCAN_BYTES - (size_t)bw;
+                memmove(tail_ring, tail_ring + (tail_valid_len - keep), keep);
+                memcpy(tail_ring + keep, buf, (size_t)bw);
+                tail_valid_len = CP_EOI_TAIL_SCAN_BYTES;
+            }
+        }
+
+        total_copied += (uint64_t)bw;
+
+        if (total_copied == expected_size ||
+            (total_copied - last_reported) >= (uint64_t)CP_PROGRESS_THROTTLE_BYTES) {
+            last_reported = total_copied;
+            stream_cb_on_progress(env, callback, mid_on_progress, total_copied, expected_size);
+            if (g_pending_exception != NULL) {
+                result_code = (int)FR_INT_ERR;
+                break;
+            }
+        }
+    }
+
+    if (result_code == (int)FR_OK) {
+        if (total_copied != expected_size) {
+            result_code = CP_FR_SIZE_MISMATCH;
+        } else if (verifyJpeg == JNI_TRUE) {
+            if (head_filled < 2U || head[0] != 0xFFU || head[1] != 0xD8U ||
+                !has_jpeg_eoi_tail(tail_ring, tail_valid_len)) {
+                result_code = CP_FR_CORRUPT_JPEG;
+            }
+        }
+    }
+
+    if (result_code == (int)FR_OK && stream_cb_is_cancelled(env, callback, mid_is_cancelled)) {
+        result_code = (g_pending_exception != NULL) ? (int)FR_INT_ERR : CP_FR_CANCELLED;
+    }
+
+    if (result_code == (int)FR_OK) {
+        FRESULT sync_fr = f_sync(dst_fil);
+        if (sync_fr != FR_OK) {
+            result_code = (int)sync_fr;
+        }
+    }
+
+    if (dst_open) {
+        FRESULT close_dst_fr = f_close(dst_fil);
+        dst_open = 0;
+        if (result_code == (int)FR_OK && close_dst_fr != FR_OK) {
+            result_code = (int)close_dst_fr;
+        }
+    }
+    if (src_open) {
+        (void)f_close(src_fil);
+        src_open = 0;
+    }
+
+    if (result_code == (int)FR_OK) {
+        FRESULT rename_fr = f_rename(tmp_path, final_path);
+        if (rename_fr != FR_OK) {
+            result_code = (int)rename_fr;
+        } else {
+            tmp_created = 0;
+        }
+    }
+
+cleanup:
+    if (dst_open && dst_fil != NULL) {
+        (void)f_close(dst_fil);
+    }
+    if (src_open && src_fil != NULL) {
+        (void)f_close(src_fil);
+    }
+    if (tmp_created && tmp_path != NULL && g_pending_exception == NULL) {
+        (void)f_unlink(tmp_path);
+    }
+
+    if (!(*env)->ExceptionCheck(env)) {
+        jlong copied_val = (jlong)total_copied;
+        (*env)->SetLongArrayRegion(env, outBytesCopied, 0, 1, &copied_val);
+        if ((*env)->ExceptionCheck(env)) {
+            capture_pending_exception(env);
+        }
+    }
+
+    if (buf != NULL) free(buf);
+    if (tail_ring != NULL) free(tail_ring);
+    if (src_fil != NULL) free(src_fil);
+    if (dst_fil != NULL) free(dst_fil);
+    if (src_path != NULL) free(src_path);
+    if (tmp_path != NULL) free(tmp_path);
+    if (final_path != NULL) free(final_path);
+
+    g_env = NULL;
+    rethrow_pending_if_any(env);
+    pthread_mutex_unlock(&g_mutex);
+    return (jint)result_code;
+}

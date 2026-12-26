@@ -123,6 +123,42 @@ class A7cLookLogTest {
     }
 
     @Test
+    fun resolveFilesystemTimestampZone_calibratesAndroidUtcSystemMountAndPreservesUsbDirect() {
+        val entries = A7cLookLogParser.parseTsv(realDeviceSample)
+        val shanghai = ZoneId.of("Asia/Shanghai")
+        val lastLogWallTime = LocalDateTime.of(2026, 12, 19, 1, 17, 6)
+        val photoWallTime = LocalDateTime.of(2026, 12, 19, 1, 16, 51)
+
+        // System mount (Linux exfat/vfat UTC): kernel treats camera wall clock as UTC epoch
+        val sysLogMtime = lastLogWallTime.toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        val sysPhotoMtime = photoWallTime.toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        val sysSnapshot = A7cLookLogSnapshot("saf:content://tree", 512L, sysLogMtime, entries)
+        val sysZone = sysSnapshot.resolveFilesystemTimestampZone(systemZone = shanghai)
+        assertEquals(java.time.ZoneOffset.UTC, sysZone)
+
+        // Without calibration, +8h drift exceeds 4h stale window -> null; with calibration -> Sony IN
+        assertNull(A7cLookLogParser.matchByLastModifiedMillis(entries, sysPhotoMtime, zoneId = shanghai))
+        val sysMatch = A7cLookLogParser.matchByLastModifiedMillis(entries, sysPhotoMtime, zoneId = sysZone)
+        assertNotNull(sysMatch)
+        assertEquals("Sony IN", sysMatch!!.lookName)
+
+        // USB Direct: UsbFileSystem parses camera wall clock in systemZone -> stays in systemZone
+        val usbLogMtime = lastLogWallTime.atZone(shanghai).toInstant().toEpochMilli()
+        val usbPhotoMtime = photoWallTime.atZone(shanghai).toInstant().toEpochMilli()
+        val usbSnapshot = A7cLookLogSnapshot("usbdirect:vol1", 512L, usbLogMtime, entries)
+        val usbZone = usbSnapshot.resolveFilesystemTimestampZone(systemZone = shanghai)
+        assertEquals(shanghai, usbZone)
+        val usbMatch = A7cLookLogParser.matchByLastModifiedMillis(entries, usbPhotoMtime, zoneId = usbZone)
+        assertNotNull(usbMatch)
+        assertEquals("Sony IN", usbMatch!!.lookName)
+
+        // Unrelated mtime (e.g. copied days later on PC) safely falls back to systemZone
+        val staleLogMtime = lastLogWallTime.plusDays(3).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+        val staleSnapshot = A7cLookLogSnapshot("file:/storage/1234", 512L, staleLogMtime, entries)
+        assertEquals(shanghai, staleSnapshot.resolveFilesystemTimestampZone(systemZone = shanghai))
+    }
+
+    @Test
     fun resolveForCamera_stripsRedundantMakePrefix() {
         val (brand1, model1) = LookBrand.resolveForCamera("SONY", "ILCE-7C")
         assertEquals(LookBrand.SONY, brand1)
