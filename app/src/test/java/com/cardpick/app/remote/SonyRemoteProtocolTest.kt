@@ -125,7 +125,7 @@ class SonyRemoteProtocolTest {
             }
         }
 
-        val result = SonyRemoteProtocol(fake).openMode2Session(sessionId = 7)
+        val result = SonyRemoteProtocol(fake).openMode2Session(sessionId = 7, sleepMs = {})
         assertEquals(2, mode2Attempts)
         assertEquals(1, fake.calls.count { it.code == SonyPtpCodes.CLOSE_SESSION })
         assertEquals(7, result.sessionId)
@@ -142,6 +142,10 @@ class SonyRemoteProtocolTest {
                 when (call.code) {
                     SonyPtpCodes.GET_DEVICE_INFO -> FakeResult(SonyPtpCodes.RC_OK)
                     SonyPtpCodes.SONY_OPEN_REMOTE_MODE -> FakeResult(rejectCode)
+                    SonyPtpCodes.CLOSE_SESSION -> {
+                        assertEquals(SonyPtpCodes.RC_INVALID_PARAMETER, rejectCode)
+                        FakeResult(SonyPtpCodes.RC_SESSION_NOT_OPEN)
+                    }
                     else -> throw AssertionError("Should not send 0x${call.code.toString(16)} after Mode 2 rejection")
                 }
             }
@@ -155,7 +159,49 @@ class SonyRemoteProtocolTest {
                 assertTrue(e.message.contains("Remote T (USB)"))
             }
             assertFalse(fake.calls.any { it.code == SonyPtpCodes.SONY_SDIO_CONNECT })
+            assertEquals(1, fake.calls.count { it.code == SonyPtpCodes.SONY_OPEN_REMOTE_MODE })
         }
+    }
+
+    @Test
+    fun `mode2 handshake recovers from 0x201D when stale system MTP session closes via 0x1003`() {
+        var mode2Attempts = 0
+        val fake = FakePtpTransport { call ->
+            when (call.code) {
+                SonyPtpCodes.GET_DEVICE_INFO -> FakeResult(SonyPtpCodes.RC_OK, byteArrayOf(1, 2, 3))
+                SonyPtpCodes.SONY_OPEN_REMOTE_MODE -> {
+                    mode2Attempts++
+                    if (mode2Attempts == 1) FakeResult(SonyPtpCodes.RC_INVALID_PARAMETER)
+                    else FakeResult(SonyPtpCodes.RC_OK)
+                }
+                SonyPtpCodes.CLOSE_SESSION -> FakeResult(SonyPtpCodes.RC_OK)
+                SonyPtpCodes.SONY_SDIO_CONNECT -> FakeResult(SonyPtpCodes.RC_OK)
+                SonyPtpCodes.SONY_SDIO_GET_EXT_DEVICE_INFO -> FakeResult(
+                    SonyPtpCodes.RC_OK,
+                    buildExtDeviceInfo(300, intArrayOf(0xD1D4, 0xD1D6, 0xE0D9), intArrayOf()),
+                )
+                SonyPtpCodes.SONY_GET_ALL_EXT_DEVICE_PROP -> FakeResult(
+                    SonyPtpCodes.RC_OK,
+                    buildAllExtProps(slotReady = true, v3 = true),
+                )
+                SonyPtpCodes.RT_DESC -> FakeResult(
+                    SonyPtpCodes.RC_OK,
+                    SAMPLE_IMAGING_XML.toByteArray(Charsets.UTF_8),
+                )
+                else -> error("Unexpected opcode 0x${call.code.toString(16)}")
+            }
+        }
+
+        val sleeps = mutableListOf<Long>()
+        val result = SonyRemoteProtocol(fake).openMode2Session(
+            sessionId = 1,
+            sleepMs = { sleeps.add(it) },
+        )
+        assertEquals(2, mode2Attempts)
+        assertEquals(1, fake.calls.count { it.code == SonyPtpCodes.CLOSE_SESSION })
+        assertEquals(listOf(SonyRemoteProtocol.DEFAULT_CLOSE_SESSION_SETTLE_MS), sleeps)
+        assertEquals("ILCE-7C", result.modelName)
+        assertTrue(result.contentsTransferSupported)
     }
 
     @Test

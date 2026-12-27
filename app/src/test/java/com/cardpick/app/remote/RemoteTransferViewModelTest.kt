@@ -664,6 +664,350 @@ class RemoteTransferViewModelTest {
         )
     }
 
+    @Test
+    fun calculateDownsampleInSampleSizeComputesExpectedPowerOfTwo() {
+        assertEquals(2, RemoteGalleryExporter.calculateDownsampleInSampleSize(6000, 4000, 2560))
+        assertEquals(2, RemoteGalleryExporter.calculateDownsampleInSampleSize(4000, 6000, 2560))
+        assertEquals(4, RemoteGalleryExporter.calculateDownsampleInSampleSize(12000, 8000, 2560))
+        assertEquals(1, RemoteGalleryExporter.calculateDownsampleInSampleSize(2000, 1333, 2560))
+        assertEquals(1, RemoteGalleryExporter.calculateDownsampleInSampleSize(0, 4000, 2560))
+        assertEquals(1, RemoteGalleryExporter.calculateDownsampleInSampleSize(6000, 4000, 0))
+    }
+
+    @Test
+    fun exportPrimaryJpegBackfillsHdPreviewForPureJpegAndClearsNoThumbnail() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val rawJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3, 4, 0xFF.toByte(), 0xD9.toByte())
+        val hdPreviewBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x48, 0x44, 0xFF.toByte(), 0xD9.toByte())
+        val pureJpegItem = sampleItem(
+            contentId = 201L,
+            createdLocalMs = 20_000L,
+            files = listOf(
+                RemoteFileEntry(
+                    fileId = 1,
+                    path = "A:/DCIM/100MSDCF/DSC00201.JPG",
+                    fileName = "DSC00201.JPG",
+                    formatCode = 0x3801,
+                    sizeBytes = rawJpegBytes.size.toLong(),
+                    kind = RemoteFileKind.JPEG,
+                ),
+            ),
+        )
+        val client = FakeClient(
+            contents = listOf(pureJpegItem),
+            thumbnailProvider = { _, _ ->
+                throw RemoteException(RemoteErrorKind.NO_THUMBNAIL, codeHex = "0x2010", message = "No EXIF thumb")
+            },
+            downloadBytes = rawJpegBytes,
+        )
+        val exporter = FakeExporter(
+            exportedUri = "content://media/external/images/media/201",
+            decodedPreviewProvider = { uri, maxEdge ->
+                assertEquals("content://media/external/images/media/201", uri)
+                assertEquals(RemoteTransferViewModel.EXPORTED_PREVIEW_MAX_LONG_EDGE_PX, maxEdge)
+                hdPreviewBytes
+            },
+        )
+        val vm = createViewModel(
+            discovery = discovery,
+            clientFactory = { client },
+            exporter = exporter,
+        )
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+
+        // First open fullscreen preview -> 0x2010 puts item into noThumbnailContentIds
+        vm.openFullscreenPreview(pureJpegItem)
+        runCurrent()
+        assertTrue(201L in vm.uiState.value.noThumbnailContentIds)
+        assertFalse(vm.hasCachedHdPreview(pureJpegItem))
+        assertNull(vm.getCachedPreview(pureJpegItem))
+
+        val prevVersion = vm.uiState.value.previewCacheVersion
+        vm.exportPrimaryJpeg(pureJpegItem)
+        runCurrent()
+
+        assertTrue(vm.uiState.value.exportState is RemoteExportUiState.Success)
+        assertTrue(201L in vm.uiState.value.exportedContentIds)
+        assertFalse(201L in vm.uiState.value.noThumbnailContentIds)
+        assertTrue(vm.hasCachedHdPreview(pureJpegItem))
+        assertArrayEquals(hdPreviewBytes, vm.getCachedPreview(pureJpegItem))
+        assertTrue(vm.uiState.value.previewCacheVersion > prevVersion)
+        assertEquals(1, exporter.decodeCalls.size)
+
+        // Re-opening fullscreen preview uses backfilled HD preview with 0 extra USB calls
+        client.thumbnailCalls.clear()
+        vm.closeFullscreenPreview()
+        vm.openFullscreenPreview(pureJpegItem)
+        runCurrent()
+        assertEquals(0, client.thumbnailCalls.size)
+        assertEquals(1, exporter.decodeCalls.size)
+        assertArrayEquals(hdPreviewBytes, vm.getCachedPreview(pureJpegItem))
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
+    @Test
+    fun exportPrimaryJpegBackfillsHdPreviewForRawPlusJpegAndOverridesWhich2() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val rawJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 7, 8, 9, 0xFF.toByte(), 0xD9.toByte())
+        val which2Bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x22, 0xFF.toByte(), 0xD9.toByte())
+        val hdPreviewBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x77, 0x88.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val pairItem = sampleItem(
+            contentId = 202L,
+            createdLocalMs = 21_000L,
+            files = listOf(
+                RemoteFileEntry(1, "A:/DCIM/100MSDCF/DSC00202.JPG", "DSC00202.JPG", 0x3801, rawJpegBytes.size.toLong(), RemoteFileKind.JPEG),
+                RemoteFileEntry(2, "A:/DCIM/100MSDCF/DSC00202.ARW", "DSC00202.ARW", 0xB101, 25_000_000L, RemoteFileKind.RAW),
+            ),
+        )
+        val client = FakeClient(
+            contents = listOf(pairItem),
+            thumbnailProvider = { _, large -> if (large) which2Bytes else null },
+            downloadBytes = rawJpegBytes,
+        )
+        val exporter = FakeExporter(
+            exportedUri = "content://media/external/images/media/202",
+            decodedPreviewProvider = { _, _ -> hdPreviewBytes },
+        )
+        val vm = createViewModel(
+            discovery = discovery,
+            clientFactory = { client },
+            exporter = exporter,
+        )
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+
+        vm.openFullscreenPreview(pairItem)
+        runCurrent()
+        assertArrayEquals(which2Bytes, vm.getCachedPreview(pairItem))
+        assertFalse(vm.hasCachedHdPreview(pairItem))
+
+        vm.exportPrimaryJpeg(pairItem)
+        runCurrent()
+
+        assertTrue(vm.hasCachedHdPreview(pairItem))
+        assertArrayEquals(hdPreviewBytes, vm.getCachedPreview(pairItem))
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
+    @Test
+    fun openFullscreenPreviewReloadsExportedHdLocallyAfterLruEvictionWithZeroUsbCalls() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val rawJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 0xFF.toByte(), 0xD9.toByte())
+        val hdItem1 = ByteArray(10) { 0x11 }
+        val which2Item2 = ByteArray(10) { 0x22 }
+        val item1 = sampleItem(
+            contentId = 301L,
+            createdLocalMs = 31_000L,
+            files = listOf(
+                RemoteFileEntry(1, "A:/DCIM/100MSDCF/DSC00301.JPG", "DSC00301.JPG", 0x3801, rawJpegBytes.size.toLong(), RemoteFileKind.JPEG),
+            ),
+        )
+        val item2 = sampleItem(
+            contentId = 302L,
+            createdLocalMs = 30_000L,
+            files = listOf(
+                RemoteFileEntry(2, "A:/DCIM/100MSDCF/DSC00302.ARW", "DSC00302.ARW", 0xB101, 25_000_000L, RemoteFileKind.RAW),
+            ),
+        )
+        val client = FakeClient(
+            contents = listOf(item1, item2),
+            thumbnailProvider = { item, large ->
+                if (item.contentId == 302L && large) which2Item2 else byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0xFF.toByte(), 0xD9.toByte())
+            },
+            downloadBytes = rawJpegBytes,
+        )
+        var allowLocalDecode = true
+        val exporter = FakeExporter(
+            exportedUri = "content://media/external/images/media/301",
+            decodedPreviewProvider = { _, _ -> if (allowLocalDecode) hdItem1 else null },
+        )
+        // Budget fits only one 10-byte preview at a time to deterministically trigger LRU eviction.
+        val vm = createViewModel(
+            discovery = discovery,
+            clientFactory = { client },
+            exporter = exporter,
+            previewCacheMaxBytes = 12,
+        )
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+
+        vm.exportPrimaryJpeg(item1)
+        runCurrent()
+        assertTrue(vm.hasCachedHdPreview(item1))
+        assertEquals(1, exporter.decodeCalls.size)
+
+        // Open item2 -> its 10-byte which=2 preview evicts item1's 10-byte HD preview from the 12-byte cache
+        vm.openFullscreenPreview(item2)
+        runCurrent()
+        assertFalse(vm.hasCachedHdPreview(item1))
+
+        // Re-open item1 -> reloads HD preview from local MediaStore URI with 0 USB fetchThumbnail calls
+        client.thumbnailCalls.clear()
+        vm.openFullscreenPreview(item1)
+        runCurrent()
+        assertEquals(0, client.thumbnailCalls.size)
+        assertEquals(2, exporter.decodeCalls.size)
+        assertTrue(vm.hasCachedHdPreview(item1))
+        assertArrayEquals(hdItem1, vm.getCachedPreview(item1))
+
+        // Evict item1 again, then simulate external deletion from phone gallery -> falls back to USB cleanly
+        vm.openFullscreenPreview(item2)
+        runCurrent()
+        assertFalse(vm.hasCachedHdPreview(item1))
+
+        allowLocalDecode = false
+        client.thumbnailCalls.clear()
+        vm.openFullscreenPreview(item1)
+        runCurrent()
+        assertEquals(1, client.thumbnailCalls.size)
+        assertFalse(vm.hasCachedHdPreview(item1))
+        assertNotNull(vm.getCachedPreview(item1))
+        assertNull(vm.uiState.value.errorBanner)
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
+    @Test
+    fun exportPrimaryJpegStillSucceedsWhenHdPreviewDecodeFails() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val rawJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 1, 2, 3, 0xFF.toByte(), 0xD9.toByte())
+        val item = sampleItem(
+            contentId = 401L,
+            createdLocalMs = 40_000L,
+            files = listOf(
+                RemoteFileEntry(1, "A:/DCIM/100MSDCF/DSC00401.JPG", "DSC00401.JPG", 0x3801, rawJpegBytes.size.toLong(), RemoteFileKind.JPEG),
+            ),
+        )
+        val client = FakeClient(
+            contents = listOf(item),
+            downloadBytes = rawJpegBytes,
+        )
+        val exporter = FakeExporter(
+            exportedUri = "content://media/external/images/media/401",
+            decodedPreviewProvider = { _, _ -> throw IllegalStateException("Corrupt local stream") },
+        )
+        val vm = createViewModel(
+            discovery = discovery,
+            clientFactory = { client },
+            exporter = exporter,
+        )
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+
+        vm.exportPrimaryJpeg(item)
+        runCurrent()
+
+        assertTrue(vm.uiState.value.exportState is RemoteExportUiState.Success)
+        assertTrue(401L in vm.uiState.value.exportedContentIds)
+        assertFalse(vm.hasCachedHdPreview(item))
+        assertNull(vm.uiState.value.errorBanner)
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
+    @Test
+    fun setGridViewOpenPausesLiveViewAndPreservesUserPauseAcrossTransitions() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val item = sampleItem(contentId = 501L, createdLocalMs = 50_000L)
+        val client = FakeClient(contents = listOf(item))
+        val vm = createViewModel(discovery = discovery, clientFactory = { client })
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+        client.pauseHistory.clear()
+
+        // Entering 3-column grid pauses Live View automatically
+        vm.setGridViewOpen(true)
+        assertTrue(vm.uiState.value.isLiveViewPaused)
+        assertEquals(true, client.pauseHistory.last())
+
+        // Opening fullscreen preview while grid is open keeps Live View paused
+        vm.openFullscreenPreview(item)
+        vm.setGridViewOpen(false)
+        assertTrue(vm.uiState.value.isLiveViewPaused)
+
+        // Switching from fullscreen preview back to grid keeps Live View paused without unpausing
+        vm.setGridViewOpen(true)
+        vm.closeFullscreenPreview()
+        assertTrue(vm.uiState.value.isLiveViewPaused)
+        assertEquals(true, client.pauseHistory.last())
+
+        // Exiting grid back to Live View resumes streaming when user didn't manually pause
+        vm.setGridViewOpen(false)
+        assertFalse(vm.uiState.value.isLiveViewPaused)
+        assertEquals(false, client.pauseHistory.last())
+
+        // If user explicitly paused, exiting grid keeps Live View paused
+        vm.setUserLiveViewPaused(true)
+        vm.setGridViewOpen(true)
+        vm.setGridViewOpen(false)
+        assertTrue(vm.uiState.value.isLiveViewPaused)
+        assertTrue(vm.uiState.value.isUserLiveViewPaused)
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
+    @Test
+    fun thumbnailQueuePrioritizesNewestVisibleRequestAndCancelDropsOffscreenItems() = runTest(testDispatcher) {
+        val discovery = FakeDiscovery(initialDevice = sampleDevice)
+        val item1 = sampleItem(contentId = 601L, createdLocalMs = 60_000L)
+        val item2 = sampleItem(contentId = 602L, createdLocalMs = 61_000L)
+        val item3 = sampleItem(contentId = 603L, createdLocalMs = 62_000L)
+        val fetchedOrder = mutableListOf<Long>()
+        val thumbBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x55, 0xFF.toByte(), 0xD9.toByte())
+        val client = FakeClient(
+            contents = listOf(item3, item2, item1),
+            thumbnailProvider = { item, _ ->
+                fetchedOrder.add(item.contentId)
+                thumbBytes
+            },
+        )
+        val vm = createViewModel(discovery = discovery, clientFactory = { client })
+
+        vm.startDiscovery()
+        runCurrent()
+        vm.connect()
+        runCurrent()
+
+        // Enqueue 601 -> 602 -> 603 before worker starts draining, then cancel off-screen 602
+        vm.requestThumbnail(item1)
+        vm.requestThumbnail(item2)
+        vm.requestThumbnail(item3)
+        vm.cancelThumbnail(item2)
+        runCurrent()
+
+        // LIFO priority serves 603 before 601, and cancelled off-screen 602 is skipped completely
+        assertEquals(listOf(603L, 601L), fetchedOrder)
+        assertNotNull(vm.getCachedThumbnail(item3))
+        assertNotNull(vm.getCachedThumbnail(item1))
+        assertNull(vm.getCachedThumbnail(item2))
+
+        vm.onExitScreen()
+        runCurrent()
+    }
+
     private fun createViewModel(
         discovery: RemoteCameraDiscovery,
         clientFactory: RemoteCameraClientFactory = { FakeClient() },
@@ -672,6 +1016,7 @@ class RemoteTransferViewModelTest {
         liveViewIntervalMs: Long = 33L,
         liveViewBusyBackoffMs: Long = 150L,
         postShutterRefreshDelayMs: Long = 350L,
+        previewCacheMaxBytes: Int = RemoteTransferViewModel.DEFAULT_PREVIEW_CACHE_BYTES,
     ): RemoteTransferViewModel = RemoteTransferViewModel(
         discovery = discovery,
         clientFactory = clientFactory,
@@ -681,6 +1026,7 @@ class RemoteTransferViewModelTest {
         liveViewIntervalMs = liveViewIntervalMs,
         liveViewBusyBackoffMs = liveViewBusyBackoffMs,
         postShutterRefreshDelayMs = postShutterRefreshDelayMs,
+        previewCacheMaxBytes = previewCacheMaxBytes,
     )
 
     private class FakeDiscovery(
@@ -795,8 +1141,12 @@ class RemoteTransferViewModelTest {
         }
     }
 
-    private class FakeExporter : RemotePhotoExporter {
+    private class FakeExporter(
+        private val exportedUri: String? = null,
+        private val decodedPreviewProvider: (String, Int) -> ByteArray? = { _, _ -> null },
+    ) : RemotePhotoExporter {
         var lastWrittenBytes: ByteArray = ByteArray(0)
+        val decodeCalls = mutableListOf<Pair<String, Int>>()
 
         override suspend fun exportJpeg(
             fileName: String,
@@ -812,7 +1162,16 @@ class RemoteTransferViewModelTest {
                 displayName = RemoteGalleryExporter.sanitizeJpegFileName(fileName),
                 bytesWritten = lastWrittenBytes.size.toLong(),
                 relativePath = RemoteGalleryExporter.ALBUM_RELATIVE_PATH,
+                uriString = exportedUri,
             )
+        }
+
+        override suspend fun decodeExportedPreview(
+            uriString: String,
+            maxLongEdgePx: Int,
+        ): ByteArray? {
+            decodeCalls.add(uriString to maxLongEdgePx)
+            return decodedPreviewProvider(uriString, maxLongEdgePx)
         }
     }
 

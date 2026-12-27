@@ -19,8 +19,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -40,6 +38,10 @@ internal class ByteArrayLruCache(val maxBytes: Int) {
 
     fun get(key: String): ByteArray? = synchronized(lock) {
         map[key]
+    }
+
+    fun containsKey(key: String): Boolean = synchronized(lock) {
+        map.containsKey(key)
     }
 
     fun put(key: String, bytes: ByteArray): Boolean = synchronized(lock) {
@@ -276,12 +278,16 @@ class RemoteTransferViewModel(
 
     private val thumbnailCache = ByteArrayLruCache(thumbnailCacheMaxBytes)
     private val previewCache = ByteArrayLruCache(previewCacheMaxBytes)
-    private val thumbnailSemaphore = Semaphore(1)
 
     private val stateLock = Any()
     private val frameTimestamps = ArrayDeque<Long>()
-    private val inFlightThumbnails = HashSet<String>()
-    private val thumbnailJobs = HashMap<String, Job>()
+    private val pendingThumbnails = ArrayDeque<PendingThumbnailRequest>()
+    private var activeThumbnailKey: String? = null
+    private var thumbnailWorkerRunning: Boolean = false
+    private val exportedPreviewUris = HashMap<Long, String>()
+
+    @Volatile
+    private var isGridViewOpen: Boolean = false
 
     private val closeScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
@@ -300,6 +306,7 @@ class RemoteTransferViewModel(
     private var shutterJob: Job? = null
     private var catalogJob: Job? = null
     private var previewJob: Job? = null
+    private var thumbnailWorkerJob: Job? = null
     private var exportJob: Job? = null
 
     /**
@@ -431,7 +438,9 @@ class RemoteTransferViewModel(
                 synchronized(stateLock) {
                     frameTimestamps.clear()
                 }
-                val paused = _uiState.value.isUserLiveViewPaused || _uiState.value.fullscreenPreviewItem != null
+                val paused = _uiState.value.isUserLiveViewPaused ||
+                    _uiState.value.fullscreenPreviewItem != null ||
+                    isGridViewOpen
                 client.setLiveViewPaused(paused)
 
                 _uiState.update {
@@ -487,6 +496,7 @@ class RemoteTransferViewModel(
      * Cancels active operations, closes the USB session safely, and resets to [RemoteSessionState.Idle].
      */
     fun disconnect() {
+        isGridViewOpen = false
         cancelSessionOperations()
         closeActiveClient()
         clearTransientMediaState()
@@ -517,11 +527,11 @@ class RemoteTransferViewModel(
 
     /**
      * Explicitly pauses or resumes Live View polling without losing user preference when
-     * opening/closing fullscreen preview.
+     * opening/closing fullscreen preview or the 3-column photo grid.
      */
     fun setUserLiveViewPaused(paused: Boolean) {
         _uiState.update { state ->
-            val effectivePaused = paused || state.fullscreenPreviewItem != null
+            val effectivePaused = paused || state.fullscreenPreviewItem != null || isGridViewOpen
             activeClient?.setLiveViewPaused(effectivePaused)
             state.copy(
                 isUserLiveViewPaused = paused,
@@ -530,6 +540,29 @@ class RemoteTransferViewModel(
             )
         }
         if (paused) {
+            synchronized(stateLock) {
+                frameTimestamps.clear()
+            }
+        }
+    }
+
+    /**
+     * Automatically pauses Live View polling while the 3-column photo grid is visible so 100%
+     * of the USB PTP channel and UI frame budget go to thumbnail fetching and smooth scrolling.
+     * Restores the user's explicit pause preference when leaving the grid.
+     */
+    fun setGridViewOpen(open: Boolean) {
+        if (isGridViewOpen == open) return
+        isGridViewOpen = open
+        _uiState.update { state ->
+            val effectivePaused = state.isUserLiveViewPaused || state.fullscreenPreviewItem != null || open
+            activeClient?.setLiveViewPaused(effectivePaused)
+            state.copy(
+                isLiveViewPaused = effectivePaused,
+                liveViewFps = if (effectivePaused) 0f else state.liveViewFps,
+            )
+        }
+        if (open) {
             synchronized(stateLock) {
                 frameTimestamps.clear()
             }
@@ -651,12 +684,22 @@ class RemoteTransferViewModel(
     }
 
     /**
+     * Returns `true` when [previewCache] currently holds a locally backfilled HD preview
+     * decoded from an exported gallery JPEG for [item].
+     */
+    fun hasCachedHdPreview(item: RemoteContentItem): Boolean =
+        previewCache.containsKey(exportedHdPreviewKey(item.contentId))
+
+    /**
      * Returns cached fullscreen preview JPEG bytes for [item], or `null` if not yet cached.
      *
-     * For items with a RAW file, looks up the `which = 2` large-preview cache.
-     * For pure JPEG (or MP4) items, reuses the `which = 1` thumbnail cache.
+     * Priority order:
+     * 1. Locally backfilled HD preview from an already-exported gallery JPEG (`exported:hd`).
+     * 2. For items with a RAW file, the `which = 2` large-preview cache.
+     * 3. For pure JPEG (or MP4) items, reuses the `which = 1` thumbnail cache.
      */
     fun getCachedPreview(item: RemoteContentItem): ByteArray? {
+        previewCache.get(exportedHdPreviewKey(item.contentId))?.let { return it }
         val target = resolveFullscreenPreviewTarget(item) ?: return null
         val key = mediaCacheKey(item, target.file, largePreview = target.useLargePreview)
         return if (target.useLargePreview) {
@@ -667,7 +710,8 @@ class RemoteTransferViewModel(
     }
 
     /**
-     * Requests an embedded thumbnail for [item], serialized via a single-permit semaphore.
+     * Requests an embedded thumbnail for [item] using a LIFO visible-priority single-worker
+     * queue so freshly scrolled-in items jump ahead of stale off-screen backlog.
      * `0x2010` (`NO_THUMBNAIL`) records a placeholder silently without surfacing an error banner.
      */
     fun requestThumbnail(item: RemoteContentItem) {
@@ -677,59 +721,112 @@ class RemoteTransferViewModel(
         if (item.contentId in _uiState.value.noThumbnailContentIds) return
 
         val key = mediaCacheKey(item, file, largePreview = false)
-        if (thumbnailCache.get(key) != null) return
+        if (thumbnailCache.containsKey(key)) return
 
-        val shouldLaunch = synchronized(stateLock) {
-            inFlightThumbnails.add(key)
-        }
-        if (!shouldLaunch) return
-
-        val job = viewModelScope.launch {
-            try {
-                thumbnailSemaphore.withPermit {
-                    if (activeClient !== client) return@withPermit
-                    if (thumbnailCache.get(key) != null) return@withPermit
-                    val bytes = client.fetchThumbnail(item, file, useLargePreview = false)
-                    if (activeClient !== client) return@withPermit
-                    if (bytes == null || bytes.isEmpty()) {
-                        _uiState.update { state ->
-                            state.copy(noThumbnailContentIds = state.noThumbnailContentIds + item.contentId)
-                        }
-                    } else {
-                        thumbnailCache.put(key, bytes)
-                        _uiState.update { state ->
-                            state.copy(thumbnailCacheVersion = state.thumbnailCacheVersion + 1)
-                        }
-                    }
+        var shouldStartWorker = false
+        synchronized(stateLock) {
+            if (activeThumbnailKey == key) return
+            val existingIndex = pendingThumbnails.indexOfFirst { it.key == key }
+            if (existingIndex >= 0) {
+                val existing = pendingThumbnails.removeAt(existingIndex)
+                pendingThumbnails.addFirst(existing)
+            } else {
+                pendingThumbnails.addFirst(PendingThumbnailRequest(key = key, item = item, file = file))
+                while (pendingThumbnails.size > MAX_PENDING_THUMBNAIL_REQUESTS) {
+                    pendingThumbnails.removeLast()
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (re: RemoteException) {
-                if (activeClient !== client) return@launch
-                if (re.kind == RemoteErrorKind.NO_THUMBNAIL) {
-                    _uiState.update { state ->
-                        state.copy(noThumbnailContentIds = state.noThumbnailContentIds + item.contentId)
-                    }
-                } else if (re.kind == RemoteErrorKind.ITEM_INVALIDATED) {
-                    _uiState.update {
-                        it.copy(
-                            statusMessage = RemoteErrorGuide.buildBanner(re.kind, re.codeHex).guidance,
-                        )
-                    }
-                    refreshContents()
-                } else if (isFatalError(re.kind)) {
-                    handleClientError(client, re)
-                }
-            } finally {
-                synchronized(stateLock) {
-                    inFlightThumbnails.remove(key)
-                    thumbnailJobs.remove(key)
-                }
+            }
+            if (!thumbnailWorkerRunning) {
+                thumbnailWorkerRunning = true
+                shouldStartWorker = true
             }
         }
 
+        if (shouldStartWorker) {
+            startThumbnailWorker(client)
+        }
+    }
+
+    /**
+     * Drops [item] from the pending thumbnail queue when its grid/rail slot leaves the viewport,
+     * keeping the USB bus focused on currently visible items without aborting an in-flight USB read.
+     */
+    fun cancelThumbnail(item: RemoteContentItem) {
+        val file = item.displayFile ?: return
+        val key = mediaCacheKey(item, file, largePreview = false)
         synchronized(stateLock) {
-            thumbnailJobs[key] = job
+            val idx = pendingThumbnails.indexOfFirst { it.key == key }
+            if (idx >= 0) {
+                pendingThumbnails.removeAt(idx)
+            }
+        }
+    }
+
+    private fun startThumbnailWorker(client: RemoteCameraClient) {
+        thumbnailWorkerJob = viewModelScope.launch {
+            try {
+                while (isActive && activeClient === client) {
+                    val next = synchronized(stateLock) {
+                        val req = pendingThumbnails.removeFirstOrNull()
+                        if (req == null) {
+                            activeThumbnailKey = null
+                            thumbnailWorkerRunning = false
+                            null
+                        } else {
+                            activeThumbnailKey = req.key
+                            req
+                        }
+                    } ?: break
+
+                    try {
+                        if (next.item.contentId in _uiState.value.noThumbnailContentIds) continue
+                        if (thumbnailCache.containsKey(next.key)) continue
+
+                        val bytes = client.fetchThumbnail(next.item, next.file, useLargePreview = false)
+                        if (activeClient !== client) break
+                        if (bytes == null || bytes.isEmpty()) {
+                            _uiState.update { state ->
+                                state.copy(noThumbnailContentIds = state.noThumbnailContentIds + next.item.contentId)
+                            }
+                        } else {
+                            thumbnailCache.put(next.key, bytes)
+                            _uiState.update { state ->
+                                state.copy(thumbnailCacheVersion = state.thumbnailCacheVersion + 1)
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (re: RemoteException) {
+                        if (activeClient !== client) break
+                        if (re.kind == RemoteErrorKind.NO_THUMBNAIL) {
+                            _uiState.update { state ->
+                                state.copy(noThumbnailContentIds = state.noThumbnailContentIds + next.item.contentId)
+                            }
+                        } else if (re.kind == RemoteErrorKind.ITEM_INVALIDATED) {
+                            _uiState.update {
+                                it.copy(
+                                    statusMessage = RemoteErrorGuide.buildBanner(re.kind, re.codeHex).guidance,
+                                )
+                            }
+                            refreshContents()
+                        } else if (isFatalError(re.kind)) {
+                            handleClientError(client, re)
+                            break
+                        }
+                    } finally {
+                        synchronized(stateLock) {
+                            if (activeThumbnailKey == next.key) {
+                                activeThumbnailKey = null
+                            }
+                        }
+                    }
+                }
+            } finally {
+                synchronized(stateLock) {
+                    activeThumbnailKey = null
+                    thumbnailWorkerRunning = false
+                }
+            }
         }
     }
 
@@ -750,36 +847,85 @@ class RemoteTransferViewModel(
         }
 
         val target = resolveFullscreenPreviewTarget(item)
+        val hasHdPreview = hasCachedHdPreview(item)
+        val localExportedUri = if (hasHdPreview) {
+            null
+        } else {
+            synchronized(stateLock) { exportedPreviewUris[item.contentId] }
+        }
         val cached = getCachedPreview(item)
         val knownNoThumbnail = target != null &&
             !target.useLargePreview &&
             item.contentId in _uiState.value.noThumbnailContentIds
-        val shouldFetch = cached == null &&
-            client != null &&
+        val canFetchUsbFallback = client != null &&
             target != null &&
             !knownNoThumbnail &&
             _uiState.value.sessionState is RemoteSessionState.Ready
+        val shouldFetchUsbFallback = cached == null && canFetchUsbFallback
+        val shouldReloadLocalHd = !hasHdPreview && localExportedUri != null
+        val shouldLaunchWork = shouldReloadLocalHd || shouldFetchUsbFallback
 
         _uiState.update {
             it.copy(
                 fullscreenPreviewItem = item,
                 isLiveViewPaused = true,
                 liveViewFps = 0f,
-                isLoadingFullscreenPreview = shouldFetch,
+                isLoadingFullscreenPreview = cached == null && shouldLaunchWork,
             )
         }
 
         previewJob?.cancel()
-        if (!shouldFetch) return
+        if (!shouldLaunchWork) return
 
-        val key = mediaCacheKey(item, target.file, largePreview = target.useLargePreview)
         previewJob = viewModelScope.launch {
             try {
+                if (localExportedUri != null) {
+                    val localBytes = withContext(ioDispatcher) {
+                        decodeExportedPreviewSafely(localExportedUri)
+                    }
+                    if (localBytes != null) {
+                        val stored = storeExportedHdPreview(item, localBytes)
+                        if (stored) {
+                            _uiState.update { state ->
+                                val isStillTarget = state.fullscreenPreviewItem?.contentId == item.contentId
+                                state.copy(
+                                    isLoadingFullscreenPreview = if (isStillTarget) false else state.isLoadingFullscreenPreview,
+                                    noThumbnailContentIds = state.noThumbnailContentIds - item.contentId,
+                                    previewCacheVersion = state.previewCacheVersion + 1,
+                                )
+                            }
+                            return@launch
+                        }
+                    } else {
+                        synchronized(stateLock) {
+                            if (exportedPreviewUris[item.contentId] == localExportedUri) {
+                                exportedPreviewUris.remove(item.contentId)
+                            }
+                        }
+                    }
+
+                    if (!shouldFetchUsbFallback) {
+                        _uiState.update { state ->
+                            if (state.fullscreenPreviewItem?.contentId != item.contentId) {
+                                state
+                            } else {
+                                state.copy(isLoadingFullscreenPreview = false)
+                            }
+                        }
+                        return@launch
+                    }
+                }
+
+                if (client == null || target == null || activeClient !== client) return@launch
+                val key = mediaCacheKey(item, target.file, largePreview = target.useLargePreview)
                 val bytes = client.fetchThumbnail(item, target.file, useLargePreview = target.useLargePreview)
                 if (activeClient !== client) return@launch
                 if (bytes != null && bytes.isNotEmpty()) {
                     if (target.useLargePreview) {
-                        previewCache.put(key, bytes)
+                        // Never waste LRU budget if an exported HD preview already landed while in-flight.
+                        if (!hasCachedHdPreview(item)) {
+                            previewCache.put(key, bytes)
+                        }
                         _uiState.update { state ->
                             if (state.fullscreenPreviewItem?.contentId != item.contentId) {
                                 state
@@ -826,12 +972,12 @@ class RemoteTransferViewModel(
                 if (activeClient !== client) return@launch
                 _uiState.update { it.copy(isLoadingFullscreenPreview = false) }
                 if (re.kind == RemoteErrorKind.NO_THUMBNAIL) {
-                    if (!target.useLargePreview) {
+                    if (target != null && !target.useLargePreview) {
                         _uiState.update { state ->
                             state.copy(noThumbnailContentIds = state.noThumbnailContentIds + item.contentId)
                         }
                     }
-                } else {
+                } else if (client != null) {
                     handleClientError(client, re)
                 }
             } catch (t: Throwable) {
@@ -853,7 +999,7 @@ class RemoteTransferViewModel(
         previewJob?.cancel()
         previewJob = null
         _uiState.update { state ->
-            val effectivePaused = state.isUserLiveViewPaused
+            val effectivePaused = state.isUserLiveViewPaused || isGridViewOpen
             activeClient?.setLiveViewPaused(effectivePaused)
             state.copy(
                 fullscreenPreviewItem = null,
@@ -934,9 +1080,45 @@ class RemoteTransferViewModel(
                 }
 
                 if (activeClient !== client) return@launch
+                val exportedUri = result.uriString?.takeIf { it.isNotBlank() }
+                if (exportedUri != null) {
+                    synchronized(stateLock) {
+                        exportedPreviewUris[item.contentId] = exportedUri
+                    }
+                }
+
+                val hdPreviewBytes = if (exportedUri != null) {
+                    decodeExportedPreviewSafely(exportedUri)
+                } else {
+                    null
+                }
+                if (activeClient !== client) return@launch
+
+                val hdStored = if (hdPreviewBytes != null) {
+                    storeExportedHdPreview(item, hdPreviewBytes)
+                } else {
+                    false
+                }
+
                 _uiState.update { state ->
+                    val isViewingThis = state.fullscreenPreviewItem?.contentId == item.contentId
                     state.copy(
                         exportedContentIds = state.exportedContentIds + item.contentId,
+                        noThumbnailContentIds = if (hdStored) {
+                            state.noThumbnailContentIds - item.contentId
+                        } else {
+                            state.noThumbnailContentIds
+                        },
+                        isLoadingFullscreenPreview = if (hdStored && isViewingThis) {
+                            false
+                        } else {
+                            state.isLoadingFullscreenPreview
+                        },
+                        previewCacheVersion = if (hdStored) {
+                            state.previewCacheVersion + 1
+                        } else {
+                            state.previewCacheVersion
+                        },
                         exportState = RemoteExportUiState.Success(
                             contentId = item.contentId,
                             fileName = result.displayName,
@@ -1186,17 +1368,17 @@ class RemoteTransferViewModel(
         catalogJob = null
         previewJob?.cancel()
         previewJob = null
+        thumbnailWorkerJob?.cancel()
+        thumbnailWorkerJob = null
         exportJob?.cancel()
         exportJob = null
 
-        val jobsToCancel = synchronized(stateLock) {
-            val copy = thumbnailJobs.values.toList()
-            thumbnailJobs.clear()
-            inFlightThumbnails.clear()
+        synchronized(stateLock) {
+            pendingThumbnails.clear()
+            activeThumbnailKey = null
+            thumbnailWorkerRunning = false
             frameTimestamps.clear()
-            copy
         }
-        jobsToCancel.forEach { it.cancel() }
     }
 
     private fun closeActiveClient() {
@@ -1227,6 +1409,27 @@ class RemoteTransferViewModel(
         }
     }
 
+    private suspend fun decodeExportedPreviewSafely(uriString: String): ByteArray? = try {
+        exporter.decodeExportedPreview(
+            uriString = uriString,
+            maxLongEdgePx = EXPORTED_PREVIEW_MAX_LONG_EDGE_PX,
+        )?.takeIf { it.isNotEmpty() }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun storeExportedHdPreview(item: RemoteContentItem, bytes: ByteArray): Boolean {
+        val stored = previewCache.put(exportedHdPreviewKey(item.contentId), bytes)
+        if (stored) {
+            item.primaryRaw?.let { rawFile ->
+                previewCache.remove(mediaCacheKey(item, rawFile, largePreview = true))
+            }
+        }
+        return stored
+    }
+
     private fun clearTransientMediaState() {
         thumbnailCache.clear()
         previewCache.clear()
@@ -1245,10 +1448,19 @@ class RemoteTransferViewModel(
         val useLargePreview: Boolean,
     )
 
+    private data class PendingThumbnailRequest(
+        val key: String,
+        val item: RemoteContentItem,
+        val file: RemoteFileEntry,
+    )
+
     companion object {
         private const val FPS_WINDOW_MS = 1_000L
+        private const val MAX_PENDING_THUMBNAIL_REQUESTS = 24
         const val DEFAULT_THUMBNAIL_CACHE_BYTES: Int = 16 * 1024 * 1024
         const val DEFAULT_PREVIEW_CACHE_BYTES: Int = 24 * 1024 * 1024
+        const val EXPORTED_PREVIEW_MAX_LONG_EDGE_PX: Int =
+            RemoteGalleryExporter.DEFAULT_PREVIEW_MAX_LONG_EDGE_PX
 
         private val CONTENT_SORT_ORDER: Comparator<RemoteContentItem> =
             compareByDescending<RemoteContentItem> { it.createdLocalMs }
@@ -1269,6 +1481,8 @@ class RemoteTransferViewModel(
             file: RemoteFileEntry,
             largePreview: Boolean,
         ): String = "${item.contentId}:${file.fileId}:${if (largePreview) 2 else 1}"
+
+        private fun exportedHdPreviewKey(contentId: Long): String = "$contentId:exported:hd"
 
         private fun isFatalError(kind: RemoteErrorKind): Boolean = when (kind) {
             RemoteErrorKind.DEVICE_DISCONNECTED,

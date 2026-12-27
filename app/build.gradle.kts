@@ -20,8 +20,8 @@ android {
         applicationId = "com.cardpick.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 38
-        versionName = "2.7.1"
+        versionCode = 39
+        versionName = "2.8.0"
 
         ndk {
             abiFilters += "arm64-v8a"

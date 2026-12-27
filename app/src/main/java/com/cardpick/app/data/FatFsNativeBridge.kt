@@ -19,6 +19,20 @@ interface FatFsDiskCallbacks {
     fun sync(): Boolean
 }
 
+/**
+ * Callback interface invoked from C (`cardpick_fatfs_jni.c`) during 64 KiB streaming copy.
+ * Kept intact under R8 via proguard-rules.pro.
+ */
+interface FatFsStreamCopyCallback {
+    fun isCancelled(): Boolean
+    fun onProgress(bytesCopied: Long, totalBytes: Long)
+}
+
+data class FatFsStreamCopyResult(
+    val bytesCopied: Long,
+    val cancelled: Boolean = false
+)
+
 data class FatFsStat(
     val sizeBytes: Long,
     val isDirectory: Boolean,
@@ -54,6 +68,13 @@ interface FatFsVolumeOps {
     fun setReadOnly(path: String, readOnly: Boolean)
     fun freeBytes(): Long
     fun sync()
+    fun copyFileStreaming(
+        srcPath: String,
+        dstTmpPath: String,
+        dstFinalPath: String,
+        verifyJpeg: Boolean,
+        callback: FatFsStreamCopyCallback? = null
+    ): FatFsStreamCopyResult
 }
 
 /**
@@ -224,6 +245,26 @@ class FatFsVolumeHandle internal constructor(
         val fr = bridge.callSync()
         bridge.throwIfError(fr, "同步底层存储缓存失败")
     }
+
+    override fun copyFileStreaming(
+        srcPath: String,
+        dstTmpPath: String,
+        dstFinalPath: String,
+        verifyJpeg: Boolean,
+        callback: FatFsStreamCopyCallback?
+    ): FatFsStreamCopyResult {
+        checkActive()
+        val normSrc = normalizePath(srcPath)
+        val normTmp = normalizePath(dstTmpPath)
+        val normFinal = normalizePath(dstFinalPath)
+        val outCopied = LongArray(1)
+        val fr = bridge.callCopyFileStream(normSrc, normTmp, normFinal, verifyJpeg, callback, outCopied)
+        if (fr == FatFsNativeBridge.FR_CANCELLED) {
+            return FatFsStreamCopyResult(bytesCopied = outCopied[0], cancelled = true)
+        }
+        bridge.throwIfError(fr, "流式复制文件失败 ($normSrc -> $normFinal)")
+        return FatFsStreamCopyResult(bytesCopied = outCopied[0], cancelled = false)
+    }
 }
 
 /**
@@ -253,6 +294,11 @@ object FatFsNativeBridge {
     const val FR_NOT_ENOUGH_CORE = 17
     const val FR_TOO_MANY_OPEN_FILES = 18
     const val FR_INVALID_PARAMETER = 19
+
+    const val FR_CANCELLED = 100
+    const val FR_CORRUPT_JPEG = 101
+    const val FR_SIZE_MISMATCH = 102
+    const val FR_DISK_FULL = 103
 
     const val AM_RDO = 0x01
 
@@ -316,6 +362,10 @@ object FatFsNativeBridge {
         FR_TIMEOUT -> AppStrings.get(R.string.fatfs_timeout, "存储操作超时")
         FR_LOCKED -> AppStrings.get(R.string.fatfs_locked, "文件被占用")
         FR_NOT_ENOUGH_CORE -> AppStrings.get(R.string.fatfs_no_mem, "内存不足")
+        FR_CANCELLED -> AppStrings.get(R.string.fatfs_cancelled, "操作已取消")
+        FR_CORRUPT_JPEG -> AppStrings.get(R.string.fatfs_corrupt_jpeg, "JPEG 文件头尾校验失败")
+        FR_SIZE_MISMATCH -> AppStrings.get(R.string.fatfs_size_mismatch, "复制字节数与源文件不一致")
+        FR_DISK_FULL -> AppStrings.get(R.string.fatfs_disk_full, "SD 卡剩余空间不足")
         else -> AppStrings.get(R.string.fatfs_unknown, "存储异常 (%1\$d)", code)
     }
 
@@ -391,6 +441,21 @@ object FatFsNativeBridge {
         nativeChmod(path.toByteArray(Charsets.UTF_8), attr, mask)
     internal fun callGetFreeBytes(outBytes: LongArray): Int = nativeGetFreeBytes(outBytes)
     internal fun callSync(): Int = nativeSync()
+    internal fun callCopyFileStream(
+        srcPath: String,
+        dstTmpPath: String,
+        dstFinalPath: String,
+        verifyJpeg: Boolean,
+        callback: FatFsStreamCopyCallback?,
+        outBytesCopied: LongArray
+    ): Int = nativeCopyFileStream(
+        srcPath.toByteArray(Charsets.UTF_8),
+        dstTmpPath.toByteArray(Charsets.UTF_8),
+        dstFinalPath.toByteArray(Charsets.UTF_8),
+        verifyJpeg,
+        callback,
+        outBytesCopied
+    )
 
     // MUST be private (NOT internal) so Kotlin never appends module-name mangling ($app_debug / $main) to JNI symbols!
     private external fun nativeMount(callbacks: FatFsDiskCallbacks): Int
@@ -405,4 +470,12 @@ object FatFsNativeBridge {
     private external fun nativeChmod(pathUtf8: ByteArray, attr: Int, mask: Int): Int
     private external fun nativeGetFreeBytes(outBytes: LongArray): Int
     private external fun nativeSync(): Int
+    private external fun nativeCopyFileStream(
+        srcPathUtf8: ByteArray,
+        dstTmpPathUtf8: ByteArray,
+        dstFinalPathUtf8: ByteArray,
+        verifyJpeg: Boolean,
+        callback: FatFsStreamCopyCallback?,
+        outBytesCopied: LongArray
+    ): Int
 }

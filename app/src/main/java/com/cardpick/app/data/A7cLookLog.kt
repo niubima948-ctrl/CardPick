@@ -367,6 +367,42 @@ data class A7cLookLogSnapshot(
     }
 
     val isEmpty: Boolean get() = entries.isEmpty()
+
+    /**
+     * Infers the effective [ZoneId] that maps this storage channel's filesystem `lastModifiedMillis`
+     * back to the camera's local wall-clock time (`ts_local` in `LOOK_LOG.TSV`).
+     *
+     * Background: Android's kernel `exfat`/`vfat` (`vold`) typically mounts removable SD cards in
+     * UTC, treating camera-written local FAT timestamps as UTC epoch millis (+8h drift in China),
+     * whereas USB Direct parses them with `ZoneId.systemDefault()`. Comparing `LOOK_LOG.TSV`'s own
+     * filesystem `fileModifiedMillis` against its latest `ts_local` entry calibrates the channel's
+     * exact 15-minute-aligned offset without hardcoding OEM kernel behavior.
+     */
+    fun resolveFilesystemTimestampZone(systemZone: ZoneId = ZoneId.systemDefault()): ZoneId {
+        if (entries.isEmpty() || fileModifiedMillis <= 0L) return systemZone
+        val lastLogEpoch = entries.last().wallClockEpochSeconds
+        val instant = Instant.ofEpochMilli(fileModifiedMillis)
+        val localWallEpoch = instant.atZone(systemZone).toLocalDateTime().toEpochSecond(ZoneOffset.UTC)
+        if (kotlin.math.abs(localWallEpoch - lastLogEpoch) <= FILESYSTEM_CLOCK_TOLERANCE_SECONDS) {
+            return systemZone
+        }
+        val utcWallEpoch = instant.atZone(ZoneOffset.UTC).toLocalDateTime().toEpochSecond(ZoneOffset.UTC)
+        val rawDelta = lastLogEpoch - utcWallEpoch
+        val roundedQuarterHours = Math.round(rawDelta.toDouble() / 900.0).toInt()
+        val candidateOffsetSeconds = roundedQuarterHours * 900
+        if (candidateOffsetSeconds in MIN_ZONE_OFFSET_SECONDS..MAX_ZONE_OFFSET_SECONDS &&
+            kotlin.math.abs(rawDelta - candidateOffsetSeconds) <= FILESYSTEM_CLOCK_TOLERANCE_SECONDS
+        ) {
+            return ZoneOffset.ofTotalSeconds(candidateOffsetSeconds)
+        }
+        return systemZone
+    }
+
+    companion object {
+        private const val FILESYSTEM_CLOCK_TOLERANCE_SECONDS = 300L
+        private const val MIN_ZONE_OFFSET_SECONDS = -14 * 3600
+        private const val MAX_ZONE_OFFSET_SECONDS = 14 * 3600
+    }
 }
 
 /**

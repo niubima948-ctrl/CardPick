@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -192,6 +193,51 @@ class XmpWriteSchedulerTest {
             scheduler.flushAndAwait()
             scheduler.discardFailedRetries()
             assertFalse(scheduler.retryFailed())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun discardPendingAndAwaitInFlight_awaitsRunningBatchAndDropsQueued() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val completedBatches = mutableListOf<List<String>>()
+            var succeededCallbacks = 0
+
+            val scheduler = XmpWriteScheduler(
+                scope = scope,
+                debounceMs = 5_000L,
+                writeBatch = { reqs ->
+                    started.complete(Unit)
+                    release.await()
+                    val keys = reqs.map { it.photoKey }
+                    completedBatches.add(keys)
+                    keys.associateWith { XmpWriteResult(success = true) }
+                },
+                onBatchSucceeded = { _, _ -> succeededCallbacks++ }
+            )
+
+            scheduler.setSourceGeneration(1L)
+            scheduler.enqueue("INFLIGHT.JPG|1", PhotoEvaluation(5, PhotoFlag.PICKED), 1L)
+            scheduler.flushNow()
+            started.await()
+
+            // Enqueue another item while the first batch is in flight
+            scheduler.enqueue("QUEUED.JPG|2", PhotoEvaluation(4, PhotoFlag.NONE), 1L)
+
+            val discardJob = launch {
+                scheduler.discardPendingAndAwaitInFlight(nextGeneration = 2L)
+            }
+            // Wait briefly and release in-flight batch
+            release.complete(Unit)
+            discardJob.join()
+
+            assertEquals(listOf(listOf("INFLIGHT.JPG|1")), completedBatches)
+            // Late callback from generation 1 must be ignored after advancing to generation 2
+            assertEquals(0, succeededCallbacks)
         } finally {
             scope.cancel()
         }

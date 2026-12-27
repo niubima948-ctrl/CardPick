@@ -30,6 +30,7 @@ object FatFsAtomicOperations {
 
     const val TMP_SUFFIX = "._cp_tmp.part"
     const val BAK_SUFFIX = "._cp_bak.part"
+    const val PICKED_DIR_PATH = "/CardPick_Picked"
 
     fun splitParentAndName(normalizedPath: String): Pair<String, String> {
         val clean = normalizedPath.trimEnd('/')
@@ -151,7 +152,7 @@ object FatFsAtomicOperations {
     ): AtomicRecoveryReport {
         val dirs = LinkedHashSet<String>()
         dirs.add("/")
-        listOf("/mods", "/ZVC", "/SOUNDS", "/CROP", "/DCIM").forEach { dirs.add(it) }
+        listOf("/mods", "/ZVC", "/SOUNDS", "/CROP", "/DCIM", PICKED_DIR_PATH).forEach { dirs.add(it) }
         if (vol.stat("/DCIM")?.isDirectory == true) {
             val queue = ArrayDeque<Pair<String, Int>>()
             queue.add("/DCIM" to 0)
@@ -305,6 +306,40 @@ object FatFsAtomicOperations {
         }
         forceUnlinkInternalArtifact(vol, bakPath)
         vol.sync()
+    }
+
+    /**
+     * Atomically copies [srcPath] to [targetPath] using fixed 64 KiB native streaming I/O.
+     * Cleans any pre-existing temp artifact before copy and guarantees idempotent cleanup of
+     * `._cp_tmp.part` on cancellation or failure.
+     */
+    fun atomicCopyFileStreaming(
+        vol: FatFsVolumeOps,
+        srcPath: String,
+        targetPath: String,
+        verifyJpeg: Boolean,
+        callback: FatFsStreamCopyCallback? = null
+    ): FatFsStreamCopyResult {
+        val normSrc = vol.normalizePath(srcPath)
+        val normTarget = vol.normalizePath(targetPath)
+        val tmpPath = tempPathFor(normTarget)
+        forceUnlinkInternalArtifact(vol, tmpPath)
+        return try {
+            val res = vol.copyFileStreaming(
+                srcPath = normSrc,
+                dstTmpPath = tmpPath,
+                dstFinalPath = normTarget,
+                verifyJpeg = verifyJpeg,
+                callback = callback
+            )
+            if (res.cancelled) {
+                runCatching { forceUnlinkInternalArtifact(vol, tmpPath) }
+            }
+            res
+        } catch (t: Throwable) {
+            runCatching { forceUnlinkInternalArtifact(vol, tmpPath) }
+            throw t
+        }
     }
 
     /**

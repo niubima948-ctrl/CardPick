@@ -6,6 +6,8 @@
 }
 -keep interface com.cardpick.app.data.FatFsDiskCallbacks { *; }
 -keep class * implements com.cardpick.app.data.FatFsDiskCallbacks { *; }
+-keep interface com.cardpick.app.data.FatFsStreamCopyCallback { *; }
+-keep class * implements com.cardpick.app.data.FatFsStreamCopyCallback { *; }
 
 -dontwarn org.checkerframework.**
 -dontwarn com.google.errorprone.**

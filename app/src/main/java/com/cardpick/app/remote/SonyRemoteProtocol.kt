@@ -212,6 +212,8 @@ class SonyRemoteProtocol(
         sessionId: Int = 1,
         probeDeviceInfo: Boolean = true,
         fetchDescription: Boolean = true,
+        closeSessionSettleMs: Long = DEFAULT_CLOSE_SESSION_SETTLE_MS,
+        sleepMs: (Long) -> Unit = ::sleepQuietly,
         onSessionOpened: () -> Unit = {},
     ): HandshakeResult {
         require(sessionId != 0) { "sessionId must be non-zero for Mode 2 handshake" }
@@ -246,12 +248,34 @@ class SonyRemoteProtocol(
         if (mode2Code == SonyPtpCodes.RC_SESSION_ALREADY_OPEN) {
             logger("[RT] 0x9210 returned 0x201E, attempting best-effort 0x1003 CloseSession and retry")
             closeSessionBestEffort()
+            if (closeSessionSettleMs > 0L) {
+                sleepMs(closeSessionSettleMs)
+            }
             mode2Resp = executeRaw(
                 code = SonyPtpCodes.SONY_OPEN_REMOTE_MODE,
                 params = intArrayOf(sessionId, 2),
             )
             mode2Code = mode2Resp.code and 0xFFFF
             logger("[RT] 0x9210 retry OpenRemoteMode(sid=$sessionId, mode=2) -> rc=${RemoteException.formatCodeHex(mode2Code)}")
+        } else if (mode2Code == SonyPtpCodes.RC_INVALID_PARAMETER) {
+            // Android system MTP hosts (e.g. com.android.mtp/.MtpDocumentsService) may auto-issue
+            // 0x1002 OpenSession on attach, setting camera IS_OPEN = 1 before CardPick connects.
+            // NativeT.mod then passes 0x9210(sid, 2) through to stock firmware, returning 0x201D
+            // instead of 0x201E. Close the stale session once, wait ~150 ms for the camera's
+            // internal state machine to reset IS_OPEN -> 0, and retry ONLY if 0x1003 returned OK.
+            logger("[RT] 0x9210 returned 0x201D, probing stale host session via best-effort 0x1003 CloseSession")
+            val closeRc = closeSessionBestEffortReturningCode()
+            if (closeRc == SonyPtpCodes.RC_OK) {
+                if (closeSessionSettleMs > 0L) {
+                    sleepMs(closeSessionSettleMs)
+                }
+                mode2Resp = executeRaw(
+                    code = SonyPtpCodes.SONY_OPEN_REMOTE_MODE,
+                    params = intArrayOf(sessionId, 2),
+                )
+                mode2Code = mode2Resp.code and 0xFFFF
+                logger("[RT] 0x9210 retry after 0x1003 -> rc=${RemoteException.formatCodeHex(mode2Code)}")
+            }
         }
         if (mode2Code != SonyPtpCodes.RC_OK) {
             throw mapResponseCode(mode2Code, PtpErrorContext.HANDSHAKE, SonyPtpCodes.SONY_OPEN_REMOTE_MODE)
@@ -336,12 +360,19 @@ class SonyRemoteProtocol(
      * Attempts to send `0x1003 CloseSession`, swallowing all errors for safe teardown.
      */
     fun closeSessionBestEffort() {
-        try {
+        closeSessionBestEffortReturningCode()
+    }
+
+    private fun closeSessionBestEffortReturningCode(): Int? {
+        return try {
             val resp = transport.executeCommand(SonyPtpCodes.CLOSE_SESSION, IntArray(0))
-            logger("[RT] 0x1003 CloseSession -> rc=${RemoteException.formatCodeHex(resp.code)}")
+            val rc = resp.code and 0xFFFF
+            logger("[RT] 0x1003 CloseSession -> rc=${RemoteException.formatCodeHex(rc)}")
+            rc
         } catch (t: Throwable) {
             logger("[RT] 0x1003 CloseSession ignored: ${t.message ?: t::class.java.simpleName}")
-            // Best-effort close during teardown.
+            // Best-effort close during teardown or stale-session probe.
+            null
         }
     }
 
@@ -1346,6 +1377,18 @@ class SonyRemoteProtocol(
                 pos += segmentLength
             }
             return JpegDimensions(0, 0)
+        }
+
+        /** Post-`0x1003 CloseSession` settle delay allowing the camera's USB state machine to reset `IS_OPEN -> 0`. */
+        const val DEFAULT_CLOSE_SESSION_SETTLE_MS: Long = 150L
+
+        private fun sleepQuietly(ms: Long) {
+            if (ms <= 0L) return
+            try {
+                Thread.sleep(ms)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 }

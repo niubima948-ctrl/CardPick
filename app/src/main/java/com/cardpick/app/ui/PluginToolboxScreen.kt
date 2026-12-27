@@ -86,6 +86,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -177,6 +178,12 @@ internal fun PluginToolboxScreen(
     pendingUpdatePlan: PendingPluginUpdatePlan?,
     assetLibraryScan: AssetLibraryScanResult?,
     isLoadingAssetLibrary: Boolean,
+    storageScanState: StorageScanUiState = StorageScanUiState.Idle,
+    safeCleanPhase: SafeCleanPhase = SafeCleanPhase.Idle,
+    deleteLockedFilesOnClean: Boolean = false,
+    isGlobalBusy: Boolean = false,
+    isGlobalScanning: Boolean = false,
+    isRunningDiagnostics: Boolean = false,
     topPadding: Dp,
     onRequestAllFilesAccess: () -> Unit,
     onPickDirectory: () -> Unit,
@@ -208,13 +215,31 @@ internal fun PluginToolboxScreen(
     onImportBin: (String, Uri, String, Boolean) -> Unit,
     onRenameBin: (String, String, String) -> Unit,
     onDeleteBin: (String, String) -> Unit,
+    onStartStorageScan: (Boolean) -> Unit = {},
+    onCancelStorageScan: () -> Unit = {},
+    onToggleDeleteLockedFiles: (Boolean) -> Unit = {},
+    onStartSafeCardClean: () -> Unit = {},
+    onCancelSafeCardClean: () -> Unit = {},
+    onDismissSafeCleanResult: () -> Unit = {},
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val latestSnapshot by androidx.compose.runtime.rememberUpdatedState(snapshot)
-    var selectedPluginTab by rememberSaveable { mutableIntStateOf(0) } // 0 = ZVC, 1 = SOUNDS, 2 = mods
+    var selectedPluginTab by rememberSaveable { mutableIntStateOf(0) } // 0 = ZVC, 1 = SOUNDS, 2 = mods, 3 = Storage
+    val isStorageViewActive = (snapshot.connectionStatus == PluginCardConnectionStatus.PLUGIN_CARD && selectedPluginTab == 3) ||
+        snapshot.connectionStatus == PluginCardConnectionStatus.STANDARD_CARD
+    DisposableEffect(isStorageViewActive, snapshot.connectionStatus, snapshot.volumeId, snapshot.channel) {
+        if (isStorageViewActive) {
+            onStartStorageScan(false)
+        }
+        onDispose {
+            if (isStorageViewActive) {
+                onCancelStorageScan()
+            }
+        }
+    }
     var selectedOptionalModsCsv by rememberSaveable(remoteRelease?.tagName) { mutableStateOf("") }
     val selectedOptionalMods = remember(selectedOptionalModsCsv) {
         selectedOptionalModsCsv
@@ -402,20 +427,25 @@ internal fun PluginToolboxScreen(
                 }
 
                 PluginCardConnectionStatus.STANDARD_CARD -> {
-                    PluginStatusNoticeView(
+                    StandardCardWithStorageView(
                         topPadding = topPadding,
-                        icon = Icons.Rounded.SdCard,
-                        title = stringResource(R.string.plugin_no_mods_title),
-                        subtitle = stringResource(
-                            R.string.plugin_no_mods_sub,
-                            snapshot.volumeLabel.ifBlank { stringResource(R.string.common_sd_card) }
-                        ),
-                        channelBadge = snapshot.channel.label,
-                        primaryLabel = stringResource(R.string.common_refresh),
-                        onPrimaryClick = onRefresh,
-                        secondaryLabel = stringResource(R.string.plugin_reselect_root_btn),
-                        onSecondaryClick = onPickDirectory,
-                        onOpenSoundStudio = { showSoundStudioSheet = true }
+                        snapshot = snapshot,
+                        isLoading = isLoading,
+                        storageScanState = storageScanState,
+                        safeCleanPhase = safeCleanPhase,
+                        deleteLockedFilesOnClean = deleteLockedFilesOnClean,
+                        isGlobalBusy = isGlobalBusy,
+                        isGlobalScanning = isGlobalScanning,
+                        isRunningDiagnostics = isRunningDiagnostics,
+                        onRefresh = {
+                            onRefresh()
+                            onStartStorageScan(true)
+                        },
+                        onPickDirectory = onPickDirectory,
+                        onToggleDeleteLocked = onToggleDeleteLockedFiles,
+                        onStartSafeClean = onStartSafeCardClean,
+                        onCancelSafeClean = onCancelSafeCardClean,
+                        onDismissCleanResult = onDismissSafeCleanResult
                     )
                 }
 
@@ -481,7 +511,18 @@ internal fun PluginToolboxScreen(
                                 targetDirName = targetDir,
                                 isMod = false
                             )
-                        }
+                        },
+                        storageScanState = storageScanState,
+                        safeCleanPhase = safeCleanPhase,
+                        deleteLockedFilesOnClean = deleteLockedFilesOnClean,
+                        isGlobalBusy = isGlobalBusy,
+                        isGlobalScanning = isGlobalScanning,
+                        isRunningDiagnostics = isRunningDiagnostics,
+                        onRescanStorage = { onStartStorageScan(true) },
+                        onToggleDeleteLocked = onToggleDeleteLockedFiles,
+                        onStartSafeClean = onStartSafeCardClean,
+                        onCancelSafeClean = onCancelSafeCardClean,
+                        onDismissCleanResult = onDismissSafeCleanResult
                     )
                 }
             }
@@ -1485,6 +1526,156 @@ private fun PluginStatusNoticeView(
     }
 }
 
+@Composable
+private fun StandardCardWithStorageView(
+    topPadding: Dp,
+    snapshot: A7cPluginCardSnapshot,
+    isLoading: Boolean,
+    storageScanState: StorageScanUiState,
+    safeCleanPhase: SafeCleanPhase,
+    deleteLockedFilesOnClean: Boolean,
+    isGlobalBusy: Boolean,
+    isGlobalScanning: Boolean,
+    isRunningDiagnostics: Boolean,
+    onRefresh: () -> Unit,
+    onPickDirectory: () -> Unit,
+    onToggleDeleteLocked: (Boolean) -> Unit,
+    onStartSafeClean: () -> Unit,
+    onCancelSafeClean: () -> Unit,
+    onDismissCleanResult: () -> Unit
+) {
+    val cardPickColors = LocalCardPickColors.current
+    val isRefreshingStorage = isLoading || storageScanState is StorageScanUiState.Scanning
+    LazyColumn(
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topPadding + 10.dp,
+            bottom = 108.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .navigationBarsPadding()
+    ) {
+        item(key = "standard_card_header") {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = cardPickColors.floatingCardSurface,
+                border = cardPickColors.floatingCardBorder,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SdCard,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.plugin_no_mods_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.plugin_no_mods_sub,
+                                    snapshot.volumeLabel.ifBlank { stringResource(R.string.common_sd_card) }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefresh,
+                            enabled = !isGlobalBusy && !isRunningDiagnostics && !isRefreshingStorage
+                        ) {
+                            if (isRefreshingStorage) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    strokeCap = StrokeCap.Round,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = stringResource(R.string.plugin_refresh_cd),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = onRefresh,
+                            enabled = !isGlobalBusy && !isRunningDiagnostics && !isRefreshingStorage,
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.common_refresh),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onPickDirectory,
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_reselect_root_btn),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "standard_card_storage") {
+            SdCardStorageWorkspace(
+                scanState = storageScanState,
+                safeCleanPhase = safeCleanPhase,
+                deleteLockedFiles = deleteLockedFilesOnClean,
+                isGlobalBusy = isGlobalBusy,
+                isGlobalScanning = isGlobalScanning,
+                isRunningDiagnostics = isRunningDiagnostics,
+                onToggleDeleteLocked = onToggleDeleteLocked,
+                onStartSafeClean = onStartSafeClean,
+                onCancelSafeClean = onCancelSafeClean,
+                onDismissCleanResult = onDismissCleanResult
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PluginCardManagementContent(
@@ -1520,7 +1711,18 @@ private fun PluginCardManagementContent(
     onInstallOnlineZvcPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallOnlineZvcPack: (List<String>) -> Unit,
     onRequestRenameBin: (String, String, List<String>) -> Unit,
-    onRequestDeleteBin: (String, String) -> Unit
+    onRequestDeleteBin: (String, String) -> Unit,
+    storageScanState: StorageScanUiState,
+    safeCleanPhase: SafeCleanPhase,
+    deleteLockedFilesOnClean: Boolean,
+    isGlobalBusy: Boolean,
+    isGlobalScanning: Boolean,
+    isRunningDiagnostics: Boolean,
+    onRescanStorage: () -> Unit,
+    onToggleDeleteLocked: (Boolean) -> Unit,
+    onStartSafeClean: () -> Unit,
+    onCancelSafeClean: () -> Unit,
+    onDismissCleanResult: () -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(
@@ -1539,9 +1741,14 @@ private fun PluginCardManagementContent(
             PluginStatusSummaryCard(
                 snapshot = snapshot,
                 localRecordedTag = localRecordedTag,
-                isLoading = isLoading,
-                isBusy = isBusy,
-                onRefresh = onRefresh,
+                isLoading = isLoading || (selectedPluginTab == 3 && storageScanState is StorageScanUiState.Scanning),
+                isBusy = isBusy || isGlobalBusy || isRunningDiagnostics,
+                onRefresh = {
+                    onRefresh()
+                    if (selectedPluginTab == 3) {
+                        onRescanStorage()
+                    }
+                },
                 onRequestToggleSafeMode = onRequestToggleSafeMode,
                 onDisableSafeMode = onDisableSafeMode
             )
@@ -1632,20 +1839,36 @@ private fun PluginCardManagementContent(
             }
         }
 
-        // 3. Flat M3 3-tab navigation bar (0 = Looks, 1 = Sounds, 2 = Plugins)
+        // 3. Flat M3 4-tab navigation bar (0 = Looks, 1 = Sounds, 2 = Mods, 3 = Storage)
         item(key = "plugin_flat_tabs") {
             PluginFlatTabBar(
                 labels = listOf(
-                    stringResource(R.string.plugin_tab_zvc, snapshot.zvcFiles.size),
-                    stringResource(R.string.plugin_tab_sounds, snapshot.soundFiles.size),
-                    stringResource(R.string.plugin_tab_mods, snapshot.modFiles.size)
+                    stringResource(R.string.plugin_tab_zvc),
+                    stringResource(R.string.plugin_tab_sounds),
+                    stringResource(R.string.plugin_tab_mods),
+                    stringResource(R.string.plugin_tab_storage)
                 ),
-                selectedIndex = selectedPluginTab.coerceIn(0, 2),
+                selectedIndex = selectedPluginTab.coerceIn(0, 3),
                 onSelect = onSelectPluginTab
             )
         }
 
-        if (selectedPluginTab == 0 || selectedPluginTab == 1) {
+        if (selectedPluginTab == 3) {
+            item(key = "plugin_storage_workspace") {
+                SdCardStorageWorkspace(
+                    scanState = storageScanState,
+                    safeCleanPhase = safeCleanPhase,
+                    deleteLockedFiles = deleteLockedFilesOnClean,
+                    isGlobalBusy = isGlobalBusy,
+                    isGlobalScanning = isGlobalScanning,
+                    isRunningDiagnostics = isRunningDiagnostics,
+                    onToggleDeleteLocked = onToggleDeleteLocked,
+                    onStartSafeClean = onStartSafeClean,
+                    onCancelSafeClean = onCancelSafeClean,
+                    onDismissCleanResult = onDismissCleanResult
+                )
+            }
+        } else if (selectedPluginTab == 0 || selectedPluginTab == 1) {
             // === Tab 0: Looks (ZVC/) | Tab 1: Shutter Sounds (SOUNDS/) ===
             val isZvc = selectedPluginTab == 0
             val activeDirName = if (isZvc) A7cPluginProtocol.ZVC_DIR else A7cPluginProtocol.SOUNDS_DIR
@@ -2461,7 +2684,7 @@ private fun PluginFlatTabBar(
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val count = labels.size.coerceAtLeast(1)
             val tabWidth = maxWidth / count
-            val indicatorWidth = (tabWidth * 0.44f).coerceIn(28.dp, 56.dp)
+            val indicatorWidth = (tabWidth * 0.48f).coerceIn(24.dp, 48.dp)
             val indicatorOffset by animateDpAsState(
                 targetValue = tabWidth * selectedIndex + (tabWidth - indicatorWidth) / 2,
                 animationSpec = ExpressiveMotion.SpatialDpFast,
@@ -2500,6 +2723,7 @@ private fun PluginFlatTabBar(
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             color = textColor,
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -2604,6 +2828,7 @@ private fun PluginStatusSummaryCard(
                                 MaterialTheme.colorScheme.onSurface
                             },
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

@@ -163,6 +163,24 @@ class XmpWriteScheduler(
         }
     }
 
+    /**
+     * Atomically advances the active source generation, discards all queued/retryable `.xmp`
+     * writes so none can land after a destructive card clean, and awaits any already in-flight
+     * `writeBatch` call before returning.
+     */
+    suspend fun discardPendingAndAwaitInFlight(nextGeneration: Long) {
+        val activeDrain = synchronized(lock) {
+            activeSourceGeneration = nextGeneration
+            debounceJob?.cancel()
+            debounceJob = null
+            pending.clear()
+            retryableFailed.clear()
+            flushRequested = false
+            drainJob
+        }
+        activeDrain?.join()
+    }
+
     private fun ensureDrainRunningLocked(useNonCancellable: Boolean = true): Job? {
         val existing = drainJob
         if (existing != null && existing.isActive) {

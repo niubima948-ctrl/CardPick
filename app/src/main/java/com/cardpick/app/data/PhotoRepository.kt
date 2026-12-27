@@ -166,6 +166,10 @@ class PhotoRepository(private val context: Context) {
         xmpStore.clearLegacyPendingCardSync()
     }
 
+    fun removeLocalEvaluations(photoKeys: Collection<String>) {
+        xmpStore.removeLocalEvaluations(photoKeys)
+    }
+
     companion object {
         private const val KEY_IMPORTED_SET = "imported_photo_keys"
         private const val KEY_LAST_TREE_URI = "last_tree_uri"
@@ -440,7 +444,10 @@ class PhotoRepository(private val context: Context) {
                     if (name.startsWith(".") || FatFsAtomicOperations.isInternalArtifactName(name)) continue
                     session.registerNode(child)
                     if (child.isDirectory) {
-                        if (depth == 0 && parentRelPath.isEmpty() && name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
+                        if (depth == 0 && parentRelPath.isEmpty() &&
+                            (name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true) ||
+                                SdCardCopyEngine.isIgnoredPickedOutputDirName(name))
+                        ) {
                             continue
                         }
                         if (depth < maxDepth) subDirs.add(child)
@@ -791,6 +798,11 @@ class PhotoRepository(private val context: Context) {
                         if (cropDir != null && child.absolutePath.equals(cropDir.absolutePath, ignoreCase = true)) {
                             continue
                         }
+                        if (SdCardCopyEngine.isIgnoredPickedOutputDirName(name) &&
+                            child.parentFile?.absolutePath.equals(volumeRoot.absolutePath, ignoreCase = true)
+                        ) {
+                            continue
+                        }
                         subDirs.add(child)
                     } else if (child.isFile) {
                         if (isJpgFile(name)) {
@@ -902,7 +914,9 @@ class PhotoRepository(private val context: Context) {
                         scanCtxFast.ensureActive()
                         if (child.name.startsWith(".")) continue
                         if (child.isDirectory) {
-                            if (depth == 0 && child.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
+                            if (depth == 0 && (child.name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true) ||
+                                    SdCardCopyEngine.isIgnoredPickedOutputDirName(child.name))
+                            ) {
                                 continue
                             }
                             subDirs.add(child)
@@ -994,7 +1008,9 @@ class PhotoRepository(private val context: Context) {
                     val name = child.name ?: continue
                     if (name.startsWith(".")) continue
                     if (child.isDirectory) {
-                        if (depth == 0 && name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true)) {
+                        if (depth == 0 && (name.equals(A7cPluginProtocol.CROP_DIR, ignoreCase = true) ||
+                                SdCardCopyEngine.isIgnoredPickedOutputDirName(name))
+                        ) {
                             continue
                         }
                         subDirs.add(child)

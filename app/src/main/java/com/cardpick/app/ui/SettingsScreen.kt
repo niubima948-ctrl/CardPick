@@ -1080,6 +1080,8 @@ fun SettingsScreen(
                 if (FeatureFlags.ENABLE_USB_REMOTE_TRANSFER) {
                     RemoteTransferScreen(
                         onBack = { activeSubPage = null },
+                        keepDiscoveryOnExit = true,
+                        disconnectOnExit = true,
                         modifier = pageModifier
                     )
                 }
