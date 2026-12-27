@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import com.cardpick.app.FeatureFlags
+import com.cardpick.app.remote.RemoteTransferScreen
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -148,7 +149,8 @@ private enum class SettingsSubPage {
     WATERMARK_EXPORT,
     APPEARANCE_EXPERIENCE,
     ADVANCED_DIAGNOSTICS,
-    ABOUT
+    ABOUT,
+    USB_REMOTE_TRANSFER
 }
 
 @Composable
@@ -1073,6 +1075,15 @@ fun SettingsScreen(
                     }
                 }
             }
+
+            SettingsSubPage.USB_REMOTE_TRANSFER -> {
+                if (FeatureFlags.ENABLE_USB_REMOTE_TRANSFER) {
+                    RemoteTransferScreen(
+                        onBack = { activeSubPage = null },
+                        modifier = pageModifier
+                    )
+                }
+            }
             }
         }
     }
@@ -1369,6 +1380,17 @@ private fun SettingsRootPage(
                         badgeContentColor = g1Fg,
                         onClick = onClearCache
                     )
+                    if (FeatureFlags.ENABLE_USB_REMOTE_TRANSFER) {
+                        SettingsCardDivider()
+                        SettingsActionRow(
+                            icon = Icons.Rounded.Usb,
+                            title = "USB 联机监看（实验）",
+                            subtitle = "Sony α7C Mode 2 实时监看与传图",
+                            badgeContainerColor = g1Bg,
+                            badgeContentColor = g1Fg,
+                            onClick = { onOpenSubPage(SettingsSubPage.USB_REMOTE_TRANSFER) }
+                        )
+                    }
                 }
             }
 

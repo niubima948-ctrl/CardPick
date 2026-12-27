@@ -17,4 +17,11 @@ object FeatureFlags {
      * completely independent and are NOT gated by this flag.
      */
     const val ENABLE_AI_SCORING: Boolean = false
+
+    /**
+     * Gates experimental Sony USB Remote Transfer (Mode 2, `NativeT.mod`) entry points
+     * and related UI in Settings. Kept as an independent single switch for PR review
+     * and staged production rollout.
+     */
+    const val ENABLE_USB_REMOTE_TRANSFER: Boolean = true
 }
