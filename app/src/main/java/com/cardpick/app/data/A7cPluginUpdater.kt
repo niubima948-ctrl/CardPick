@@ -64,6 +64,53 @@ data class ExtractedOptionalMod(
     val isSoftSkin: Boolean = A7cPluginProtocol.isSoftSkinMod(fileName)
 )
 
+data class A7cExperimentalModSpec(
+    val id: String,
+    val fileName: String,
+    val readmeRepoPath: String,
+    val defaultModRepoPathZh: String,
+    val defaultModRepoPathEn: String = defaultModRepoPathZh,
+    val defaultSizeBytesZh: Long,
+    val defaultSizeBytesEn: Long = defaultSizeBytesZh,
+    val defaultSha256Zh: String,
+    val defaultSha256En: String = defaultSha256Zh,
+    val extraValidSha256s: Set<String> = emptySet(),
+    val isSoftSkin: Boolean = A7cPluginProtocol.isSoftSkinMod(fileName)
+) {
+    fun defaultModRepoPath(preferEnglish: Boolean): String =
+        if (preferEnglish) defaultModRepoPathEn else defaultModRepoPathZh
+
+    fun defaultSizeBytes(preferEnglish: Boolean): Long =
+        if (preferEnglish) defaultSizeBytesEn else defaultSizeBytesZh
+
+    fun defaultSha256(preferEnglish: Boolean): String =
+        if (preferEnglish) defaultSha256En else defaultSha256Zh
+}
+
+data class A7cExperimentalModNotice(
+    val id: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+    val expectedSha256: String,
+    val validInstalledSha256s: Set<String>,
+    val warningSummary: String,
+    val noticeBody: String,
+    val isFromOnlineReadme: Boolean,
+    val isNoticeFromOfficialGitHub: Boolean,
+    val noticeSourceLabel: String,
+    val readmeWebUrl: String,
+    val preferEnglish: Boolean = false,
+    val isSoftSkin: Boolean = A7cPluginProtocol.isSoftSkinMod(fileName)
+) {
+    fun matchesInstalledSha256(cardSha256: String): Boolean {
+        if (cardSha256.isBlank()) return false
+        val lower = cardSha256.trim().lowercase()
+        return lower == expectedSha256.lowercase() ||
+            validInstalledSha256s.any { it.equals(lower, ignoreCase = true) }
+    }
+}
+
 data class A7cRemoteRelease(
     val tagName: String,
     val title: String,
@@ -142,6 +189,53 @@ object A7cPluginUpdateParser {
     const val RELEASES_ATOM_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases.atom"
     const val RELEASES_API_LATEST_URL = "https://api.github.com/repos/$REPO_OWNER/$REPO_NAME/releases/latest"
     const val OFFICIAL_GITHUB_SOURCE_LABEL = "GitHub 官方直连"
+
+    /**
+     * Built-in registry of notice-first experimental mods hosted in `main/experimental/`
+     * (introduced in upstream v1.2.0 when `*-optional-mods.zip` was retired).
+     */
+    val KNOWN_EXPERIMENTAL_MODS: List<A7cExperimentalModSpec> = listOf(
+        A7cExperimentalModSpec(
+            id = "open_gate_32",
+            fileName = "OpenGate32.mod",
+            readmeRepoPath = "experimental/open_gate_fw200/README.md",
+            defaultModRepoPathZh = "experimental/open_gate_fw200/zh/OpenGate32.mod",
+            defaultModRepoPathEn = "experimental/open_gate_fw200/en/OpenGate32.mod",
+            defaultSizeBytesZh = 7_036L,
+            defaultSizeBytesEn = 7_020L,
+            defaultSha256Zh = "ece9dd1d58488da03de7d7191b29a6c252a349f0f43d0412cb7ebf5114674e0b",
+            defaultSha256En = "0aabebf44edd8f039ca95a49df43d16df94758dd70c2f22247b1329bd8fe5fe4"
+        ),
+        A7cExperimentalModSpec(
+            id = "soft_skin_menu",
+            fileName = "SoftSkinMenu.mod",
+            readmeRepoPath = "experimental/soft_skin_menu_fw200/README.md",
+            defaultModRepoPathZh = "experimental/soft_skin_menu_fw200/SoftSkinMenu.mod",
+            defaultSizeBytesZh = 288L,
+            defaultSha256Zh = "cb01b0365fe550f776161b5c57c140f173916a4b2cb8d975db6436a92ca48931",
+            isSoftSkin = true
+        ),
+        A7cExperimentalModSpec(
+            id = "native_t",
+            fileName = "NativeT.mod",
+            readmeRepoPath = "experimental/remote_transfer_fw200/README.md",
+            defaultModRepoPathZh = "experimental/remote_transfer_fw200/NativeT.mod",
+            defaultSizeBytesZh = 16_864L,
+            defaultSha256Zh = "907e526c0c12eec9da272fca86107d06523558754073e22a2a95ef2ecf8ce369",
+            // NativeT writes 1 preference byte (0x04 OFF -> 0x0C ON) on camera; both hashes are valid installed states
+            extraValidSha256s = setOf("2140cc6902c95170e5fa056caaf4a35e97ae58d219412c653ee927b4b393db5f")
+        )
+    )
+
+    fun rawMainFileUrl(repoPath: String): String {
+        val clean = repoPath.trimStart('/')
+        return "https://raw.githubusercontent.com/$REPO_OWNER/$REPO_NAME/main/$clean"
+    }
+
+    fun blobMainWebUrl(repoPath: String): String {
+        val clean = repoPath.trimStart('/')
+        return "https://github.com/$REPO_OWNER/$REPO_NAME/blob/main/$clean"
+    }
 
     /**
      * Built-in domestic China GitHub proxy prefixes for large zip acceleration and fallback.
@@ -658,7 +752,7 @@ object A7cPluginUpdateParser {
         }
 
         val targetLowerSet = targetMap.keys.map { it.lowercase() }.toSet()
-        val knownOptionalLower = (knownOptionalModNames + remoteOptionalModSha256.keys)
+        val knownOptionalLower = (knownOptionalModNames + remoteOptionalModSha256.keys + A7cPluginProtocol.EXPERIMENTAL_MOD_NAMES)
             .map { it.trim().lowercase() }
             .toSet()
 
@@ -701,6 +795,290 @@ object A7cPluginUpdateParser {
             optionalSoftSkinOnCard = optionalSoftSkinOnCard,
             isUpToDate = allLatest
         )
+    }
+
+    fun buildFallbackExperimentalNotice(
+        spec: A7cExperimentalModSpec,
+        preferEnglish: Boolean = false
+    ): A7cExperimentalModNotice {
+        val defaultSha = spec.defaultSha256(preferEnglish).lowercase()
+        val validHashes = linkedSetOf(defaultSha).apply {
+            add(spec.defaultSha256Zh.lowercase())
+            add(spec.defaultSha256En.lowercase())
+            spec.extraValidSha256s.forEach { add(it.lowercase()) }
+        }
+        val (warning, body) = fallbackNoticeCopy(spec.id, preferEnglish)
+        return A7cExperimentalModNotice(
+            id = spec.id,
+            fileName = spec.fileName,
+            downloadUrl = rawMainFileUrl(spec.defaultModRepoPath(preferEnglish)),
+            sizeBytes = spec.defaultSizeBytes(preferEnglish),
+            expectedSha256 = defaultSha,
+            validInstalledSha256s = validHashes,
+            warningSummary = warning,
+            noticeBody = body,
+            isFromOnlineReadme = false,
+            isNoticeFromOfficialGitHub = false,
+            noticeSourceLabel = "",
+            readmeWebUrl = blobMainWebUrl(spec.readmeRepoPath),
+            preferEnglish = preferEnglish,
+            isSoftSkin = spec.isSoftSkin
+        )
+    }
+
+    /**
+     * Parses an upstream `experimental/<dir>/README.md` into a structured [A7cExperimentalModNotice].
+     * Extracts the bottom direct-download table (URL, size, SHA-256), any extra valid state hashes
+     * (e.g. NativeT ON/OFF byte states), the bottom `[!WARNING]` summary, and a language-matched
+     * readable body, falling back cleanly to [spec] defaults if any part is absent.
+     */
+    fun parseExperimentalModReadme(
+        spec: A7cExperimentalModSpec,
+        markdown: String,
+        preferEnglish: Boolean = false,
+        isOfficialSource: Boolean = false,
+        sourceLabel: String = ""
+    ): A7cExperimentalModNotice {
+        val fallback = buildFallbackExperimentalNotice(spec, preferEnglish)
+        val normalized = markdown.replace("\r\n", "\n").trim()
+        if (normalized.isEmpty()) return fallback
+
+        // Split off the bottom direct-download section
+        val downloadHeadingRegex = Regex(
+            "^##\\s+.*(?:直接下载|Direct Download).*$",
+            setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE)
+        )
+        val downloadMatch = downloadHeadingRegex.find(normalized)
+        val mainBodyMd = if (downloadMatch != null) {
+            normalized.substring(0, downloadMatch.range.first).trim()
+        } else {
+            normalized
+        }
+        val downloadSectionMd = if (downloadMatch != null) {
+            normalized.substring(downloadMatch.range.first).trim()
+        } else {
+            ""
+        }
+
+        // Parse download table rows: | label | [text](url) | `7,036 B` | `64-hex` |
+        val downloadRowRegex = Regex(
+            "\\|\\s*([^|]+?)\\s*\\|\\s*\\[[^\\]]*]\\((https?://[^)\\s]+\\.mod)\\)\\s*\\|\\s*`?([0-9,]+)\\s*B`?\\s*\\|\\s*`?([0-9a-fA-F]{64})`?\\s*\\|",
+            RegexOption.IGNORE_CASE
+        )
+        data class ParsedDownloadRow(val label: String, val url: String, val sizeBytes: Long, val sha256: String)
+        val parsedRows = downloadRowRegex.findAll(downloadSectionMd.ifEmpty { normalized }).mapNotNull { m ->
+            val rawUrl = m.groupValues[2].trim()
+            val normalizedUrl = normalizeGithubRawUrl(rawUrl)
+            val size = m.groupValues[3].replace(",", "").toLongOrNull() ?: return@mapNotNull null
+            val sha = m.groupValues[4].lowercase()
+            ParsedDownloadRow(m.groupValues[1].trim(), normalizedUrl, size, sha)
+        }.toList()
+
+        val selectedRow = when {
+            parsedRows.isEmpty() -> null
+            parsedRows.size == 1 -> parsedRows.first()
+            preferEnglish -> parsedRows.firstOrNull { row ->
+                row.url.contains("/en/", ignoreCase = true) ||
+                    row.label.contains("English", ignoreCase = true) ||
+                    row.label.contains("(EN)", ignoreCase = true)
+            } ?: parsedRows.first()
+            else -> parsedRows.firstOrNull { row ->
+                row.url.contains("/zh/", ignoreCase = true) ||
+                    row.label.contains("中文") ||
+                    row.label.contains("(ZH)", ignoreCase = true)
+            } ?: parsedRows.first()
+        }
+
+        // Collect all valid hashes (all rows + ON/OFF state table hashes + spec defaults)
+        val validHashes = LinkedHashSet<String>()
+        validHashes.addAll(fallback.validInstalledSha256s)
+        parsedRows.forEach { validHashes.add(it.sha256) }
+        val stateHashRegex = Regex(
+            "\\|\\s*(?:ON|OFF)\\s*\\|\\s*`?[0-9a-fA-F]{2}`?\\s*\\|\\s*`?([0-9a-fA-F]{64})`?\\s*\\|",
+            RegexOption.IGNORE_CASE
+        )
+        stateHashRegex.findAll(normalized).forEach { m ->
+            validHashes.add(m.groupValues[1].lowercase())
+        }
+
+        // Extract bottom [!WARNING] summary in target language
+        val parsedWarning = extractLanguageWarning(downloadSectionMd, preferEnglish)
+            .ifBlank { fallback.warningSummary }
+
+        // Extract & clean language-appropriate readable body
+        val parsedBody = extractReadableNoticeBody(mainBodyMd, preferEnglish)
+            .ifBlank { fallback.noticeBody }
+
+        val finalSha = selectedRow?.sha256 ?: fallback.expectedSha256
+        validHashes.add(finalSha)
+
+        return A7cExperimentalModNotice(
+            id = spec.id,
+            fileName = spec.fileName,
+            downloadUrl = selectedRow?.url ?: fallback.downloadUrl,
+            sizeBytes = selectedRow?.sizeBytes ?: fallback.sizeBytes,
+            expectedSha256 = finalSha,
+            validInstalledSha256s = validHashes,
+            warningSummary = parsedWarning,
+            noticeBody = parsedBody,
+            isFromOnlineReadme = true,
+            isNoticeFromOfficialGitHub = isOfficialSource,
+            noticeSourceLabel = sourceLabel,
+            readmeWebUrl = blobMainWebUrl(spec.readmeRepoPath),
+            preferEnglish = preferEnglish,
+            isSoftSkin = spec.isSoftSkin
+        )
+    }
+
+    private fun normalizeGithubRawUrl(url: String): String {
+        val rawPrefix = "https://github.com/$REPO_OWNER/$REPO_NAME/raw/main/"
+        return if (url.startsWith(rawPrefix, ignoreCase = true)) {
+            rawMainFileUrl(url.substring(rawPrefix.length))
+        } else {
+            url
+        }
+    }
+
+    private fun extractLanguageWarning(downloadSectionMd: String, preferEnglish: Boolean): String {
+        if (downloadSectionMd.isBlank()) return ""
+        val lines = downloadSectionMd.lines()
+        val warningLines = mutableListOf<String>()
+        var inWarning = false
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("> [!WARNING]", ignoreCase = true)) {
+                inWarning = true
+                continue
+            }
+            if (inWarning) {
+                if (trimmed.startsWith(">")) {
+                    val content = trimmed.removePrefix(">").trim()
+                    if (content.isNotEmpty()) warningLines.add(cleanInlineMarkdown(content))
+                } else if (trimmed.isEmpty()) {
+                    if (warningLines.isNotEmpty()) break
+                } else {
+                    break
+                }
+            }
+        }
+        if (warningLines.isEmpty()) return ""
+        val zhLines = warningLines.filter { containsCjk(it) }
+        val enLines = warningLines.filter { !containsCjk(it) }
+        return if (preferEnglish) {
+            enLines.joinToString("\n").ifBlank { warningLines.joinToString("\n") }
+        } else {
+            zhLines.joinToString("\n").ifBlank { warningLines.joinToString("\n") }
+        }
+    }
+
+    private fun extractReadableNoticeBody(mainBodyMd: String, preferEnglish: Boolean): String {
+        if (mainBodyMd.isBlank()) return ""
+
+        // Check if README is explicitly split into Chinese + English sections (e.g. OpenGate32)
+        val enAnchorRegex = Regex("<a\\s+id=[\"']english-guide[\"']\\s*>\\s*</a>", RegexOption.IGNORE_CASE)
+        val enMatch = enAnchorRegex.find(mainBodyMd)
+        val scopedMd = if (enMatch != null) {
+            if (preferEnglish) {
+                mainBodyMd.substring(enMatch.range.last + 1).trim()
+            } else {
+                mainBodyMd.substring(0, enMatch.range.first).trim()
+            }
+        } else {
+            mainBodyMd
+        }
+
+        // Convert Markdown to crisp readable plain text paragraphs
+        val out = mutableListOf<String>()
+        var inCodeBlock = false
+        for (rawLine in scopedMd.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("```")) {
+                inCodeBlock = !inCodeBlock
+                continue
+            }
+            if (inCodeBlock) continue
+            if (trimmed.startsWith("<") && trimmed.endsWith(">")) continue
+            if (trimmed == "---" || trimmed == "***") continue
+            // Skip language switcher line at very top
+            if (trimmed.contains("(#english-guide)") || trimmed.contains("简体中文") && trimmed.contains("|") && trimmed.contains("English")) {
+                continue
+            }
+            // Skip markdown table divider rows
+            if (Regex("^\\|[\\s:\\-|]+\\|$").matches(trimmed)) continue
+
+            if (trimmed.isEmpty()) {
+                if (out.isNotEmpty() && out.last().isNotEmpty()) out.add("")
+                continue
+            }
+
+            // Skip [!WARNING] tag line itself, keep content
+            if (trimmed.equals("> [!WARNING]", ignoreCase = true) || trimmed.equals("> [!IMPORTANT]", ignoreCase = true)) {
+                continue
+            }
+
+            val cleaned = when {
+                trimmed.startsWith("### ") -> "▪ " + cleanInlineMarkdown(trimmed.removePrefix("### "))
+                trimmed.startsWith("## ") -> "【" + cleanInlineMarkdown(trimmed.removePrefix("## ")) + "】"
+                trimmed.startsWith("# ") -> cleanInlineMarkdown(trimmed.removePrefix("# "))
+                trimmed.startsWith("> ") -> "⚠ " + cleanInlineMarkdown(trimmed.removePrefix("> "))
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> "• " + cleanInlineMarkdown(trimmed.substring(2))
+                trimmed.startsWith("|") && trimmed.endsWith("|") -> {
+                    val cols = trimmed.trim('|').split('|').map { cleanInlineMarkdown(it.trim()) }.filter { it.isNotEmpty() }
+                    if (cols.isNotEmpty()) "• " + cols.joinToString(" — ") else ""
+                }
+                else -> cleanInlineMarkdown(trimmed)
+            }
+            if (cleaned.isNotBlank()) {
+                out.add(cleaned)
+            }
+        }
+        return out.joinToString("\n").replace(Regex("\n{3,}"), "\n\n").trim()
+    }
+
+    private fun cleanInlineMarkdown(input: String): String {
+        return input
+            // [label](url) -> label
+            .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+            // bold / italic / inline code markers
+            .replace("**", "")
+            .replace("__", "")
+            .replace("`", "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+    }
+
+    private fun containsCjk(text: String): Boolean {
+        return text.any { ch ->
+            val code = ch.code
+            code in 0x4E00..0x9FFF || code in 0x3400..0x4DBF
+        }
+    }
+
+    private fun fallbackNoticeCopy(id: String, preferEnglish: Boolean): Pair<String, String> {
+        return when (id) {
+            "open_gate_32" -> if (preferEnglish) {
+                "ILCE-7C FW 2.00 + 4K 24p NTSC ONLY. Toggle only in Full-Frame Photo Live-View. If you warm power-cycle while active, do NOT hit REC immediately — switch to Full-Frame Photo Live-View and tap OpenGate 3:2 once (OFF(130)) first." to
+                    "【Why Experimental】\nOpenGate32.mod reads the full 3:2 sensor height (4000 lines) in 4K 24p NTSC and packs it into 3840×2160 with 3:2 live preview and MP4 3840×2560 metadata.\n\n【Mandatory Rules】\n1. Only supports ILCE-7C FW 2.00 + 4K 24p NTSC (PAL 4K 25p is not supported). Do not switch NTSC/PAL while active.\n2. Only toggle ON/OFF in Full-Frame P/A/S/M Photo Live-View (APS-C OFF). Wait for '3:2 ON', then switch dial to Movie.\n3. Before power off, switch back to Full-Frame Photo Live-View and toggle OFF. If forgotten before warm power-cycle, switch to Photo Live-View and click once (OFF(130)) before recording.\n4. Runs purely in RAM; pull battery for >= 30s to fully unload."
+            } else {
+                "仅限 ILCE-7C FW 2.00 + 4K 24p NTSC，只能在全画幅拍照实时取景下点按开关；若忘记关闭就暖关机，下次开机切勿直接按录制，请先切回全画幅拍照实时取景点击一次显示 OFF(130) 还原。" to
+                    "【为什么是可选进阶插件】\nOpenGate32.mod 在 4K 24p NTSC 下读出完整 3:2 传感器高度（4000 行）并压入 3840×2160 画面，支持背屏 3:2 预览与 MP4 3840×2560 显示比例标记。\n\n【必读使用规则】\n1. 仅支持 ILCE-7C FW 2.00 + NTSC 4K 24p，不支持 PAL 4K 25p；开启状态下切勿切换 NTSC/PAL 制式。\n2. 只能在「全画幅 P/A/S/M 拍照实时取景」（关闭 APS-C 裁切）下进入 MENU → Mods 点击开启，看到 3:2 ON 后再切到视频档录制。\n3. 关闭前须先切回全画幅拍照实时取景再点一次看到 OFF / OFF(130)；若忘记关闭直接暖关机，下次开机千万不要直接按录制键，先切全画幅拍照档点一次显示 OFF(130) 还原。\n4. 全程纯 RAM 运行，安装或移除后拔电池静置 ≥ 30 秒冷启动即可生效。"
+            }
+            "soft_skin_menu" -> if (preferEnglish) {
+                "After enabling, exit MENU to Live View and reopen MENU to see Soft Skin Effect (Camera Settings 1 → Shooting Assist 14/14). Always set Soft Skin Effect back to Off in camera menu before disabling or removing this mod." to
+                    "【Overview & Limits】\nSoftSkinMenu.mod exposes Sony's built-in Soft Skin Effect menu item on ILCE-7C FW 2.00 (still JPEGs only; no live-view or movie effect).\n\n【Mandatory Rules】\n1. After enabling in MENU → Mods → Soft Skin Menu, press MENU to exit back to Live View, then press MENU again to reopen, otherwise row 4 appears blank.\n2. Persistent camera setting warning: selecting Low/Mid/High writes into camera Backup.bin. Disabling or deleting SoftSkinMenu.mod only hides the menu item and does NOT reset Soft Skin to Off.\n3. Always set Soft Skin Effect back to Off in the camera menu before disabling or removing this mod.\n4. Pull battery for >= 30s after installing or removing."
+            } else {
+                "首次启用后须退出 MENU 回取景再重开 MENU 才能看到第 4 行「柔肤效果」；关闭或删除本插件前，务必先在相机菜单里将柔肤效果设回「关」，否则持久化设置会继续生效！" to
+                    "【功能说明】\nSoftSkinMenu.mod 仅限 ILCE-7C FW 2.00，开启后在「相机设置 1 → 拍摄辅助 (14/14)」露出索尼原厂「柔肤效果」开关（仅影响静态 JPG，不影响取景预览与视频）。\n\n【必读注意事项】\n1. 在 MENU → Mods 开启 Soft Skin Menu 后，务必先按 MENU 退回实时取景，再重新按 MENU 进入，否则第 4 行为空白。\n2. 机身持久化设置提醒：选择低/中/高后会写入机身 Backup.bin。直接关闭或删除 SoftSkinMenu.mod 只会隐藏菜单项，不会自动把柔肤重置为关！\n3. 禁用或移除本插件前，务必先在相机菜单中将「柔肤效果」设回「关」。\n4. 安装或移除后拔电池静置 ≥ 30 秒冷启动生效。"
+            }
+            "native_t" -> if (preferEnglish) {
+                "Back up your SD card and test with a spare card first. Toggling ON/OFF writes 1 byte to NativeT.mod on the card — wait for card access LED to stop before shutdown. After every cold boot, open and close MENU once before connecting USB, and always unplug USB before toggling." to
+                    "【Overview】\nNativeT.mod (Remote T / USB) enables Sony Camera Remote SDK Remote Transfer (mode 2) over a single USB connection on ILCE-7C FW 2.00.\n\n【Mandatory Rules】\n1. Early prototypes froze a camera — back up your SD card and test on a spare card first.\n2. First load defaults to OFF. With USB disconnected, enable MENU → Mods → Remote T (USB), wait for card access light to turn off, then exit menu.\n3. After every cold start, open and close MENU once before connecting USB.\n4. Never toggle during a transfer or while USB is connected. To disable/remove: close host app, unplug USB, turn OFF, wait for card LED to stop, power off, then remove NativeT.mod and cold-start."
+            } else {
+                "请先备份 SD 卡并用备用卡测试！开关切换会向卡上 NativeT.mod 写入 1 字节，请等读写指示灯熄灭再关机；每次冷启动后须先打开并关闭一次 MENU 再连 USB；切换开关前务必断开 USB。" to
+                    "【功能说明】\nNativeT.mod（Remote T USB）仅限 α7C 一代 FW 2.00，允许支持 Sony Camera Remote SDK 模式 2 的软件在单根 USB 下同时联机控制并读取卡内文件。\n\n【必读注意事项】\n1. 早期原型曾导致相机死机，请务必先备份数据并使用备用 SD 卡测试。\n2. 首次加载默认 OFF。未连接 USB 时在 MENU → Mods 中打开 Remote T (USB)，等待存卡指示灯熄灭后再退出菜单或关机（开关状态会写回插件文件 1 字节，中途断电可能损坏文件）。\n3. 每次冷启动后，须先打开并关闭一次 MENU，再连接 USB。\n4. 严禁在传输或 USB 连接状态下切换开关。移除前先退出电脑端软件、断开 USB、关闭开关并等读写结束关机后再删除，最后拔电池冷启动。"
+            }
+            else -> "" to ""
+        }
     }
 
     private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int, fileName: String): ByteArray {
@@ -763,6 +1141,11 @@ object A7cPluginUpdater {
         val downloadSourceLabel: String
     )
 
+    private data class CachedExperimentalNoticeKey(
+        val specId: String,
+        val preferEnglish: Boolean
+    )
+
     @Volatile
     private var lastWorkingMirrorLabel: String? = null
 
@@ -771,6 +1154,8 @@ object A7cPluginUpdater {
 
     @Volatile
     private var cachedOptionalMods: CachedOptionalMods? = null
+
+    private val cachedExperimentalNotices = java.util.concurrent.ConcurrentHashMap<CachedExperimentalNoticeKey, A7cExperimentalModNotice>()
 
     private fun prioritizeWorkingCandidate(candidates: List<Pair<String, String>>): List<Pair<String, String>> {
         val preferred = lastWorkingMirrorLabel ?: return candidates
@@ -1043,6 +1428,93 @@ object A7cPluginUpdater {
                 modFiles = allMods.entries.map { it.key to it.value },
                 sourceLabel = lastSource
             )
+        }
+    }
+
+    /**
+     * Fetches the latest upstream `experimental/<dir>/README.md` (official GitHub first, mirrors as
+     * fallback) and parses the notice + direct download URL + SHA-256. Falls back cleanly to the
+     * built-in offline notice if network is unavailable.
+     */
+    suspend fun fetchExperimentalModNotice(
+        spec: A7cExperimentalModSpec,
+        customMirrorPrefix: String = "",
+        preferEnglish: Boolean = !AppStrings.isZh(),
+        forceRefresh: Boolean = false
+    ): A7cExperimentalModNotice = withContext(Dispatchers.IO) {
+        val cacheKey = CachedExperimentalNoticeKey(spec.id, preferEnglish)
+        if (!forceRefresh) {
+            cachedExperimentalNotices[cacheKey]?.let { return@withContext it }
+        }
+
+        val readmeUrl = A7cPluginUpdateParser.rawMainFileUrl(spec.readmeRepoPath)
+        val candidates = A7cPluginUpdateParser.buildOfficialFirstUrls(
+            rawGithubUrl = readmeUrl,
+            customMirrorPrefix = customMirrorPrefix
+        )
+        val fetched = fetchFirstInStrictOrder(candidates, maxBytes = MAX_MANIFEST_BYTES)
+        if (fetched == null) {
+            return@withContext A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+        }
+
+        val (bytes, sourceLabel, matchedUrl) = fetched
+        val isOfficial = matchedUrl == readmeUrl
+        val parsed = A7cPluginUpdateParser.parseExperimentalModReadme(
+            spec = spec,
+            markdown = bytes.toString(Charsets.UTF_8),
+            preferEnglish = preferEnglish,
+            isOfficialSource = isOfficial,
+            sourceLabel = sourceLabel
+        )
+        cachedExperimentalNotices[cacheKey] = parsed
+        parsed
+    }
+
+    /**
+     * Best-effort batch fetch of all known notice-first experimental mod READMEs.
+     */
+    suspend fun fetchAllExperimentalModNotices(
+        customMirrorPrefix: String = "",
+        preferEnglish: Boolean = !AppStrings.isZh(),
+        forceRefresh: Boolean = false
+    ): Map<String, A7cExperimentalModNotice> = withContext(Dispatchers.IO) {
+        val result = LinkedHashMap<String, A7cExperimentalModNotice>()
+        for (spec in A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS) {
+            result[spec.id] = fetchExperimentalModNotice(
+                spec = spec,
+                customMirrorPrefix = customMirrorPrefix,
+                preferEnglish = preferEnglish,
+                forceRefresh = forceRefresh
+            )
+        }
+        result
+    }
+
+    /**
+     * Downloads a single notice-first experimental `.mod` file, strictly verifies its SHA-256
+     * against [notice.expectedSha256] and validates its SMOD v1/v2 binary header.
+     */
+    suspend fun downloadAndVerifyExperimentalMod(
+        notice: A7cExperimentalModNotice,
+        customMirrorPrefix: String = "",
+        onProgress: (String) -> Unit = {}
+    ): Result<Pair<Pair<String, ByteArray>, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val validName = A7cPluginProtocol.validateModFileName(notice.fileName).getOrThrow()
+            onProgress(AppStrings.get(R.string.updater_prog_downloading, "正在下载 %1\$s…", validName))
+            val candidates = A7cPluginUpdateParser.buildCandidateUrls(
+                rawGithubUrl = notice.downloadUrl,
+                customMirrorPrefix = customMirrorPrefix
+            )
+            val (modBytes, sourceLabel) = fetchFirstVerified(
+                candidates = candidates,
+                expectedSha256 = notice.expectedSha256,
+                maxBytes = A7cPluginProtocol.MAX_MOD_BYTES
+            ) ?: throw IOException(
+                AppStrings.get(R.string.updater_err_sha_failed, "下载或校验 %1\$s 失败，所有节点均未通过校验", validName)
+            )
+            A7cPluginProtocol.validateSmodContent(modBytes, validName).getOrThrow()
+            (validName to modBytes) to sourceLabel
         }
     }
 

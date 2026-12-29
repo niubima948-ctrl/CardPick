@@ -46,9 +46,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -59,8 +62,10 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.SdCard
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.UploadFile
@@ -88,6 +93,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -111,7 +117,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.cardpick.app.R
+import com.cardpick.app.data.A7cExperimentalModNotice
+import com.cardpick.app.data.A7cExperimentalModSpec
 import com.cardpick.app.data.A7cModVersionComparison
+import com.cardpick.app.data.A7cPluginUpdateParser
 import com.cardpick.app.data.A7cModsBackupMeta
 import com.cardpick.app.data.A7cOnlineZvcPack
 import com.cardpick.app.data.A7cPluginCardSnapshot
@@ -176,6 +185,9 @@ internal fun PluginToolboxScreen(
     isChecksumMirrorConfirmed: Boolean,
     modComparison: A7cModVersionComparison?,
     pendingUpdatePlan: PendingPluginUpdatePlan?,
+    experimentalModNotices: Map<String, A7cExperimentalModNotice> = emptyMap(),
+    activeExperimentalModNotice: A7cExperimentalModNotice? = null,
+    isLoadingExperimentalNotice: Boolean = false,
     assetLibraryScan: AssetLibraryScanResult?,
     isLoadingAssetLibrary: Boolean,
     storageScanState: StorageScanUiState = StorageScanUiState.Idle,
@@ -185,6 +197,7 @@ internal fun PluginToolboxScreen(
     isGlobalScanning: Boolean = false,
     isRunningDiagnostics: Boolean = false,
     topPadding: Dp,
+    initialPluginTab: Int = 0,
     onRequestAllFilesAccess: () -> Unit,
     onPickDirectory: () -> Unit,
     onRefresh: () -> Unit,
@@ -198,6 +211,9 @@ internal fun PluginToolboxScreen(
     onInstallRemoteUpdate: (Set<String>) -> Unit,
     onConfirmPluginUpdatePlan: (Set<String>) -> Unit,
     onDismissPluginUpdatePlan: () -> Unit,
+    onOpenExperimentalModNotice: (A7cExperimentalModSpec) -> Unit = {},
+    onDismissExperimentalModNotice: () -> Unit = {},
+    onInstallExperimentalMod: (A7cExperimentalModNotice) -> Unit = {},
     onRollbackMods: () -> Unit,
     onInstallOnlineZvcPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallOnlineZvcPack: (List<String>) -> Unit,
@@ -227,7 +243,7 @@ internal fun PluginToolboxScreen(
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val latestSnapshot by androidx.compose.runtime.rememberUpdatedState(snapshot)
-    var selectedPluginTab by rememberSaveable { mutableIntStateOf(0) } // 0 = ZVC, 1 = SOUNDS, 2 = mods, 3 = Storage
+    var selectedPluginTab by rememberSaveable { mutableIntStateOf(initialPluginTab) } // 0 = ZVC, 1 = SOUNDS, 2 = mods, 3 = Storage
     val isStorageViewActive = (snapshot.connectionStatus == PluginCardConnectionStatus.PLUGIN_CARD && selectedPluginTab == 3) ||
         snapshot.connectionStatus == PluginCardConnectionStatus.STANDARD_CARD
     DisposableEffect(isStorageViewActive, snapshot.connectionStatus, snapshot.volumeId, snapshot.channel) {
@@ -464,10 +480,12 @@ internal fun PluginToolboxScreen(
                         backupMeta = backupMeta,
                         isChecksumMirrorConfirmed = isChecksumMirrorConfirmed,
                         modComparison = modComparison,
+                        experimentalModNotices = experimentalModNotices,
                         selectedPluginTab = selectedPluginTab,
                         onSelectPluginTab = { selectedPluginTab = it },
                         selectedOptionalMods = selectedOptionalMods,
                         onToggleOptionalMod = onToggleOptionalMod,
+                        onOpenExperimentalModNotice = onOpenExperimentalModNotice,
                         onRequestToggleSafeMode = { showSafeModeConfirm = true },
                         onDisableSafeMode = { onToggleSafeMode(false) },
                         onCreateMissingDirs = onCreateMissingDirs,
@@ -595,6 +613,23 @@ internal fun PluginToolboxScreen(
     }
 
     // Update summary & obsolete .mod cleanup confirmation dialog
+    activeExperimentalModNotice?.let { notice ->
+        val cardMatch = snapshot.modFiles.firstOrNull {
+            it.name.equals(notice.fileName, ignoreCase = true)
+        }
+        val isInstalled = cardMatch != null
+        val isInstalledLatest = cardMatch != null && notice.matchesInstalledSha256(cardMatch.sha256)
+        ExperimentalModNoticeBottomSheet(
+            notice = notice,
+            isLoadingNotice = isLoadingExperimentalNotice,
+            isInstalled = isInstalled,
+            isInstalledLatest = isInstalledLatest,
+            isBusy = isBusy,
+            onDismiss = onDismissExperimentalModNotice,
+            onConfirmInstall = { onInstallExperimentalMod(notice) }
+        )
+    }
+
     pendingUpdatePlan?.let { plan ->
         var selectedObsolete by remember(plan) { mutableStateOf(emptySet<String>()) }
         var deleteSoftSkin by remember(plan) { mutableStateOf(false) }
@@ -912,11 +947,12 @@ internal fun PluginToolboxScreen(
     // Delete confirmation dialog (.mod or .bin) with SoftSkin & cold-boot warnings
     pendingDelete?.let { req ->
         val isSoftSkin = req.isMod && A7cPluginProtocol.isSoftSkinMod(req.fileName)
+        val isNativeT = req.isMod && req.fileName.trim().equals("NativeT.mod", ignoreCase = true)
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             icon = {
                 Icon(
-                    imageVector = if (isSoftSkin) Icons.Rounded.WarningAmber else Icons.Rounded.DeleteOutline,
+                    imageVector = if (isSoftSkin || isNativeT) Icons.Rounded.WarningAmber else Icons.Rounded.DeleteOutline,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error
                 )
@@ -938,14 +974,16 @@ internal fun PluginToolboxScreen(
                         text = stringResource(R.string.plugin_delete_body, req.targetDirName, req.fileName),
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    if (isSoftSkin) {
+                    if (isSoftSkin || isNativeT) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = MaterialTheme.colorScheme.errorContainer,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = stringResource(R.string.plugin_delete_softskin_warn),
+                                text = stringResource(
+                                    if (isSoftSkin) R.string.plugin_delete_softskin_warn else R.string.plugin_delete_nativet_warn
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
@@ -1692,10 +1730,12 @@ private fun PluginCardManagementContent(
     backupMeta: A7cModsBackupMeta?,
     isChecksumMirrorConfirmed: Boolean,
     modComparison: A7cModVersionComparison?,
+    experimentalModNotices: Map<String, A7cExperimentalModNotice>,
     selectedPluginTab: Int,
     onSelectPluginTab: (Int) -> Unit,
     selectedOptionalMods: Set<String>,
     onToggleOptionalMod: (String, Boolean) -> Unit,
+    onOpenExperimentalModNotice: (A7cExperimentalModSpec) -> Unit,
     onRequestToggleSafeMode: () -> Unit,
     onDisableSafeMode: () -> Unit,
     onCreateMissingDirs: () -> Unit,
@@ -1880,29 +1920,15 @@ private fun PluginCardManagementContent(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    if (isDirMissing) {
                         Text(
-                            text = "SD:/$activeDirName/",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
+                            text = stringResource(R.string.plugin_dir_auto_create),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = LocalCardPickColors.current.amber.accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 4.dp)
                         )
-                        if (isDirMissing) {
-                            Text(
-                                text = stringResource(R.string.plugin_dir_auto_create),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = LocalCardPickColors.current.amber.accent,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                     }
 
                     Row(
@@ -2062,34 +2088,6 @@ private fun PluginCardManagementContent(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "SD:/mods/",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = stringResource(
-                                R.string.plugin_mods_budget_short,
-                                snapshot.modFiles.size,
-                                A7cPluginProtocol.MAX_MOD_COUNT,
-                                formatPluginBytes(snapshot.totalModsBytes)
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -2606,6 +2604,128 @@ private fun PluginCardManagementContent(
                                         )
                                     }
                                 }
+
+                                // Inline Notice-First Experimental / Advanced Mods (only uninstalled or updatable)
+                                val preferEnglish = !com.cardpick.app.data.AppStrings.isZh()
+                                val pendingExperimentalItems = A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.mapNotNull { spec ->
+                                    val cachedNotice = experimentalModNotices[spec.id]?.takeIf { it.preferEnglish == preferEnglish }
+                                    val effectiveNotice = cachedNotice
+                                        ?: A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+                                    val cardMatch = snapshot.modFiles.firstOrNull {
+                                        it.name.equals(spec.fileName, ignoreCase = true)
+                                    }
+                                    val isInstalledLatest = cardMatch != null &&
+                                        effectiveNotice.matchesInstalledSha256(cardMatch.sha256)
+                                    if (isInstalledLatest) {
+                                        null
+                                    } else {
+                                        Triple(spec, effectiveNotice, cardMatch != null)
+                                    }
+                                }
+
+                                if (pendingExperimentalItems.isNotEmpty()) {
+                                    HorizontalDivider(
+                                        thickness = 0.8.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Science,
+                                                contentDescription = null,
+                                                tint = cardPickColors.amber.accent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = stringResource(R.string.plugin_exp_section_title),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+
+                                        pendingExperimentalItems.forEachIndexed { idx, (spec, effectiveNotice, isUpdateAvailable) ->
+                                            if (idx > 0) {
+                                                HorizontalDivider(
+                                                    thickness = 0.6.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+                                                )
+                                            }
+                                            val title = resolveKnownModTitleRes(spec.fileName)?.let { stringResource(it) }
+                                                ?: spec.fileName
+                                            val sizeStr = formatPluginBytes(effectiveNotice.sizeBytes)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .clickable(enabled = !isBusy) {
+                                                        onOpenExperimentalModNotice(spec)
+                                                    }
+                                                    .padding(vertical = 8.dp)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.weight(1f),
+                                                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                                                ) {
+                                                    Text(
+                                                        text = title,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "${spec.fileName} · $sizeStr",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = if (isUpdateAvailable) {
+                                                        cardPickColors.amber.container
+                                                    } else {
+                                                        MaterialTheme.colorScheme.surfaceContainerHighest
+                                                    },
+                                                    contentColor = if (isUpdateAvailable) {
+                                                        cardPickColors.amber.onContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(
+                                                            if (isUpdateAvailable) {
+                                                                R.string.plugin_exp_status_update
+                                                            } else {
+                                                                R.string.plugin_exp_status_not_installed
+                                                            }
+                                                        ),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2646,18 +2766,18 @@ private fun PluginCardManagementContent(
                                 } else {
                                     sizeStr
                                 }
+                                val isExpMod = file.isSoftSkin || A7cPluginProtocol.isExperimentalMod(file.name)
                                 PluginConsoleFileRow(
                                     primaryTitle = primaryTitle,
                                     subtitle = subtitle,
                                     rawFileName = file.name,
                                     badgeText = when {
                                         file.isProtectedCore -> stringResource(R.string.plugin_tag_core)
-                                        file.isSoftSkin -> stringResource(R.string.plugin_tag_exp)
                                         !file.isFormatValid -> stringResource(R.string.plugin_tag_invalid)
                                         else -> null
                                     },
                                     isBadgeError = !file.isFormatValid,
-                                    isBadgeWarning = file.isSoftSkin,
+                                    showExperimentalIcon = isExpMod,
                                     isBusy = isBusy,
                                     isDeleteProtected = file.isProtectedCore,
                                     onRename = null,
@@ -3147,7 +3267,8 @@ private fun PluginConsoleFileRow(
     isDeleteProtected: Boolean,
     onRename: (() -> Unit)?,
     onDelete: () -> Unit,
-    isBadgeWarning: Boolean = false
+    isBadgeWarning: Boolean = false,
+    showExperimentalIcon: Boolean = false
 ) {
     val cardPickColors = LocalCardPickColors.current
     Row(
@@ -3171,6 +3292,14 @@ private fun PluginConsoleFileRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (showExperimentalIcon) {
+                    Icon(
+                        imageVector = Icons.Rounded.Science,
+                        contentDescription = stringResource(R.string.plugin_tag_exp),
+                        tint = cardPickColors.amber.accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
                 if (!badgeText.isNullOrBlank()) {
                     val badgeContainer = when {
                         isBadgeError -> MaterialTheme.colorScheme.errorContainer
@@ -3266,7 +3395,282 @@ internal fun resolveKnownModTitleRes(fileName: String): Int? {
         "softskinmenu.mod" -> R.string.plugin_mod_name_soft_skin_menu
         "rearlcd60fps.mod" -> R.string.plugin_mod_name_rear_lcd_60fps
         "opengate32.mod" -> R.string.plugin_mod_name_open_gate_32
+        "focusbracket.mod" -> R.string.plugin_mod_name_focus_bracket
+        "rectally.mod" -> R.string.plugin_mod_name_rec_tally
+        "histlevel.mod" -> R.string.plugin_mod_name_hist_level
+        "gallerytouch.mod" -> R.string.plugin_mod_name_gallery_touch
+        "nativet.mod" -> R.string.plugin_mod_name_native_t
         else -> null
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExperimentalModNoticeBottomSheet(
+    notice: A7cExperimentalModNotice,
+    isLoadingNotice: Boolean,
+    isInstalled: Boolean,
+    isInstalledLatest: Boolean,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmInstall: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        ExperimentalModNoticeSheetContent(
+            notice = notice,
+            isLoadingNotice = isLoadingNotice,
+            isInstalled = isInstalled,
+            isInstalledLatest = isInstalledLatest,
+            isBusy = isBusy,
+            onConfirmInstall = onConfirmInstall
+        )
+    }
+}
+
+@Composable
+internal fun ExperimentalModNoticeSheetContent(
+    notice: A7cExperimentalModNotice,
+    isLoadingNotice: Boolean,
+    isInstalled: Boolean,
+    isInstalledLatest: Boolean,
+    isBusy: Boolean,
+    onConfirmInstall: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val cardPickColors = LocalCardPickColors.current
+    val scrollState = rememberScrollState()
+    var hasReachedBottom by remember(notice.id, notice.isFromOnlineReadme) { mutableStateOf(false) }
+    val isAtBottom by remember(scrollState, notice.noticeBody) {
+        derivedStateOf {
+            scrollState.maxValue != Int.MAX_VALUE &&
+                (scrollState.maxValue == 0 || scrollState.value >= (scrollState.maxValue - 24).coerceAtLeast(0))
+        }
+    }
+
+    LaunchedEffect(isAtBottom, isLoadingNotice) {
+        if (!isLoadingNotice && isAtBottom) {
+            hasReachedBottom = true
+        }
+    }
+
+    val modTitle = resolveKnownModTitleRes(notice.fileName)?.let { stringResource(it) } ?: notice.fileName
+    val sourceText = when {
+        isLoadingNotice -> stringResource(R.string.plugin_exp_sheet_loading)
+        notice.isFromOnlineReadme && notice.isNoticeFromOfficialGitHub ->
+            stringResource(R.string.plugin_exp_sheet_source_official)
+        notice.isFromOnlineReadme -> {
+            val cleanSource = notice.noticeSourceLabel
+                .removePrefix("国内加速 (")
+                .removePrefix("Mirror (")
+                .removeSuffix(")")
+            stringResource(R.string.plugin_exp_sheet_source_mirror, cleanSource)
+        }
+        else -> stringResource(R.string.plugin_exp_sheet_source_offline)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Badges row
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = cardPickColors.amber.container,
+                contentColor = cardPickColors.amber.onContainer
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.plugin_exp_sheet_badge),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            Surface(
+                shape = CircleShape,
+                color = if (notice.isNoticeFromOfficialGitHub) {
+                    cardPickColors.emerald.container
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest
+                },
+                contentColor = if (notice.isNoticeFromOfficialGitHub) {
+                    cardPickColors.emerald.onContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    if (isLoadingNotice) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(11.dp),
+                            strokeWidth = 1.6.dp
+                        )
+                    } else if (notice.isNoticeFromOfficialGitHub) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    Text(
+                        text = sourceText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Title + metadata
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = modTitle,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "${notice.fileName} · ${formatPluginBytes(notice.sizeBytes)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Highlighted mandatory warning summary
+        if (notice.warningSummary.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = cardPickColors.amber.container,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = cardPickColors.amber.onContainer,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(18.dp)
+                    )
+                    Text(
+                        text = notice.warningSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = cardPickColors.amber.onContainer
+                    )
+                }
+            }
+        }
+
+        // Scrollable full notice body
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 180.dp, max = 340.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val paragraphs = remember(notice.noticeBody) {
+                    notice.noticeBody.split('\n')
+                }
+                paragraphs.forEach { rawLine ->
+                    val line = rawLine.trim()
+                    if (line.isEmpty()) {
+                        Spacer(Modifier.height(2.dp))
+                    } else if (line.startsWith("【") && line.endsWith("】")) {
+                        Text(
+                            text = line.removePrefix("【").removeSuffix("】"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    } else if (line.startsWith("⚠ ")) {
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = cardPickColors.amber.accent
+                        )
+                    } else {
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+
+        Button(
+            onClick = onConfirmInstall,
+            enabled = hasReachedBottom && !isBusy && !isLoadingNotice,
+            shape = CircleShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Icon(
+                imageVector = if (hasReachedBottom) Icons.Rounded.CloudDownload else Icons.Rounded.Lock,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = stringResource(
+                    when {
+                        !hasReachedBottom -> R.string.plugin_exp_sheet_btn_locked
+                        isInstalled && !isInstalledLatest -> R.string.plugin_exp_sheet_btn_update
+                        isInstalled -> R.string.plugin_exp_sheet_btn_reinstall
+                        else -> R.string.plugin_exp_sheet_btn_install
+                    }
+                ),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
     }
 }
 

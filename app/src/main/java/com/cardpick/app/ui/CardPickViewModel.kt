@@ -22,6 +22,8 @@ import com.cardpick.app.data.A7cPluginCardSnapshot
 import com.cardpick.app.data.A7cPluginProtocol
 import com.cardpick.app.data.A7cPluginRepository
 import com.cardpick.app.data.A7cPluginUpdateParser
+import com.cardpick.app.data.A7cExperimentalModNotice
+import com.cardpick.app.data.A7cExperimentalModSpec
 import com.cardpick.app.data.A7cPluginUpdater
 import com.cardpick.app.data.A7cRemoteRelease
 import com.cardpick.app.data.ApkVerifyStatus
@@ -295,6 +297,9 @@ data class CardPickUiState(
     val pluginChecksumMirrorConfirmed: Boolean = false,
     val pluginModComparison: A7cModVersionComparison? = null,
     val pluginPendingUpdatePlan: PendingPluginUpdatePlan? = null,
+    val experimentalModNotices: Map<String, A7cExperimentalModNotice> = emptyMap(),
+    val activeExperimentalModNotice: A7cExperimentalModNotice? = null,
+    val isLoadingExperimentalNotice: Boolean = false,
     val assetLibraryScan: AssetLibraryScanResult? = null,
     val isLoadingAssetLibrary: Boolean = false,
     val storageScanState: StorageScanUiState = StorageScanUiState.Idle,
@@ -3755,6 +3760,15 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 customMirrorPrefix = state.settings.githubMirrorPrefix
             ).getOrElse { baseRelease }
 
+            // Best-effort refresh notice-first experimental mod metadata from upstream main/experimental/
+            val expNotices = runCatching {
+                A7cPluginUpdater.fetchAllExperimentalModNotices(
+                    customMirrorPrefix = state.settings.githubMirrorPrefix,
+                    preferEnglish = !AppStrings.isZh(),
+                    forceRefresh = false
+                )
+            }.getOrDefault(emptyMap())
+
             _uiState.update { current ->
                 val comp = recomputePluginComparison(current.pluginSnapshot, preloaded)
                 val statusMsg = when {
@@ -3772,6 +3786,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     remotePluginRelease = preloaded,
                     pluginChecksumMirrorConfirmed = true,
                     pluginModComparison = comp,
+                    experimentalModNotices = if (expNotices.isNotEmpty()) expNotices else current.experimentalModNotices,
                     pluginUpdateError = null,
                     message = statusMsg
                 )
@@ -3876,6 +3891,175 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissPendingPluginUpdate() {
         _uiState.update { it.copy(pluginPendingUpdatePlan = null) }
+    }
+
+    fun openExperimentalModNotice(spec: A7cExperimentalModSpec) {
+        val state = _uiState.value
+        val preferEnglish = !AppStrings.isZh()
+        val cached = state.experimentalModNotices[spec.id]?.takeIf { it.preferEnglish == preferEnglish }
+        val immediate = cached ?: A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+        _uiState.update {
+            it.copy(
+                activeExperimentalModNotice = immediate,
+                isLoadingExperimentalNotice = !immediate.isFromOnlineReadme
+            )
+        }
+        if (immediate.isFromOnlineReadme) return
+
+        viewModelScope.launch {
+            val fetched = A7cPluginUpdater.fetchExperimentalModNotice(
+                spec = spec,
+                customMirrorPrefix = state.settings.githubMirrorPrefix,
+                preferEnglish = preferEnglish,
+                forceRefresh = false
+            )
+            _uiState.update { current ->
+                val updatedMap = current.experimentalModNotices + (spec.id to fetched)
+                val updatedActive = if (current.activeExperimentalModNotice?.id == spec.id) {
+                    fetched
+                } else {
+                    current.activeExperimentalModNotice
+                }
+                current.copy(
+                    experimentalModNotices = updatedMap,
+                    activeExperimentalModNotice = updatedActive,
+                    isLoadingExperimentalNotice = false
+                )
+            }
+        }
+    }
+
+    fun dismissExperimentalModNotice() {
+        _uiState.update {
+            it.copy(
+                activeExperimentalModNotice = null,
+                isLoadingExperimentalNotice = false
+            )
+        }
+    }
+
+    fun installExperimentalMod(notice: A7cExperimentalModNotice) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        val cardAnchor = captureCardWriteAnchor(state)
+        _uiState.update {
+            it.copy(
+                activeExperimentalModNotice = null,
+                isLoadingExperimentalNotice = false,
+                isPluginBusy = true,
+                pluginBusyLabel = AppStrings.get(R.string.updater_prog_downloading, "正在下载 %1\$s…", notice.fileName),
+                pluginUpdateError = null
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val downloadRes = A7cPluginUpdater.downloadAndVerifyExperimentalMod(
+                    notice = notice,
+                    customMirrorPrefix = state.settings.githubMirrorPrefix,
+                    onProgress = { progressMsg ->
+                        _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
+                    }
+                )
+                val (modPair, sourceLabel) = downloadRes.getOrElse { err ->
+                    val errMsg = err.message ?: AppStrings.get(R.string.plugin_err_dl_verify, "下载或校验失败")
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            pluginUpdateError = errMsg,
+                            message = errMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                val latestState = _uiState.value
+                if (!isCardWriteAnchorStillValid(cardAnchor, latestState)) {
+                    val changedMsg = AppStrings.get(R.string.plugin_err_card_changed, "存储卡已更换，已取消写入")
+                    _uiState.update {
+                        it.copy(
+                            isPluginBusy = false,
+                            pluginBusyLabel = "",
+                            pluginUpdateError = changedMsg,
+                            message = changedMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        isPluginWritingCard = true,
+                        pluginBusyLabel = AppStrings.get(
+                            R.string.plugin_busy_backup_write,
+                            "正在备份旧模块并写入 1 个模块…",
+                            1
+                        )
+                    )
+                }
+
+                val volLabel = latestState.pluginSnapshot.volumeLabel
+                val writeRes = pluginRepo.importModBytesBatch(
+                    modFiles = listOf(modPair),
+                    tagLabel = notice.fileName,
+                    isUsbDirectActive = latestState.isUsbDirectActive,
+                    autoDir = latestState.autoDir,
+                    treeUri = latestState.treeUri,
+                    folderName = latestState.folderName,
+                    deleteObsoleteNames = emptySet(),
+                    backupStore = pluginBackupStore,
+                    backupVolumeLabel = volLabel,
+                    previousInstalledTag = latestState.pluginLocalRecordedTag,
+                    writeMode = UsbDirectWriteMode.ALL_VERIFIED
+                )
+                val updatedSnap = writeRes.snapshot ?: latestState.pluginSnapshot
+                val updatedBackup = if (updatedSnap.volumeLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                    }
+                } else {
+                    latestState.pluginBackupMeta
+                }
+                _uiState.update { current ->
+                    val nextSnap = writeRes.snapshot ?: current.pluginSnapshot
+                    val cleanSource = sourceLabel
+                        .removePrefix("国内加速 (")
+                        .removePrefix("Mirror (")
+                        .removeSuffix(")")
+                    val msg = if (writeRes.success) {
+                        AppStrings.get(
+                            R.string.plugin_exp_install_success,
+                            "已安装 %1\$s（%2\$s）。%3\$s",
+                            modPair.first,
+                            cleanSource,
+                            A7cPluginProtocol.coldBootHint()
+                        )
+                    } else {
+                        writeRes.message
+                    }
+                    current.copy(
+                        isPluginBusy = false,
+                        isPluginWritingCard = false,
+                        pluginBusyLabel = "",
+                        pluginSnapshot = nextSnap,
+                        pluginBackupMeta = updatedBackup,
+                        pluginModComparison = recomputePluginComparison(nextSnap, current.remotePluginRelease),
+                        message = msg
+                    )
+                }
+            } catch (e: Exception) {
+                val errMsg = e.message ?: AppStrings.get(R.string.plugin_err_dl_verify, "下载或校验失败")
+                _uiState.update {
+                    it.copy(
+                        isPluginBusy = false,
+                        isPluginWritingCard = false,
+                        pluginBusyLabel = "",
+                        pluginUpdateError = errMsg,
+                        message = errMsg
+                    )
+                }
+            }
+        }
     }
 
     fun confirmInstallA7cPluginUpdate(deleteObsoleteNames: Set<String>) {

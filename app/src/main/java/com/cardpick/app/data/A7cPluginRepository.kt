@@ -99,6 +99,7 @@ object A7cPluginProtocol {
 
     const val SOFT_SKIN_MOD_NAME = "SoftSkinMenu.mod"
     val PROTECTED_CORE_MODS: Set<String> = setOf("MenuTouchFull.mod", "LookPicker.mod")
+    val EXPERIMENTAL_MOD_NAMES: Set<String> = setOf("OpenGate32.mod", "SoftSkinMenu.mod", "NativeT.mod")
 
     // Camera hard limits confirmed by upstream waisiwei17/sony-a7c-open-plugin
     const val MIN_MOD_BYTES = 68
@@ -147,6 +148,11 @@ object A7cPluginProtocol {
 
     fun isSoftSkinMod(fileName: String): Boolean {
         return fileName.trim().equals(SOFT_SKIN_MOD_NAME, ignoreCase = true)
+    }
+
+    fun isExperimentalMod(fileName: String): Boolean {
+        val trimmed = fileName.trim()
+        return EXPERIMENTAL_MOD_NAMES.any { it.equals(trimmed, ignoreCase = true) }
     }
 
     /**

@@ -310,6 +310,108 @@ class A7cPluginUpdaterTest {
         assertEquals(listOf("OpenGate32.mod"), compSelectedMissing.modulesToUpdate)
     }
 
+    @Test
+    fun compareInstalledMods_v120_preservesExperimentalModsEvenWithoutOptionalZip() {
+        val coreRemote = linkedMapOf(
+            "MenuTouchFull.mod" to "a".repeat(64),
+            "LookPicker.mod" to "b".repeat(64)
+        )
+        val cardWithV120Experimentals = listOf(
+            PluginFileEntry("MenuTouchFull.mod", 5104, 0, sha256 = "a".repeat(64), isProtectedCore = true),
+            PluginFileEntry("LookPicker.mod", 63044, 0, sha256 = "b".repeat(64), isProtectedCore = true),
+            PluginFileEntry("OpenGate32.mod", 7036, 0, sha256 = "c".repeat(64)),
+            PluginFileEntry("NativeT.mod", 16864, 0, sha256 = "e".repeat(64))
+        )
+        val comp = A7cPluginUpdateParser.compareInstalledMods(
+            cardMods = cardWithV120Experimentals,
+            remoteModSha256 = coreRemote,
+            knownOptionalModNames = emptySet()
+        )
+        assertTrue(comp.isUpToDate)
+        assertTrue(comp.obsoleteExtraMods.isEmpty())
+        assertFalse(comp.optionalSoftSkinOnCard)
+    }
+
+    @Test
+    fun parseExperimentalModReadme_selectsLanguageVariantAndExtractsDualStateHashes() {
+        val openGateSpec = A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.first { it.id == "open_gate_32" }
+        val openGateMd = """
+            # OpenGate 3:2
+            **简体中文** | [English](#english-guide)
+            ## 必读使用规则
+            - 仅支持 4K 24p NTSC
+            <a id="english-guide"></a>
+            ## Mandatory Rules
+            - Supports 4K 24p NTSC ONLY
+            ---
+            ## ⬇️ 我已阅读上述全部注意事项 · 直接下载 / I Have Read All Notices Above · Direct Download
+            > [!WARNING]
+            > 中文警告内容
+            > English warning summary
+            | 版本 / Variant | 直接下载链接 / Direct Download | 字节数 / Size | SHA-256 |
+            | --- | --- | ---: | --- |
+            | **中文状态提示 (ZH)** | [**下载 OpenGate32.mod**](https://github.com/waisiwei17/sony-a7c-open-plugin/raw/main/experimental/open_gate_fw200/zh/OpenGate32.mod) | `7,036 B` | `1111111111111111111111111111111111111111111111111111111111111111` |
+            | **English Status (EN)** | [**Download OpenGate32.mod**](https://github.com/waisiwei17/sony-a7c-open-plugin/raw/main/experimental/open_gate_fw200/en/OpenGate32.mod) | `7,020 B` | `2222222222222222222222222222222222222222222222222222222222222222` |
+        """.trimIndent()
+
+        val zhNotice = A7cPluginUpdateParser.parseExperimentalModReadme(
+            spec = openGateSpec,
+            markdown = openGateMd,
+            preferEnglish = false,
+            isOfficialSource = true,
+            sourceLabel = A7cPluginUpdateParser.OFFICIAL_GITHUB_SOURCE_LABEL
+        )
+        assertTrue(zhNotice.isFromOnlineReadme)
+        assertTrue(zhNotice.isNoticeFromOfficialGitHub)
+        assertEquals(
+            "https://raw.githubusercontent.com/waisiwei17/sony-a7c-open-plugin/main/experimental/open_gate_fw200/zh/OpenGate32.mod",
+            zhNotice.downloadUrl
+        )
+        assertEquals(7_036L, zhNotice.sizeBytes)
+        assertEquals("1".repeat(64), zhNotice.expectedSha256)
+        assertEquals("中文警告内容", zhNotice.warningSummary)
+        assertTrue(zhNotice.noticeBody.contains("仅支持 4K 24p NTSC"))
+        assertFalse(zhNotice.noticeBody.contains("Mandatory Rules"))
+
+        val enNotice = A7cPluginUpdateParser.parseExperimentalModReadme(
+            spec = openGateSpec,
+            markdown = openGateMd,
+            preferEnglish = true,
+            isOfficialSource = true,
+            sourceLabel = A7cPluginUpdateParser.OFFICIAL_GITHUB_SOURCE_LABEL
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/waisiwei17/sony-a7c-open-plugin/main/experimental/open_gate_fw200/en/OpenGate32.mod",
+            enNotice.downloadUrl
+        )
+        assertEquals(7_020L, enNotice.sizeBytes)
+        assertEquals("2".repeat(64), enNotice.expectedSha256)
+        assertEquals("English warning summary", enNotice.warningSummary)
+        assertTrue(enNotice.noticeBody.contains("Supports 4K 24p NTSC ONLY"))
+        assertFalse(enNotice.noticeBody.contains("必读使用规则"))
+
+        // NativeT ON/OFF dual SHA-256 matching
+        val nativeSpec = A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.first { it.id == "native_t" }
+        val nativeMd = """
+            # Remote T (USB)
+            | Selection | Byte 8 | SHA-256 |
+            | --- | --- | --- |
+            | OFF | `04` | `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` |
+            | ON | `0C` | `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` |
+            ## ⬇️ 我已阅读上述全部注意事项 · 直接下载 / Direct Download
+            > [!WARNING]
+            > 先备份 SD 卡
+            > Back up SD card
+            | 文件 / File | 直接下载链接 / Direct Download | 字节数 / Size | SHA-256 |
+            | --- | --- | ---: | --- |
+            | `NativeT.mod` | [**下载**](https://github.com/waisiwei17/sony-a7c-open-plugin/raw/main/experimental/remote_transfer_fw200/NativeT.mod) | `16,864 B` | `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` |
+        """.trimIndent()
+        val nativeNotice = A7cPluginUpdateParser.parseExperimentalModReadme(nativeSpec, nativeMd, preferEnglish = false)
+        assertTrue(nativeNotice.matchesInstalledSha256("a".repeat(64)))
+        assertTrue(nativeNotice.matchesInstalledSha256("b".repeat(64)))
+        assertFalse(nativeNotice.matchesInstalledSha256("f".repeat(64)))
+    }
+
     private fun buildZip(vararg entries: Pair<String, ByteArray>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

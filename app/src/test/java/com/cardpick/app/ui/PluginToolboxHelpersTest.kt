@@ -19,6 +19,11 @@ class PluginToolboxHelpersTest {
         assertEquals(R.string.plugin_mod_name_soft_skin_menu, resolveKnownModTitleRes("softskinmenu.MOD"))
         assertEquals(R.string.plugin_mod_name_rear_lcd_60fps, resolveKnownModTitleRes("RearLcd60fps.mod"))
         assertEquals(R.string.plugin_mod_name_open_gate_32, resolveKnownModTitleRes("opengate32.MOD"))
+        assertEquals(R.string.plugin_mod_name_focus_bracket, resolveKnownModTitleRes("FocusBracket.mod"))
+        assertEquals(R.string.plugin_mod_name_rec_tally, resolveKnownModTitleRes("RecTally.mod"))
+        assertEquals(R.string.plugin_mod_name_hist_level, resolveKnownModTitleRes("HistLevel.mod"))
+        assertEquals(R.string.plugin_mod_name_gallery_touch, resolveKnownModTitleRes("GalleryTouch.mod"))
+        assertEquals(R.string.plugin_mod_name_native_t, resolveKnownModTitleRes("NativeT.mod"))
     }
 
     @Test

@@ -2,8 +2,15 @@ package com.cardpick.app.ui
 
 import android.net.Uri
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -13,9 +20,18 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.tooling.preview.PreviewParameter
 import androidx.compose.ui.tooling.preview.PreviewParameterProvider
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import com.cardpick.app.CardPickTheme
+import com.cardpick.app.data.A7cModVersionComparison
+import com.cardpick.app.data.A7cPluginCardSnapshot
+import com.cardpick.app.data.A7cPluginUpdateParser
+import com.cardpick.app.data.A7cRemoteAsset
+import com.cardpick.app.data.A7cRemoteRelease
 import com.cardpick.app.data.AppSettings
 import com.cardpick.app.data.PhotoFlag
+import com.cardpick.app.data.PluginAccessChannel
+import com.cardpick.app.data.PluginCardConnectionStatus
+import com.cardpick.app.data.PluginFileEntry
 import com.cardpick.app.data.RelatedFile
 import com.cardpick.app.data.SdPhoto
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -296,5 +312,146 @@ fun FullScreenPreviewOverlayPreview(
             initialRatingBarExpanded = ratingExpanded,
             initialOriginalReady = !ratingExpanded
         )
+    }
+}
+
+@Preview(
+    name = "插件页 · 实验性插件卡片",
+    showSystemUi = true,
+    device = "id:pixel_8",
+    locale = "zh-rCN"
+)
+@Composable
+fun PluginExperimentalModsPreview() {
+    val openGateSpec = remember { A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.first { it.id == "open_gate_32" } }
+    val snapshot = remember {
+        A7cPluginCardSnapshot(
+            connectionStatus = PluginCardConnectionStatus.PLUGIN_CARD,
+            channel = PluginAccessChannel.USB_DIRECT,
+            volumeLabel = "SONY_A7C",
+            modFiles = listOf(
+                PluginFileEntry("OpenGate32.mod", 7_036L, 0L, sha256 = openGateSpec.defaultSha256Zh),
+                PluginFileEntry("AspectCrop.mod", 30_003L, 0L, sha256 = "a".repeat(64)),
+                PluginFileEntry("FocusBracket.mod", 35_738L, 0L, sha256 = "b".repeat(64)),
+                PluginFileEntry("GalleryTouch.mod", 14_196L, 0L, sha256 = "c".repeat(64)),
+                PluginFileEntry("HistLevel.mod", 4_403L, 0L, sha256 = "d".repeat(64)),
+                PluginFileEntry("RecTally.mod", 6_144L, 0L, sha256 = "e".repeat(64)),
+                PluginFileEntry("NativeT.mod", 16_864L, 0L, sha256 = "0".repeat(64))
+            )
+        )
+    }
+    val release = remember {
+        A7cRemoteRelease(
+            tagName = "v1.2.0",
+            title = "Sony α7C FW 2.00 SD-Boot v1.2.0 (录制红框 / 直方图水平仪 / 回放双指缩放 / AspectCrop v1.3)",
+            coreModsAsset = A7cRemoteAsset(
+                name = "a7c-open-plugin-v1.2.0-sd-boot.zip",
+                downloadUrl = "https://github.com/waisiwei17/sony-a7c-open-plugin/releases/download/v1.2.0/a7c-open-plugin-v1.2.0-sd-boot.zip",
+                sha256 = "6db56204ce8901961a6a4c124d9695c4a0f7f5b734590cd1343878253a38f6be"
+            ),
+            sourceLabel = A7cPluginUpdateParser.OFFICIAL_GITHUB_SOURCE_LABEL,
+            checksumSourceLabel = A7cPluginUpdateParser.OFFICIAL_GITHUB_SOURCE_LABEL,
+            isChecksumFromOfficialGitHub = true,
+            isSdBootPreloaded = true,
+            sdBootDownloadSourceLabel = "国内加速 (gh-proxy.org)"
+        )
+    }
+    val comparison = remember {
+        A7cModVersionComparison(
+            targetModNames = listOf("AspectCrop.mod", "FocusBracket.mod", "GalleryTouch.mod", "HistLevel.mod", "RecTally.mod"),
+            modulesToUpdate = emptyList(),
+            upToDateModules = listOf("AspectCrop.mod", "FocusBracket.mod", "GalleryTouch.mod", "HistLevel.mod", "RecTally.mod"),
+            obsoleteExtraMods = emptyList(),
+            optionalSoftSkinOnCard = false,
+            isUpToDate = true
+        )
+    }
+
+    CardPickTheme {
+        PluginToolboxScreen(
+            snapshot = snapshot,
+            hasAllFilesAccess = true,
+            isDirectDriveEnabled = true,
+            isLoading = false,
+            isBusy = false,
+            busyLabel = "",
+            remoteRelease = release,
+            isCheckingUpdate = false,
+            updateError = null,
+            localRecordedTag = "v1.2.0",
+            backupMeta = null,
+            isChecksumMirrorConfirmed = true,
+            modComparison = comparison,
+            pendingUpdatePlan = null,
+            assetLibraryScan = null,
+            isLoadingAssetLibrary = false,
+            topPadding = 28.dp,
+            initialPluginTab = 2,
+            onRequestAllFilesAccess = {},
+            onPickDirectory = {},
+            onRefresh = {},
+            onToggleSafeMode = {},
+            onCreateMissingDirs = {},
+            onResolvePickedFileName = { null },
+            onCheckUpdate = {},
+            onConfirmMirrorChecksum = {},
+            onInstallRemoteUpdate = {},
+            onConfirmPluginUpdatePlan = {},
+            onDismissPluginUpdatePlan = {},
+            onRollbackMods = {},
+            onInstallOnlineZvcPack = {},
+            onUninstallOnlineZvcPack = {},
+            onLoadAssetLibrary = {},
+            onBindAssetLibraryTree = { _, _ -> },
+            onResetAssetLibraryToDefault = {},
+            onImportAssetLibraryItems = { _, _, _ -> },
+            onImportBinsBatch = { _, _, _ -> },
+            onImportMod = { _, _, _ -> },
+            onDeleteMod = {},
+            onImportBin = { _, _, _, _ -> },
+            onRenameBin = { _, _, _ -> },
+            onDeleteBin = { _, _ -> },
+            onShowMessage = {}
+        )
+    }
+}
+
+@Preview(
+    name = "实验性插件必读说明弹窗",
+    showSystemUi = true,
+    device = "id:pixel_8",
+    locale = "zh-rCN"
+)
+@Composable
+fun ExperimentalModNoticeSheetPreview() {
+    val openGateSpec = remember { A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.first { it.id == "open_gate_32" } }
+    val notice = remember {
+        A7cPluginUpdateParser.buildFallbackExperimentalNotice(openGateSpec, preferEnglish = false).copy(
+            isFromOnlineReadme = true,
+            isNoticeFromOfficialGitHub = true,
+            noticeSourceLabel = A7cPluginUpdateParser.OFFICIAL_GITHUB_SOURCE_LABEL
+        )
+    }
+    CardPickTheme {
+        Box(
+            contentAlignment = Alignment.BottomCenter,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.padding(top = 48.dp)
+            ) {
+                ExperimentalModNoticeSheetContent(
+                    notice = notice,
+                    isLoadingNotice = false,
+                    isInstalled = false,
+                    isInstalledLatest = false,
+                    isBusy = false,
+                    onConfirmInstall = {},
+                    modifier = Modifier.padding(top = 20.dp)
+                )
+            }
+        }
     }
 }

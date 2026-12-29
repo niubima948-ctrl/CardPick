@@ -301,6 +301,16 @@ internal fun ZoomablePhotoPage(
             if (initialAspectRatio > 0.1f) snapNearStandardCameraAspect(initialAspectRatio) else 3f / 2f
         )
     }
+    var hasMeasuredAspect by remember(photo.key) { mutableStateOf(false) }
+    LaunchedEffect(photo.key, photoMetadata) {
+        val meta = photoMetadata ?: return@LaunchedEffect
+        if (!hasMeasuredAspect && meta.displayWidth > 0 && meta.displayHeight > 0) {
+            imageAspectRatio = snapNearStandardCameraAspect(
+                meta.displayWidth.toFloat() / meta.displayHeight.toFloat()
+            )
+            hasMeasuredAspect = true
+        }
+    }
     var scale by remember(photo.key) { mutableFloatStateOf(1f) }
     var offset by remember(photo.key) { mutableStateOf(Offset.Zero) }
     var isPinching by remember(photo.key) { mutableStateOf(false) }
@@ -464,6 +474,7 @@ internal fun ZoomablePhotoPage(
                     regionSession = opened
                     if (opened.displayWidth > 0 && opened.displayHeight > 0) {
                         imageAspectRatio = opened.displayWidth.toFloat() / opened.displayHeight.toFloat()
+                        hasMeasuredAspect = true
                     }
                     decodedAny = true
                     onOriginalReady()
@@ -484,6 +495,7 @@ internal fun ZoomablePhotoPage(
                 originalBaseBitmap = fastBase
                 if (regionSession == null && fastBase.width > 0 && fastBase.height > 0) {
                     imageAspectRatio = fastBase.width.toFloat() / fastBase.height.toFloat()
+                    hasMeasuredAspect = true
                 }
                 decodedAny = true
                 onOriginalReady()
@@ -679,8 +691,10 @@ internal fun ZoomablePhotoPage(
     val latestOnLocalTransformChanged by rememberUpdatedState(onLocalTransformChanged)
     val latestOnAspectRatioResolved by rememberUpdatedState(onAspectRatioResolved)
 
-    LaunchedEffect(imageAspectRatio) {
-        latestOnAspectRatioResolved?.invoke(imageAspectRatio)
+    LaunchedEffect(imageAspectRatio, hasMeasuredAspect) {
+        if (hasMeasuredAspect) {
+            latestOnAspectRatioResolved?.invoke(imageAspectRatio)
+        }
     }
 
     fun emitLocalTransform(curScale: Float, curOffset: Offset) {
@@ -1033,6 +1047,7 @@ internal fun ZoomablePhotoPage(
                     thumbIntrinsicAspect = rawAspect
                     if (regionSession == null && previewIntrinsicAspect <= 0.1f) {
                         imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
+                        hasMeasuredAspect = true
                     }
                 }
                 notifyFirstFrameReady()
@@ -1054,6 +1069,7 @@ internal fun ZoomablePhotoPage(
                     previewIntrinsicAspect = rawAspect
                     if (regionSession == null) {
                         imageAspectRatio = snapNearStandardCameraAspect(rawAspect)
+                        hasMeasuredAspect = true
                     }
                 }
                 notifyFirstFrameReady()

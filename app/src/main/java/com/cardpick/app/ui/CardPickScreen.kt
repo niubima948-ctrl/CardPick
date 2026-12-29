@@ -536,6 +536,9 @@ fun CardPickScreen(
         onInstallPluginUpdate = { viewModel.requestInstallA7cPluginUpdate(it) },
         onConfirmPluginUpdatePlan = { viewModel.confirmInstallA7cPluginUpdate(it) },
         onDismissPluginUpdatePlan = { viewModel.dismissPendingPluginUpdate() },
+        onOpenExperimentalModNotice = { viewModel.openExperimentalModNotice(it) },
+        onDismissExperimentalModNotice = { viewModel.dismissExperimentalModNotice() },
+        onInstallExperimentalMod = { viewModel.installExperimentalMod(it) },
         onRollbackPluginMods = { viewModel.rollbackA7cModsFromBackup() },
         onInstallOnlineZvcPack = { viewModel.installOnlineZvcPack(it) },
         onUninstallOnlineZvcPack = { viewModel.uninstallOnlineZvcPack(it) },
@@ -641,6 +644,9 @@ internal fun CardPickMainContent(
     onInstallPluginUpdate: (Set<String>) -> Unit = {},
     onConfirmPluginUpdatePlan: (Set<String>) -> Unit = {},
     onDismissPluginUpdatePlan: () -> Unit = {},
+    onOpenExperimentalModNotice: (com.cardpick.app.data.A7cExperimentalModSpec) -> Unit = {},
+    onDismissExperimentalModNotice: () -> Unit = {},
+    onInstallExperimentalMod: (com.cardpick.app.data.A7cExperimentalModNotice) -> Unit = {},
     onRollbackPluginMods: () -> Unit = {},
     onInstallOnlineZvcPack: (com.cardpick.app.data.A7cOnlineZvcPack) -> Unit = {},
     onUninstallOnlineZvcPack: (List<String>) -> Unit = {},
@@ -1586,6 +1592,9 @@ internal fun CardPickMainContent(
                                 isChecksumMirrorConfirmed = state.pluginChecksumMirrorConfirmed,
                                 modComparison = state.pluginModComparison,
                                 pendingUpdatePlan = state.pluginPendingUpdatePlan,
+                                experimentalModNotices = state.experimentalModNotices,
+                                activeExperimentalModNotice = state.activeExperimentalModNotice,
+                                isLoadingExperimentalNotice = state.isLoadingExperimentalNotice,
                                 assetLibraryScan = state.assetLibraryScan,
                                 isLoadingAssetLibrary = state.isLoadingAssetLibrary,
                                 storageScanState = state.storageScanState,
@@ -1609,6 +1618,9 @@ internal fun CardPickMainContent(
                                 onInstallRemoteUpdate = onInstallPluginUpdate,
                                 onConfirmPluginUpdatePlan = onConfirmPluginUpdatePlan,
                                 onDismissPluginUpdatePlan = onDismissPluginUpdatePlan,
+                                onOpenExperimentalModNotice = onOpenExperimentalModNotice,
+                                onDismissExperimentalModNotice = onDismissExperimentalModNotice,
+                                onInstallExperimentalMod = onInstallExperimentalMod,
                                 onRollbackMods = onRollbackPluginMods,
                                 onInstallOnlineZvcPack = onInstallOnlineZvcPack,
                                 onUninstallOnlineZvcPack = onUninstallOnlineZvcPack,
@@ -1836,7 +1848,7 @@ internal fun CardPickMainContent(
                     isBurstCardPhoto = { photoKey ->
                         activeBurstGroup?.photos?.any { it.key == photoKey } == true
                     },
-                    lookupPhotoAspect = { photoKey -> photoAspectRatios[photoKey] ?: (3f / 2f) },
+                    lookupPhotoAspect = { photoKey -> photoAspectRatios[photoKey] },
                     onUpdatePhotoAspect = { photoKey, ratio -> photoAspectRatios[photoKey] = ratio },
                     onHiddenGridPhotoChanged = { hiddenKey -> hiddenGridPhotoKey = hiddenKey },
                     onEnsureGridPhotoVisible = { photoKey ->
@@ -4303,7 +4315,7 @@ internal fun FullScreenPreviewOverlay(
     rootSize: IntSize,
     lookupPhotoBounds: (String) -> Rect?,
     isBurstCardPhoto: (String) -> Boolean = { false },
-    lookupPhotoAspect: (String) -> Float,
+    lookupPhotoAspect: (String) -> Float?,
     onUpdatePhotoAspect: (String, Float) -> Unit,
     onHiddenGridPhotoChanged: (String?) -> Unit,
     onEnsureGridPhotoVisible: suspend (String) -> Unit = {},
@@ -4392,6 +4404,13 @@ internal fun FullScreenPreviewOverlay(
         if (isCurrentViewingCrop) currentPhoto.toCroppedDisplayPhoto() else currentPhoto
     }
     val photoMetadataMap = remember { mutableStateMapOf<String, PhotoMetadata?>() }
+    fun resolvePhotoAspect(photoKey: String, meta: PhotoMetadata? = photoMetadataMap[photoKey]): Float? {
+        lookupPhotoAspect(photoKey)?.takeIf { it > 0.1f }?.let { return it }
+        if (meta != null && meta.displayWidth > 0 && meta.displayHeight > 0) {
+            return meta.displayWidth.toFloat() / meta.displayHeight.toFloat()
+        }
+        return null
+    }
     val loadingMetadataKeys = remember { mutableStateMapOf<String, Boolean>() }
     var infoSheetProgress by remember { mutableFloatStateOf(0f) }
     var isInfoSheetOpen by remember { mutableStateOf(false) }
@@ -4588,7 +4607,7 @@ internal fun FullScreenPreviewOverlay(
                     statusBarTopPx = statusBarTopPx,
                     navBarBottomPx = navBarBottomPx,
                     density = density,
-                    safeAspect = lookupPhotoAspect(targetPhoto.key).coerceIn(0.42f, 2.45f)
+                    safeAspect = (resolvePhotoAspect(targetPhoto.key) ?: (3f / 2f)).coerceIn(0.42f, 2.45f)
                 )
             if (baseFramed != null) {
                 val rootCenter = Offset(curRoot.width / 2f, curRoot.height / 2f)
@@ -4937,6 +4956,7 @@ internal fun FullScreenPreviewOverlay(
             }
             key(pageDisplayPhoto.key) {
                 val pageMeta = photoMetadataMap[pageDisplayPhoto.key]
+                var resolvedPageAspect by remember(pageDisplayPhoto.key) { mutableFloatStateOf(0f) }
                 val pageAspect = if (pageViewingCrop) {
                     if (pageMeta != null && pageMeta.displayWidth > 0 && pageMeta.displayHeight > 0) {
                         pageMeta.displayWidth.toFloat() / pageMeta.displayHeight.toFloat()
@@ -4944,7 +4964,12 @@ internal fun FullScreenPreviewOverlay(
                         0f
                     }
                 } else {
-                    lookupPhotoAspect(photo.key)
+                    resolvePhotoAspect(photo.key, pageMeta) ?: 0f
+                }
+                val effectivePageAspect = when {
+                    resolvedPageAspect > 0.1f -> resolvedPageAspect
+                    pageAspect > 0.1f -> pageAspect
+                    else -> 3f / 2f
                 }
                 val pageLookMatch = remember(photo.key, photo.lastModified, pageMeta) {
                     resolveLookMatch(photo, pageMeta)
@@ -5010,7 +5035,15 @@ internal fun FullScreenPreviewOverlay(
                             photoMetadata = pageMeta,
                             focusPointDisplayMode = if (pageViewingCrop) FocusPointDisplayMode.OFF else focusPointDisplayMode,
                             chromeRevealToken = if (isActivePage) chromeRevealToken else 0,
-                            suppressFocusOverlay = isHeroInFlight || sheetP > 0.04f || dismissOffsetY > 4f
+                            suppressFocusOverlay = isHeroInFlight || sheetP > 0.04f || dismissOffsetY > 4f,
+                            onAspectRatioResolved = { ratio ->
+                                if (ratio > 0.1f) {
+                                    resolvedPageAspect = ratio
+                                    if (!pageViewingCrop) {
+                                        onUpdatePhotoAspect(photo.key, ratio)
+                                    }
+                                }
+                            }
                         )
                     }
 
@@ -5020,7 +5053,7 @@ internal fun FullScreenPreviewOverlay(
                             info = pageWatermarkInfo,
                             photo = pageDisplayPhoto,
                             otgLoader = otgLoader,
-                            photoAspect = if (pageAspect > 0.1f) pageAspect else 3f / 2f,
+                            photoAspect = effectivePageAspect,
                             rotateLandscapeInPortrait = rotateLandscapeInPortrait,
                             isZoomed = isPageZoomed || sheetP > 0.05f,
                             backdropAlpha = if (isActivePage && isFramedWatermark) {
@@ -5054,7 +5087,7 @@ internal fun FullScreenPreviewOverlay(
         val activeHeroLoader = otgLoader
         if (isHeroInFlight && activeHeroLoader != null && rootSize.width > 0 && rootSize.height > 0) {
             val heroPhoto = if (isClosing) (closePhoto ?: currentPhoto) else initialPhoto
-            val heroAspect = lookupPhotoAspect(heroPhoto.key).coerceAtLeast(0.2f)
+            val heroAspect = (resolvePhotoAspect(heroPhoto.key, photoMetadataMap[heroPhoto.key]) ?: (3f / 2f)).coerceAtLeast(0.2f)
             val heroSafeAspect = heroAspect.coerceIn(0.42f, 2.45f)
             val heroMeta = photoMetadataMap[heroPhoto.key]
             val heroLookMatch = remember(heroPhoto.key, heroPhoto.lastModified, heroMeta) {
@@ -5285,7 +5318,7 @@ internal fun FullScreenPreviewOverlay(
 
         // Pixel-exact fold-to-compare transition layer: interpolates directly to CompareAnchorEdgeDock (62x128dp, CenterStart + top 24dp)
         if (isFoldingToCompare && activeHeroLoader != null && rootSize.width > 0 && rootSize.height > 0) {
-            val foldAspect = lookupPhotoAspect(currentPhoto.key).coerceAtLeast(0.2f)
+            val foldAspect = (resolvePhotoAspect(currentPhoto.key, photoMetadataMap[currentPhoto.key]) ?: (3f / 2f)).coerceAtLeast(0.2f)
             val foldSafeAspect = foldAspect.coerceIn(0.42f, 2.45f)
             val foldMeta = photoMetadataMap[currentPhoto.key]
             val foldLookMatch = remember(currentPhoto.key, currentPhoto.lastModified, foldMeta) {
@@ -5501,7 +5534,7 @@ internal fun FullScreenPreviewOverlay(
                     }
                 }
 
-                val isCurrentLandscape = lookupPhotoAspect(currentPhoto.key) > 1.05f
+                val isCurrentLandscape = (resolvePhotoAspect(currentPhoto.key) ?: (3f / 2f)) > 1.05f
                 val showRotateActive = rotateLandscapeInPortrait && isCurrentLandscape
                 val cardPickColors = LocalCardPickColors.current
                 val rotateBtnBg by animateColorAsState(
