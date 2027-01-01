@@ -12,10 +12,17 @@ data class A7cModsBackupMeta(
     val createdAtMillis: Long,
     val previousTag: String?,
     val fileNames: List<String>,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
 ) {
     val fileCount: Int get() = fileNames.size
 }
+
+data class A7cCardChannelConfirmation(
+    val channel: A7cFirmwareChannel,
+    val signatureHash: String,
+    val confirmedAtMillis: Long = 0L
+)
 
 /**
  * Pure phone-local backup & per-card installed version tag store for Sony α7C `mods/`.
@@ -30,6 +37,9 @@ class A7cModsBackupStore(private val context: Context) {
     companion object {
         private const val PREFS_NAME = "cardpick_a7c_plugin_meta"
         private const val KEY_TAG_PREFIX = "installed_tag_"
+        private const val KEY_CONFIRMED_FW_PREFIX = "confirmed_fw_"
+        private const val KEY_CONFIRMED_SIG_PREFIX = "confirmed_sig_"
+        private const val KEY_CONFIRMED_AT_PREFIX = "confirmed_at_"
         private const val BACKUP_ROOT_NAME = "a7c_mods_backup"
         private const val META_FILE_NAME = "backup_meta.properties"
         private const val FILES_SUBDIR = "mods"
@@ -48,13 +58,18 @@ class A7cModsBackupStore(private val context: Context) {
             return sb.toString().trim('_').ifEmpty { "default_card" }.take(64)
         }
 
-        fun resolveBackupVolumeKey(volumeLabel: String, volumeId: String? = null): String {
+        fun resolveBackupVolumeKey(
+            volumeLabel: String,
+            volumeId: String? = null,
+            firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
+        ): String {
             val cleanId = volumeId?.trim()?.takeIf { it.isNotEmpty() }
-            return if (cleanId != null) {
-                "id_${sanitizeVolumeKey(cleanId)}".take(64)
+            val baseKey = if (cleanId != null) {
+                "id_${sanitizeVolumeKey(cleanId)}".take(56)
             } else {
-                sanitizeVolumeKey(volumeLabel)
+                sanitizeVolumeKey(volumeLabel).take(56)
             }
+            return (firmwareChannel.backupNamespacePrefix + baseKey).take(64)
         }
 
         internal fun saveBackupAtomicToDir(
@@ -63,12 +78,13 @@ class A7cModsBackupStore(private val context: Context) {
             previousTag: String?,
             modEntries: List<Pair<String, ByteArray>>,
             nowMillis: Long = System.currentTimeMillis(),
-            volumeId: String? = null
+            volumeId: String? = null,
+            firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
         ): A7cModsBackupMeta {
             if (modEntries.isEmpty()) {
                 throw IOException("当前 SD:/mods/ 为空，无需备份")
             }
-            val key = resolveBackupVolumeKey(volumeLabel, volumeId)
+            val key = resolveBackupVolumeKey(volumeLabel, volumeId, firmwareChannel)
             if (!backupRoot.exists() && !backupRoot.mkdirs() && !backupRoot.isDirectory) {
                 throw IOException("无法创建手机端备份目录")
             }
@@ -111,6 +127,7 @@ class A7cModsBackupStore(private val context: Context) {
                     setProperty("previousTag", previousTag.orEmpty())
                     setProperty("fileNames", savedNames.joinToString("\n"))
                     setProperty("totalBytes", totalBytes.toString())
+                    setProperty("firmwareChannel", firmwareChannel.name)
                 }
                 val metaFile = File(tmpDir, META_FILE_NAME)
                 FileOutputStream(metaFile, false).use { out ->
@@ -143,20 +160,27 @@ class A7cModsBackupStore(private val context: Context) {
                 createdAtMillis = nowMillis,
                 previousTag = previousTag?.takeIf { it.isNotBlank() },
                 fileNames = savedNames,
-                totalBytes = totalBytes
+                totalBytes = totalBytes,
+                firmwareChannel = firmwareChannel
             )
         }
 
         internal fun loadBackupMetaFromDir(
             backupRoot: File,
             volumeLabel: String,
-            volumeId: String? = null
+            volumeId: String? = null,
+            firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
         ): A7cModsBackupMeta? {
             val candidateKeys = buildList {
-                val primary = resolveBackupVolumeKey(volumeLabel, volumeId)
+                val primary = resolveBackupVolumeKey(volumeLabel, volumeId, firmwareChannel)
                 add(primary)
-                val legacy = sanitizeVolumeKey(volumeLabel)
-                if (legacy != primary) add(legacy)
+                if (firmwareChannel == A7cFirmwareChannel.FW_200) {
+                    val legacy = sanitizeVolumeKey(volumeLabel)
+                    if (legacy != primary) add(legacy)
+                } else {
+                    val labelOnly = (firmwareChannel.backupNamespacePrefix + sanitizeVolumeKey(volumeLabel).take(56)).take(64)
+                    if (labelOnly != primary) add(labelOnly)
+                }
             }
             for (key in candidateKeys) {
                 val dir = File(backupRoot, key)
@@ -167,6 +191,10 @@ class A7cModsBackupStore(private val context: Context) {
                 val parsed = runCatching {
                     val props = Properties()
                     metaFile.inputStream().use { props.load(it) }
+                    val storedChannel = A7cFirmwareChannel.fromStoredName(props.getProperty("firmwareChannel"))
+                        ?: A7cFirmwareChannel.FW_200
+                    // Strict cross-firmware guard: never load another firmware's backup
+                    if (storedChannel != firmwareChannel) return@runCatching null
                     val actualFiles = filesDir.listFiles().orEmpty()
                         .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
                         .sortedBy { it.name.lowercase() }
@@ -177,7 +205,8 @@ class A7cModsBackupStore(private val context: Context) {
                         createdAtMillis = props.getProperty("createdAtMillis", "0").toLongOrNull() ?: 0L,
                         previousTag = props.getProperty("previousTag", "").takeIf { it.isNotBlank() },
                         fileNames = actualFiles.map { it.name },
-                        totalBytes = actualFiles.sumOf { it.length().coerceAtLeast(0L) }
+                        totalBytes = actualFiles.sumOf { it.length().coerceAtLeast(0L) },
+                        firmwareChannel = storedChannel
                     )
                 }.getOrNull()
                 if (parsed != null) return parsed
@@ -188,64 +217,105 @@ class A7cModsBackupStore(private val context: Context) {
         internal fun loadBackupFilesFromDir(
             backupRoot: File,
             volumeLabel: String,
-            volumeId: String? = null
+            volumeId: String? = null,
+            firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
         ): List<Pair<String, ByteArray>> {
-            val candidateKeys = buildList {
-                val primary = resolveBackupVolumeKey(volumeLabel, volumeId)
-                add(primary)
-                val legacy = sanitizeVolumeKey(volumeLabel)
-                if (legacy != primary) add(legacy)
-            }
-            for (key in candidateKeys) {
-                val filesDir = File(File(backupRoot, key), FILES_SUBDIR)
-                if (!filesDir.isDirectory) continue
-                val files = filesDir.listFiles().orEmpty()
-                    .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
-                    .sortedBy { it.name.lowercase() }
-                    .mapNotNull { file ->
-                        runCatching { file.name to file.readBytes() }.getOrNull()
-                    }
-                if (files.isNotEmpty()) return files
-            }
-            return emptyList()
+            val meta = loadBackupMetaFromDir(backupRoot, volumeLabel, volumeId, firmwareChannel)
+                ?: return emptyList()
+            val filesDir = File(File(backupRoot, meta.volumeKey), FILES_SUBDIR)
+            if (!filesDir.isDirectory) return emptyList()
+            return filesDir.listFiles().orEmpty()
+                .filter { it.isFile && it.name.lowercase().endsWith(".mod") }
+                .sortedBy { it.name.lowercase() }
+                .mapNotNull { file ->
+                    runCatching { file.name to file.readBytes() }.getOrNull()
+                }
         }
     }
 
-    fun getLastInstalledTag(volumeLabel: String, volumeId: String? = null): String? {
-        val primary = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId)
+    fun getLastInstalledTag(
+        volumeLabel: String,
+        volumeId: String? = null,
+        firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
+    ): String? {
+        val primary = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId, firmwareChannel)
         prefs.getString(primary, null)?.takeIf { it.isNotBlank() }?.let { return it }
-        val legacy = KEY_TAG_PREFIX + sanitizeVolumeKey(volumeLabel)
-        if (legacy != primary) {
-            return prefs.getString(legacy, null)?.takeIf { it.isNotBlank() }
+        if (firmwareChannel == A7cFirmwareChannel.FW_200) {
+            val legacy = KEY_TAG_PREFIX + sanitizeVolumeKey(volumeLabel)
+            if (legacy != primary) {
+                return prefs.getString(legacy, null)?.takeIf { it.isNotBlank() }
+            }
         }
         return null
     }
 
-    fun recordInstalledTag(volumeLabel: String, tag: String, volumeId: String? = null) {
-        val key = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId)
+    fun recordInstalledTag(
+        volumeLabel: String,
+        tag: String,
+        volumeId: String? = null,
+        firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
+    ) {
+        val key = KEY_TAG_PREFIX + resolveBackupVolumeKey(volumeLabel, volumeId, firmwareChannel)
         prefs.edit().putString(key, tag.trim()).apply()
+    }
+
+    fun getCardChannelConfirmation(
+        volumeLabel: String,
+        volumeId: String? = null
+    ): A7cCardChannelConfirmation? {
+        val cardKey = resolveBackupVolumeKey(volumeLabel, volumeId, A7cFirmwareChannel.FW_200)
+        val rawChannel = prefs.getString(KEY_CONFIRMED_FW_PREFIX + cardKey, null) ?: return null
+        val channel = A7cFirmwareChannel.fromStoredName(rawChannel) ?: return null
+        val sig = prefs.getString(KEY_CONFIRMED_SIG_PREFIX + cardKey, "").orEmpty()
+        val at = prefs.getLong(KEY_CONFIRMED_AT_PREFIX + cardKey, 0L)
+        return A7cCardChannelConfirmation(channel = channel, signatureHash = sig, confirmedAtMillis = at)
+    }
+
+    fun saveCardChannelConfirmation(
+        volumeLabel: String,
+        volumeId: String? = null,
+        channel: A7cFirmwareChannel,
+        signatureHash: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val cardKey = resolveBackupVolumeKey(volumeLabel, volumeId, A7cFirmwareChannel.FW_200)
+        prefs.edit()
+            .putString(KEY_CONFIRMED_FW_PREFIX + cardKey, channel.name)
+            .putString(KEY_CONFIRMED_SIG_PREFIX + cardKey, signatureHash)
+            .putLong(KEY_CONFIRMED_AT_PREFIX + cardKey, nowMillis)
+            .apply()
     }
 
     fun saveBackupAtomic(
         volumeLabel: String,
         previousTag: String?,
         modEntries: List<Pair<String, ByteArray>>,
-        volumeId: String? = null
+        volumeId: String? = null,
+        firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
     ): A7cModsBackupMeta {
         return saveBackupAtomicToDir(
             backupRoot = backupRootDir,
             volumeLabel = volumeLabel,
             previousTag = previousTag,
             modEntries = modEntries,
-            volumeId = volumeId
+            volumeId = volumeId,
+            firmwareChannel = firmwareChannel
         )
     }
 
-    fun loadBackupMeta(volumeLabel: String, volumeId: String? = null): A7cModsBackupMeta? {
-        return loadBackupMetaFromDir(backupRootDir, volumeLabel, volumeId)
+    fun loadBackupMeta(
+        volumeLabel: String,
+        volumeId: String? = null,
+        firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
+    ): A7cModsBackupMeta? {
+        return loadBackupMetaFromDir(backupRootDir, volumeLabel, volumeId, firmwareChannel)
     }
 
-    fun loadBackupFiles(volumeLabel: String, volumeId: String? = null): List<Pair<String, ByteArray>> {
-        return loadBackupFilesFromDir(backupRootDir, volumeLabel, volumeId)
+    fun loadBackupFiles(
+        volumeLabel: String,
+        volumeId: String? = null,
+        firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200
+    ): List<Pair<String, ByteArray>> {
+        return loadBackupFilesFromDir(backupRootDir, volumeLabel, volumeId, firmwareChannel)
     }
 }

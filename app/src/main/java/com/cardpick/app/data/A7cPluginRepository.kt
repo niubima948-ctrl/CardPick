@@ -98,8 +98,11 @@ object A7cPluginProtocol {
     const val SAFE_MODE_FLAG_FILE = "A7C_OFF"
 
     const val SOFT_SKIN_MOD_NAME = "SoftSkinMenu.mod"
+    const val OPENGATE_MOD_NAME = "OpenGate32.mod"
+    const val NATIVE_T_MOD_NAME = "NativeT.mod"
+    const val FORBIDDEN_OPENGATE_CHECK_MOD_NAME = "OpenGateCheck.mod"
     val PROTECTED_CORE_MODS: Set<String> = setOf("MenuTouchFull.mod", "LookPicker.mod")
-    val EXPERIMENTAL_MOD_NAMES: Set<String> = setOf("OpenGate32.mod", "SoftSkinMenu.mod", "NativeT.mod")
+    val EXPERIMENTAL_MOD_NAMES: Set<String> = setOf(OPENGATE_MOD_NAME, SOFT_SKIN_MOD_NAME, NATIVE_T_MOD_NAME)
 
     // Camera hard limits confirmed by upstream waisiwei17/sony-a7c-open-plugin
     const val MIN_MOD_BYTES = 68
@@ -148,6 +151,18 @@ object A7cPluginProtocol {
 
     fun isSoftSkinMod(fileName: String): Boolean {
         return fileName.trim().equals(SOFT_SKIN_MOD_NAME, ignoreCase = true)
+    }
+
+    fun isOpenGateMod(fileName: String): Boolean {
+        return fileName.trim().equals(OPENGATE_MOD_NAME, ignoreCase = true)
+    }
+
+    fun isNativeTMod(fileName: String): Boolean {
+        return fileName.trim().equals(NATIVE_T_MOD_NAME, ignoreCase = true)
+    }
+
+    fun isForbiddenOpenGateCheckMod(fileName: String): Boolean {
+        return fileName.trim().equals(FORBIDDEN_OPENGATE_CHECK_MOD_NAME, ignoreCase = true)
     }
 
     fun isExperimentalMod(fileName: String): Boolean {
@@ -382,6 +397,16 @@ object A7cPluginProtocol {
         }
         if (!trimmed.lowercase().endsWith(".mod")) {
             return Result.failure(IllegalArgumentException(AppStrings.get(R.string.plugin_val_mod_ext, "仅支持导入 .mod 插件文件")))
+        }
+        if (isForbiddenOpenGateCheckMod(trimmed)) {
+            return Result.failure(
+                IllegalArgumentException(
+                    AppStrings.get(
+                        R.string.plugin_val_forbidden_opengate_check,
+                        "禁止混入 OpenGateCheck.mod，请勿写入该测试文件"
+                    )
+                )
+            )
         }
         val stem = trimmed.dropLast(4)
         if (stem.isEmpty() || !isValidFatFileNameSegment(trimmed)) {
@@ -618,6 +643,7 @@ class A7cPluginRepository(
         backupStore: A7cModsBackupStore? = null,
         backupVolumeLabel: String = "",
         previousInstalledTag: String? = null,
+        backupFirmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200,
         writeMode: UsbDirectWriteMode = UsbDirectWriteMode.HANDOFF_ONLY
     ): PluginOperationResult = withContext(Dispatchers.IO) {
         if (modFiles.isEmpty()) {
@@ -668,7 +694,8 @@ class A7cPluginRepository(
                             volumeLabel = backupVolumeLabel.ifBlank { tree.volumeLabelFallback },
                             previousTag = previousInstalledTag,
                             modEntries = currentModBytes,
-                            volumeId = tree.volumeId
+                            volumeId = tree.volumeId,
+                            firmwareChannel = backupFirmwareChannel
                         )
                     }
                 }
@@ -688,6 +715,11 @@ class A7cPluginRepository(
                         originalSnapshots[fileName.lowercase()] = existingEntry.first to origBytes
                     }
                 }
+                // Skip writing modules whose content is already byte-identical on SD card
+                val modsToWrite = validated.filter { (fileName, bytes) ->
+                    val orig = originalSnapshots[fileName.lowercase()]
+                    orig == null || !orig.second.contentEquals(bytes)
+                }
                 val stagedObsolete = mutableListOf<Pair<String, String>>()
                 val writtenMods = mutableListOf<String>()
                 try {
@@ -696,7 +728,7 @@ class A7cPluginRepository(
                             stagedObsolete.add(it)
                         }
                     }
-                    for ((fileName, bytes) in validated) {
+                    for ((fileName, bytes) in modsToWrite) {
                         tree.writeFileStrict(modsDirName, fileName, bytes)
                         writtenMods.add(fileName)
                     }
@@ -739,7 +771,12 @@ class A7cPluginRepository(
                 }
 
                 val cleanSuffix = if (removedCount > 0) AppStrings.get(R.string.plugin_op_cleaned_suffix, "、清理 %1\$d 个旧模块", removedCount) else ""
-                AppStrings.get(R.string.plugin_op_updated_release, "已更新至 %1\$s（写入 %2\$d 个 .mod%3\$s），%4\$s", tagLabel, validated.size, cleanSuffix, A7cPluginProtocol.coldBootHint())
+                val writtenCount = writtenMods.size
+                if (writtenCount == 0 && removedCount == 0) {
+                    AppStrings.get(R.string.plugin_op_already_identical, "SD 卡上的 %1\$s 模块均已是最新，无需重复写入", tagLabel)
+                } else {
+                    AppStrings.get(R.string.plugin_op_updated_release, "已更新至 %1\$s（写入 %2\$d 个 .mod%3\$s），%4\$s", tagLabel, writtenCount, cleanSuffix, A7cPluginProtocol.coldBootHint())
+                }
             }
         }
     }
