@@ -746,8 +746,8 @@
     <string name="plugin_rollback_btn">Restore</string>
     <string name="plugin_checksum_official">Official checksum</string>
     <string name="plugin_checksum_mirror">Mirror · %1$s</string>
-    <string name="plugin_mirror_warning">GitHub checksum connection timed out. The current manifest is from mirror (%1$s). Mirrors carry a theoretical tampering risk—confirm trust to continue.</string>
-    <string name="plugin_mirror_trust_btn">Trust &amp; verify</string>
+    <string name="plugin_mirror_warning">GitHub connection timed out. Version details are loaded from mirror (%1$s), which carries a theoretical tampering risk. Confirm trust to continue.</string>
+    <string name="plugin_mirror_trust_btn">Trust &amp; Continue</string>
     <string name="plugin_compare_uptodate">Verified: core plugins on SD card are up to date</string>
     <string name="plugin_compare_available">Verified: %1$d updates available (%2$s)</string>
     <string name="plugin_softskin_opt_title">Include Soft Skin Menu (Experimental)</string>
@@ -1129,4 +1129,42 @@
     <string name="storage_result_skipped_locked">Skipped %1$d locked files</string>
     <string name="storage_result_failed">Failed %1$d items</string>
     <string name="storage_result_done_btn">Done</string>
+
+    <!-- Sony α7C FW 2.00 / FW 2.03 multi-channel adaptation & safety gates -->
+    <string name="plugin_val_forbidden_opengate_check">OpenGateCheck.mod is a test file and cannot be written to the SD card.</string>
+    <string name="plugin_op_already_identical">All %1$s plugins on the SD card are already up to date.</string>
+    <string name="plugin_fw203_gate_missing_all_mods">%1$s has no card-only update package and may require a PC base-loader upgrade. Write paused.</string>
+    <string name="plugin_fw203_gate_base_required">%1$s release notes mention \"%2$s\". A PC base-loader upgrade may be required, so write is paused.</string>
+    <string name="plugin_fw203_gate_unverified_reminder">%1$s is a newer release. Please confirm the release notes do not require a PC base-loader upgrade before writing.</string>
+    <string name="plugin_fw203_gate_blocked_short">Found %1$s, but a PC base-loader upgrade may be required. Write paused.</string>
+    <string name="plugin_fw_confirmed_msg">Confirmed camera firmware: %1$s</string>
+    <string name="plugin_fw_blocked_toast">Firmware conflict or legacy v0.x base detected. Update and restore are paused.</string>
+    <string name="plugin_fw_select_first_toast">Please confirm your camera firmware (FW&#160;2.00 or FW&#160;2.03) first.</string>
+    <string name="plugin_fw_confirm_title">Confirm Camera Firmware (%1$s)</string>
+    <string name="plugin_fw_confirm_changed_badge">Card Changed</string>
+    <string name="plugin_fw_confirm_body_auto">Detected %1$s plugins on this SD card%2$s.\n\nSD card files alone cannot verify your camera firmware or base loader. Please check on your camera:\n• Camera &amp; firmware: Sony %3$s\n• Base loader source: %4$s\n\nConfirm only if this matches your camera.</string>
+    <string name="plugin_fw_confirm_body_manual">Could not auto-detect the firmware version on this card. Before unlocking %1$s updates, check on your camera:\n• Camera &amp; firmware: Sony %2$s\n• Base loader source: %3$s\n\nPlugins for the wrong firmware will not work.</string>
+    <string name="plugin_fw_confirm_btn">Confirm %1$s</string>
+    <string name="plugin_fw_view_only_btn">View Only</string>
+    <string name="plugin_fw_badge_confirmed">Firmware: %1$s</string>
+    <string name="plugin_fw_badge_unconfirmed">Detected %1$s · Tap to confirm</string>
+    <string name="plugin_fw_banner_mixed_title">Firmware Conflict · Write Paused</string>
+    <string name="plugin_fw_banner_mixed_desc">Mixed FW&#160;2.00 / FW&#160;2.03 plugins or forbidden OpenGateCheck.mod found. Update, import, and restore are paused.</string>
+    <string name="plugin_fw_banner_legacy_title">Legacy v0.x Base · PC Upgrade Required</string>
+    <string name="plugin_fw_banner_legacy_desc">This card uses legacy FW&#160;2.03 v0.x plugins. Upgrade the camera base loader via PC USB before updating to v1.x.</string>
+    <string name="plugin_fw_banner_unknown_title">Firmware Not Detected (Read-Only)</string>
+    <string name="plugin_fw_banner_unknown_desc">No conflicts found, but the firmware version could not be detected automatically. Select your camera firmware below to unlock updates.</string>
+    <string name="plugin_fw_select_200_btn">Select FW&#160;2.00</string>
+    <string name="plugin_fw_select_203_btn">Select FW&#160;2.03</string>
+    <string name="plugin_fw_pc_guide_btn">PC Base Install Guide</string>
+    <string name="plugin_fw_release_notes_btn">View Release Notes</string>
+    <string name="plugin_fw_class_200">FW&#160;2.00</string>
+    <string name="plugin_fw_class_203">FW&#160;2.03</string>
+    <string name="plugin_fw_class_legacy">v0.x Legacy</string>
+    <string name="plugin_fw_class_forbidden">Forbidden</string>
+    <string name="plugin_fw_class_unknown">Unknown</string>
+    <string name="plugin_pkg_lang_zh_verified_badge">Chinese (HW verified)</string>
+    <string name="plugin_zvc_universal_badge">Universal · FW&#160;2.03 compatible</string>
+    <string name="plugin_optional_safety_confirm_btn">Confirmed, Proceed</string>
+    <string name="plugin_attribution_footer">Non-commercial open-source plugins by waisiwei17 (FW&#160;2.00) &amp; yyffqq261020-yu (FW&#160;2.03). First install, v0.x upgrade, or EVF line fix requires PC base-loader setup.</string>
 </resources>

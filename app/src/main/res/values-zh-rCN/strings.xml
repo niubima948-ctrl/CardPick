@@ -746,8 +746,8 @@
     <string name="plugin_rollback_btn">恢复上一版</string>
     <string name="plugin_checksum_official">官方直连校验</string>
     <string name="plugin_checksum_mirror">镜像校验 · %1$s</string>
-    <string name="plugin_mirror_warning">GitHub 官方校验连接超时，当前校验清单来自镜像源（%1$s）。镜像源存在被篡改的理论风险，确认信任后方可继续。</string>
-    <string name="plugin_mirror_trust_btn">信任并继续校验</string>
+    <string name="plugin_mirror_warning">GitHub 官方源连接超时，当前版本信息来自镜像源（%1$s）。镜像源存在被篡改的理论风险，确认信任后再继续。</string>
+    <string name="plugin_mirror_trust_btn">信任并继续</string>
     <string name="plugin_compare_uptodate">校验通过：卡内核心插件已是最新</string>
     <string name="plugin_compare_available">校验完成：可更新 %1$d 个模块（%2$s）</string>
     <string name="plugin_softskin_opt_title">含柔肤菜单模块（实验）</string>
@@ -1129,4 +1129,42 @@
     <string name="storage_result_skipped_locked">跳过加锁 %1$d 个</string>
     <string name="storage_result_failed">失败 %1$d 项</string>
     <string name="storage_result_done_btn">完成</string>
+
+    <!-- Sony α7C FW 2.00 / FW 2.03 双通道适配与安全拦截 -->
+    <string name="plugin_val_forbidden_opengate_check">禁止写入 OpenGateCheck.mod（测试用文件，不可混入插件卡）</string>
+    <string name="plugin_op_already_identical">卡内 %1$s 插件均已是最新，无需重复写入</string>
+    <string name="plugin_fw203_gate_missing_all_mods">%1$s 未提供纯读卡器更新包，可能需要用电脑升级机身底座，已暂停写卡</string>
+    <string name="plugin_fw203_gate_base_required">%1$s 更新说明提示「%2$s」，可能需要先用电脑升级机身底座，已暂停写卡</string>
+    <string name="plugin_fw203_gate_unverified_reminder">%1$s 为新版本，写入前请确认更新说明中无需用电脑升级机身底座</string>
+    <string name="plugin_fw203_gate_blocked_short">发现新版本 %1$s，可能需要用电脑升级底座，已暂停写卡</string>
+    <string name="plugin_fw_confirmed_msg">已确认相机固件：%1$s</string>
+    <string name="plugin_fw_blocked_toast">卡内插件存在固件混装或旧版底座，已暂停更新与恢复</string>
+    <string name="plugin_fw_select_first_toast">请先确认相机固件版本（FW&#160;2.00 或 FW&#160;2.03）</string>
+    <string name="plugin_fw_confirm_title">核对相机固件与底座（%1$s）</string>
+    <string name="plugin_fw_confirm_changed_badge">卡内版本已变化</string>
+    <string name="plugin_fw_confirm_body_auto">卡内检测到 %1$s 插件%2$s。\n\n仅凭 SD 卡无法确认机身当前固件与底座，请在相机菜单核对：\n• 型号与固件：Sony %3$s\n• 电脑底座来源：%4$s\n\n核对无误后再解锁更新与恢复。</string>
+    <string name="plugin_fw_confirm_body_manual">未能自动识别卡内固件版本。在解锁 %1$s 更新前，请在相机菜单核对：\n• 型号与固件：Sony %2$s\n• 电脑底座来源：%3$s\n\n固件不匹配时插件将无法正常工作。</string>
+    <string name="plugin_fw_confirm_btn">确认是 %1$s</string>
+    <string name="plugin_fw_view_only_btn">暂不写入</string>
+    <string name="plugin_fw_badge_confirmed">相机固件：%1$s</string>
+    <string name="plugin_fw_badge_unconfirmed">检测到 %1$s · 点击确认</string>
+    <string name="plugin_fw_banner_mixed_title">检测到插件固件混装 · 已暂停写卡</string>
+    <string name="plugin_fw_banner_mixed_desc">卡内同时混有 FW&#160;2.00 与 FW&#160;2.03 插件，或包含禁止使用的 OpenGateCheck.mod。为防误刷，已暂停更新、导入与恢复。</string>
+    <string name="plugin_fw_banner_legacy_title">检测到旧版底座（v0.x）· 请先用电脑升级</string>
+    <string name="plugin_fw_banner_legacy_desc">卡内为 FW&#160;2.03 早期 v0.x 版本，升至 v1.x 需先用电脑 USB 升级机身底座，请勿直接覆盖卡内插件。</string>
+    <string name="plugin_fw_banner_unknown_title">未识别出固件版本（当前只读）</string>
+    <string name="plugin_fw_banner_unknown_desc">卡内无插件冲突，但无法自动判断对应固件。请核对相机固件后手动选择以解锁更新。</string>
+    <string name="plugin_fw_select_200_btn">我是 FW&#160;2.00</string>
+    <string name="plugin_fw_select_203_btn">我是 FW&#160;2.03</string>
+    <string name="plugin_fw_pc_guide_btn">电脑底座安装说明</string>
+    <string name="plugin_fw_release_notes_btn">查看更新说明</string>
+    <string name="plugin_fw_class_200">FW&#160;2.00</string>
+    <string name="plugin_fw_class_203">FW&#160;2.03</string>
+    <string name="plugin_fw_class_legacy">v0.x 旧版</string>
+    <string name="plugin_fw_class_forbidden">禁止混入</string>
+    <string name="plugin_fw_class_unknown">未识别</string>
+    <string name="plugin_pkg_lang_zh_verified_badge">中文版（实机验证）</string>
+    <string name="plugin_zvc_universal_badge">通用滤镜 · 兼容 FW&#160;2.03</string>
+    <string name="plugin_optional_safety_confirm_btn">我已确认，继续</string>
+    <string name="plugin_attribution_footer">非商业开源插件：原作 waisiwei17（FW&#160;2.00）· 适配 yyffqq261020-yu（FW&#160;2.03）。首次安装、v0.x 升级或取景器横线修复涉及机身底座，需用电脑安装。</string>
 </resources>

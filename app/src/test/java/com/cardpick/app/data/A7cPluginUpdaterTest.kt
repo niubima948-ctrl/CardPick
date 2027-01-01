@@ -412,6 +412,161 @@ class A7cPluginUpdaterTest {
         assertFalse(nativeNotice.matchesInstalledSha256("f".repeat(64)))
     }
 
+    @Test
+    fun fw203_selectCoreModsAsset_alwaysPicksHardwareVerifiedZhAllMods() {
+        val v120Assets = listOf(
+            "a7c-open-plugin-v1.2.0-all-mods-en-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-all-mods-zh-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-GalleryTouch-v1.1.1-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-optional-mods-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-sd-boot-en-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-sd-boot-FW2.03.zip",
+            "a7c-open-plugin-v1.2.0-update-only-zh-FW2.03.zip"
+        )
+        // Even when UI prefers English, FW 2.03 must ALWAYS pick hardware-verified zh all-mods zip
+        assertEquals(
+            "a7c-open-plugin-v1.2.0-all-mods-zh-FW2.03.zip",
+            A7cPluginUpdateParser.selectCoreModsAssetName(
+                assetNames = v120Assets,
+                preferEnglish = true,
+                channel = A7cFirmwareChannel.FW_203
+            )
+        )
+        assertEquals(
+            "a7c-open-plugin-v1.2.0-optional-mods-FW2.03.zip",
+            A7cPluginUpdateParser.selectOptionalModsAssetName(v120Assets)
+        )
+    }
+
+    @Test
+    fun fw203_extractModsPackage_enforcesRootOnlyManifestAndIgnoresUpstream() {
+        val menuMod = A7cPluginRepositoryTest.buildValidSmodBytes(version = 2, hookCount = 2)
+        val lookMod = A7cPluginRepositoryTest.buildValidSmodBytes(version = 2, hookCount = 1)
+        val menuSha = A7cPluginUpdateParser.sha256Hex(menuMod)
+        val lookSha = A7cPluginUpdateParser.sha256Hex(lookMod)
+        val rootSums = """
+            $menuSha  mods/MenuTouchFull.mod
+            $lookSha  mods/LookPicker.mod
+        """.trimIndent()
+        val upstreamFakeManifest = """
+            ${"0".repeat(64)}  sd_card_files/mods/MenuTouchFull.mod
+        """.trimIndent()
+
+        // Valid FW 2.03 all-mods zip with root SHA256SUMS.txt + upstream/ reference (must ignore upstream/)
+        val validZip = buildZip(
+            "SHA256SUMS.txt" to rootSums.toByteArray(Charsets.UTF_8),
+            "upstream/MANIFEST.sha256" to upstreamFakeManifest.toByteArray(Charsets.UTF_8),
+            "upstream/mods/MenuTouchFull.mod" to lookMod,
+            "mods/MenuTouchFull.mod" to menuMod,
+            "mods/LookPicker.mod" to lookMod
+        )
+        val pkg = A7cPluginUpdateParser.extractFw203ModsPackage(validZip).getOrThrow()
+        assertEquals(listOf("MenuTouchFull.mod", "LookPicker.mod"), pkg.modFiles.map { it.first })
+        assertEquals(menuSha, pkg.manifestModSha256["MenuTouchFull.mod"])
+        assertEquals(lookSha, pkg.manifestModSha256["LookPicker.mod"])
+
+        // Missing root manifest (only upstream/MANIFEST.sha256 present) MUST fail
+        val onlyUpstreamZip = buildZip(
+            "upstream/MANIFEST.sha256" to "$menuSha  sd_card_files/mods/MenuTouchFull.mod".toByteArray(),
+            "mods/MenuTouchFull.mod" to menuMod
+        )
+        assertTrue(A7cPluginUpdateParser.extractFw203ModsPackage(onlyUpstreamZip).isFailure)
+
+        // Forbidden OpenGateCheck.mod inside zip MUST fail
+        val badCheckZip = buildZip(
+            "SHA256SUMS.txt" to "$menuSha  mods/OpenGateCheck.mod".toByteArray(),
+            "mods/OpenGateCheck.mod" to menuMod
+        )
+        assertTrue(A7cPluginUpdateParser.extractFw203ModsPackage(badCheckZip).isFailure)
+    }
+
+    @Test
+    fun fw203_evaluateReleaseWriteGate_verifiesKnownAndFutureReleases() {
+        val goodAssets = listOf("a7c-open-plugin-v1.2.0-all-mods-zh-FW2.03.zip")
+        assertEquals(
+            A7cReleaseWriteGate.ALLOWED,
+            A7cPluginUpdateParser.evaluateFw203ReleaseWriteGate("v1.2.0", goodAssets, "正常使用无需重装底座").first
+        )
+
+        val v130Assets = listOf("a7c-open-plugin-v1.3.0-all-mods-zh-FW2.03.zip")
+        // Future release with benign "无需重装底座" note -> ALLOWED_WITH_BASE_REMINDER
+        assertEquals(
+            A7cReleaseWriteGate.ALLOWED_WITH_BASE_REMINDER,
+            A7cPluginUpdateParser.evaluateFw203ReleaseWriteGate("v1.3.0", v130Assets, "本次仅更新插件，无需重装底座，保留原底座").first
+        )
+
+        // Future release mentioning mandatory base-loader upgrade -> BLOCKED
+        assertEquals(
+            A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED,
+            A7cPluginUpdateParser.evaluateFw203ReleaseWriteGate("v1.4.0", v130Assets, "本版本改动了引导壳，必须更新底座后方可使用").first
+        )
+
+        // Future release missing all-mods-zh -> BLOCKED
+        assertEquals(
+            A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED,
+            A7cPluginUpdateParser.evaluateFw203ReleaseWriteGate("v1.5.0", listOf("a7c-open-plugin-v1.5.0-sd-boot-FW2.03.zip"), "").first
+        )
+    }
+
+    @Test
+    fun optionalModRemovalWarning_coversSoftSkinOpenGateAndNativeT() {
+        val (title, body) = A7cPluginUpdateParser.buildOptionalModRemovalWarning(
+            affectedModNames = listOf("SoftSkinMenu.mod", "OpenGate32.mod"),
+            channel = A7cFirmwareChannel.FW_203,
+            isRollback = true,
+            preferEnglish = false
+        )
+        assertTrue(title.contains("FW\u00A02.03"))
+        assertTrue(body.contains("美肤效果"))
+        assertTrue(body.contains("OFF(130)"))
+        assertFalse(body.contains("NativeT.mod"))
+
+        val (_, body200) = A7cPluginUpdateParser.buildOptionalModRemovalWarning(
+            affectedModNames = listOf("NativeT.mod"),
+            channel = A7cFirmwareChannel.FW_200,
+            isRollback = false,
+            preferEnglish = false
+        )
+        assertTrue(body200.contains("NativeT.mod"))
+        assertTrue(body200.contains("USB"))
+    }
+
+    @Test
+    fun fw203_optionalNotice_splitsV120OptionalSectionsAndUsesExactSizes() {
+        val openGateSpec = A7cPluginUpdateParser.KNOWN_FW203_OPTIONAL_MODS.first { it.id == "open_gate_32" }
+        val softSkinSpec = A7cPluginUpdateParser.KNOWN_FW203_OPTIONAL_MODS.first { it.id == "soft_skin_menu" }
+        assertEquals(7_548L, openGateSpec.defaultSizeBytesZh)
+        assertEquals(304L, softSkinSpec.defaultSizeBytesZh)
+
+        val sampleV120OptionalMd = """
+            # 选装人像柔肤与 OpenGate 3:2
+            ## 人像柔肤
+            仅用于静态照片 JPEG，停用前把美肤效果设回关。
+            ## OpenGate 3:2
+            仅限 NTSC 全画幅 4K 24p，关机前确认普通 OFF。
+            ## 移出一项或两项
+            拔电池至少 30 秒冷启动。
+        """.trimIndent()
+
+        val skinNotice = A7cPluginUpdateParser.buildFw203OptionalNotice(
+            spec = softSkinSpec,
+            preferEnglish = false,
+            onlineMarkdown = sampleV120OptionalMd
+        )
+        assertTrue(skinNotice.noticeBody.contains("人像柔肤"))
+        assertTrue(skinNotice.noticeBody.contains("移出一项或两项"))
+        assertFalse(skinNotice.noticeBody.contains("NTSC 全画幅 4K 24p"))
+
+        val gateNotice = A7cPluginUpdateParser.buildFw203OptionalNotice(
+            spec = openGateSpec,
+            preferEnglish = false,
+            onlineMarkdown = sampleV120OptionalMd
+        )
+        assertTrue(gateNotice.noticeBody.contains("OpenGate 3:2"))
+        assertTrue(gateNotice.noticeBody.contains("移出一项或两项"))
+        assertFalse(gateNotice.noticeBody.contains("仅用于静态照片 JPEG"))
+    }
+
     private fun buildZip(vararg entries: Pair<String, ByteArray>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

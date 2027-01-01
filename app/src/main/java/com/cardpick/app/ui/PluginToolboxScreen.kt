@@ -119,12 +119,18 @@ import androidx.compose.ui.unit.dp
 import com.cardpick.app.R
 import com.cardpick.app.data.A7cExperimentalModNotice
 import com.cardpick.app.data.A7cExperimentalModSpec
+import com.cardpick.app.data.A7cFirmwareChannel
+import com.cardpick.app.data.A7cFirmwareDetectionResult
+import com.cardpick.app.data.A7cFirmwareDetectionStatus
+import com.cardpick.app.data.A7cFirmwareDetector
+import com.cardpick.app.data.A7cModFingerprintClass
 import com.cardpick.app.data.A7cModVersionComparison
 import com.cardpick.app.data.A7cPluginUpdateParser
 import com.cardpick.app.data.A7cModsBackupMeta
 import com.cardpick.app.data.A7cOnlineZvcPack
 import com.cardpick.app.data.A7cPluginCardSnapshot
 import com.cardpick.app.data.A7cPluginProtocol
+import com.cardpick.app.data.A7cReleaseWriteGate
 import com.cardpick.app.data.A7cRemoteRelease
 import com.cardpick.app.data.AssetLibraryItem
 import com.cardpick.app.data.AssetLibraryScanResult
@@ -170,6 +176,11 @@ private data class PendingRenameBinFile(
 @Composable
 internal fun PluginToolboxScreen(
     snapshot: A7cPluginCardSnapshot,
+    firmwareDetection: A7cFirmwareDetectionResult? = null,
+    confirmedChannel: A7cFirmwareChannel? = null,
+    pendingFirmwareConfirm: A7cFirmwareConfirmationRequest? = null,
+    pendingOptionalSafetyAction: PendingOptionalModSafetyAction? = null,
+    universalZvcPacks: List<A7cOnlineZvcPack> = emptyList(),
     hasAllFilesAccess: Boolean,
     isDirectDriveEnabled: Boolean = false,
     usbDirectEmptyStatus: UsbDirectEmptyStatus = UsbDirectEmptyStatus.WAITING,
@@ -214,6 +225,11 @@ internal fun PluginToolboxScreen(
     onOpenExperimentalModNotice: (A7cExperimentalModSpec) -> Unit = {},
     onDismissExperimentalModNotice: () -> Unit = {},
     onInstallExperimentalMod: (A7cExperimentalModNotice) -> Unit = {},
+    onConfirmFirmwareChannel: (A7cFirmwareChannel) -> Unit = {},
+    onDismissFirmwareConfirm: () -> Unit = {},
+    onRequestManualFirmwareChannel: (A7cFirmwareChannel) -> Unit = {},
+    onConfirmOptionalSafetyAction: () -> Unit = {},
+    onDismissOptionalSafetyAction: () -> Unit = {},
     onRollbackMods: () -> Unit,
     onInstallOnlineZvcPack: (A7cOnlineZvcPack) -> Unit,
     onUninstallOnlineZvcPack: (List<String>) -> Unit,
@@ -469,6 +485,9 @@ internal fun PluginToolboxScreen(
                     PluginCardManagementContent(
                         topPadding = topPadding,
                         snapshot = snapshot,
+                        firmwareDetection = firmwareDetection,
+                        confirmedChannel = confirmedChannel,
+                        universalZvcPacks = universalZvcPacks,
                         isLoading = isLoading,
                         isBusy = isBusy,
                         onRefresh = onRefresh,
@@ -492,11 +511,26 @@ internal fun PluginToolboxScreen(
                         onCheckUpdate = onCheckUpdate,
                         onConfirmMirrorChecksum = onConfirmMirrorChecksum,
                         onInstallRemoteUpdate = onInstallRemoteUpdate,
-                        onRequestRollback = { showRollbackConfirm = true },
+                        onRequestManualFirmwareChannel = onRequestManualFirmwareChannel,
+                        onRequestRollback = {
+                            val backupNamesLower = backupMeta?.fileNames.orEmpty().map { it.lowercase() }.toSet()
+                            val willDropOptional = backupMeta != null && snapshot.modFiles.any {
+                                A7cPluginProtocol.isExperimentalMod(it.name) && it.name.lowercase() !in backupNamesLower
+                            }
+                            if (willDropOptional) {
+                                // Go directly to ViewModel's mandatory optional-mod safety dialog (avoid double modal)
+                                onRollbackMods()
+                            } else {
+                                showRollbackConfirm = true
+                            }
+                        },
                         onLaunchModImport = { modPickerLauncher.launch(arrayOf("*/*")) },
                         onRequestDeleteMod = { name ->
                             if (A7cPluginProtocol.isProtectedCoreMod(name)) {
                                 onShowMessage(context.getString(R.string.plugin_core_protected_msg, name))
+                            } else if (A7cPluginProtocol.isExperimentalMod(name)) {
+                                // Go directly to ViewModel's mandatory optional-mod safety dialog (avoid double modal)
+                                onDeleteMod(name)
                             } else {
                                 pendingDelete = PendingDeletePluginFile(
                                     fileName = name,
@@ -695,6 +729,22 @@ internal fun PluginToolboxScreen(
                         }
                     }
 
+                    if (plan.baseUpgradeReminderText.isNotBlank()) {
+                        val cardPickColors = LocalCardPickColors.current
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = cardPickColors.amber.container,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = plan.baseUpgradeReminderText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cardPickColors.amber.onContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
                     if (plan.optionalSoftSkinOnCard) {
                         val cardPickColors = LocalCardPickColors.current
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -852,6 +902,141 @@ internal fun PluginToolboxScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showRollbackConfirm = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            }
+        )
+    }
+
+    // First-time / card-swap / detection-change / manual firmware channel confirmation dialog
+    pendingFirmwareConfirm?.let { req ->
+        val cardPickColors = LocalCardPickColors.current
+        val channel = req.candidateChannel
+        val repoLabel = "${channel.repoOwner}/${channel.repoName}"
+        val hintPart = req.detectedReleaseHint?.let {
+            if (com.cardpick.app.data.AppStrings.isZh()) "（$it）" else " ($it)"
+        }.orEmpty()
+        AlertDialog(
+            onDismissRequest = onDismissFirmwareConfirm,
+            icon = {
+                Icon(
+                    imageVector = if (req.isManualSelection || req.isDetectionChanged) {
+                        Icons.Rounded.WarningAmber
+                    } else {
+                        Icons.Rounded.VerifiedUser
+                    },
+                    contentDescription = null,
+                    tint = if (req.isManualSelection || req.isDetectionChanged) {
+                        cardPickColors.amber.accent
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                )
+            },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.plugin_fw_confirm_title, channel.shortLabel))
+                    if (req.isDetectionChanged) {
+                        Surface(
+                            shape = CircleShape,
+                            color = cardPickColors.amber.container,
+                            contentColor = cardPickColors.amber.onContainer
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_fw_confirm_changed_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (req.isManualSelection) {
+                            stringResource(
+                                R.string.plugin_fw_confirm_body_manual,
+                                channel.shortLabel,
+                                channel.firmwareVersionText,
+                                repoLabel
+                            )
+                        } else {
+                            stringResource(
+                                R.string.plugin_fw_confirm_body_auto,
+                                channel.shortLabel,
+                                hintPart,
+                                channel.firmwareVersionText,
+                                repoLabel
+                            )
+                        },
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (channel == A7cFirmwareChannel.FW_203) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(A7cFirmwareDetector.FW203_INSTALL_GUIDE_URL))
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_fw_pc_guide_btn),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { onConfirmFirmwareChannel(channel) }) {
+                    Text(stringResource(R.string.plugin_fw_confirm_btn, channel.shortLabel))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissFirmwareConfirm) {
+                    Text(stringResource(R.string.plugin_fw_view_only_btn))
+                }
+            }
+        )
+    }
+
+    // Mandatory safety confirmation before deleting or rolling back SoftSkin / OpenGate / NativeT (FW 2.00 & FW 2.03)
+    pendingOptionalSafetyAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = onDismissOptionalSafetyAction,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text(action.title) },
+            text = {
+                Text(
+                    text = action.body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmOptionalSafetyAction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text(stringResource(R.string.plugin_optional_safety_confirm_btn))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissOptionalSafetyAction) {
                     Text(stringResource(R.string.common_cancel))
                 }
             }
@@ -1719,6 +1904,9 @@ private fun StandardCardWithStorageView(
 private fun PluginCardManagementContent(
     topPadding: Dp,
     snapshot: A7cPluginCardSnapshot,
+    firmwareDetection: A7cFirmwareDetectionResult?,
+    confirmedChannel: A7cFirmwareChannel?,
+    universalZvcPacks: List<A7cOnlineZvcPack>,
     isLoading: Boolean,
     isBusy: Boolean,
     onRefresh: () -> Unit,
@@ -1742,6 +1930,7 @@ private fun PluginCardManagementContent(
     onCheckUpdate: () -> Unit,
     onConfirmMirrorChecksum: () -> Unit,
     onInstallRemoteUpdate: (Set<String>) -> Unit,
+    onRequestManualFirmwareChannel: (A7cFirmwareChannel) -> Unit,
     onRequestRollback: () -> Unit,
     onLaunchModImport: () -> Unit,
     onRequestDeleteMod: (String) -> Unit,
@@ -2070,9 +2259,12 @@ private fun PluginCardManagementContent(
                 item(key = "assets_online_zvc_section") {
                     OnlineZvcPacksSection(
                         remoteRelease = remoteRelease,
+                        universalZvcPacks = universalZvcPacks,
                         installedZvcFiles = snapshot.zvcFiles,
                         isChecksumMirrorConfirmed = isChecksumMirrorConfirmed,
                         isCheckingUpdate = isCheckingUpdate,
+                        updateError = updateError,
+                        isHardBlocked = firmwareDetection?.isHardBlocked == true,
                         isBusy = isBusy,
                         onCheckUpdate = onCheckUpdate,
                         onConfirmMirrorChecksum = onConfirmMirrorChecksum,
@@ -2083,7 +2275,21 @@ private fun PluginCardManagementContent(
             }
         } else {
             // === Tab 2: Plugin Modules (.mod) ===
+            // Firmware channel status / conflict diagnostic banner
+            if (firmwareDetection != null) {
+                item(key = "mods_firmware_banner") {
+                    FirmwareDetectionBanner(
+                        detection = firmwareDetection,
+                        confirmedChannel = confirmedChannel,
+                        isBusy = isBusy,
+                        onRequestManualChannel = onRequestManualFirmwareChannel
+                    )
+                }
+            }
+
             item(key = "mods_toolbar") {
+                val isHardBlocked = firmwareDetection?.isHardBlocked == true
+                val isChannelUnconfirmed = firmwareDetection != null && confirmedChannel == null && !isHardBlocked
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -2094,8 +2300,16 @@ private fun PluginCardManagementContent(
                     ) {
                         FilledTonalButton(
                             onClick = onCheckUpdate,
-                            enabled = !isBusy && !isCheckingUpdate,
+                            enabled = !isBusy && !isCheckingUpdate && !isHardBlocked,
                             shape = CircleShape,
+                            colors = if (isChannelUnconfirmed) {
+                                ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                ButtonDefaults.filledTonalButtonColors()
+                            },
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -2126,7 +2340,7 @@ private fun PluginCardManagementContent(
                         }
                         OutlinedButton(
                             onClick = onLaunchModImport,
-                            enabled = !isBusy,
+                            enabled = !isBusy && !isHardBlocked,
                             shape = CircleShape,
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             modifier = Modifier
@@ -2259,8 +2473,10 @@ private fun PluginCardManagementContent(
                             !cardMatch.sha256.equals(optEntry.sha256, ignoreCase = true)
                     }
                     val isAlreadyLatest = modComparison?.isUpToDate == true && !hasPendingOptionalInstall
+                    val isBaseGateBlocked = remoteRelease.writeGate == A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED
                     val showEnPackBadge = remoteRelease.preferEnglishPackage &&
                         remoteRelease.coreModsAsset.name.lowercase().contains("-en")
+                    val showZhVerifiedBadge = remoteRelease.isChineseOnlyVerified
                     val checksumShortSource = remoteRelease.checksumSourceLabel
                         .removePrefix("国内加速 (")
                         .removePrefix("Mirror (")
@@ -2307,6 +2523,20 @@ private fun PluginCardManagementContent(
                                     ) {
                                         Text(
                                             text = stringResource(R.string.plugin_pkg_lang_en_badge),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                if (showZhVerifiedBadge) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.plugin_pkg_lang_zh_verified_badge),
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Medium,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
@@ -2391,6 +2621,42 @@ private fun PluginCardManagementContent(
                                         }
                                     }
                                 }
+                            } else if (isBaseGateBlocked) {
+                                val ctx = LocalContext.current
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = remoteRelease.writeGateReason,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        if (remoteRelease.releaseWebUrl.isNotBlank()) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    runCatching {
+                                                        ctx.startActivity(
+                                                            Intent(Intent.ACTION_VIEW, Uri.parse(remoteRelease.releaseWebUrl))
+                                                        )
+                                                    }
+                                                },
+                                                shape = CircleShape,
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = stringResource(R.string.plugin_fw_release_notes_btn),
+                                                    style = MaterialTheme.typography.labelMedium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 modComparison?.let { comp ->
                                     val diffSummary = if (comp.isUpToDate) {
@@ -2414,7 +2680,9 @@ private fun PluginCardManagementContent(
                                     )
                                 }
 
-                                if (remoteRelease.optionalModEntries.isNotEmpty()) {
+                                if (remoteRelease.optionalModEntries.isNotEmpty() &&
+                                    remoteRelease.firmwareChannel != A7cFirmwareChannel.FW_203
+                                ) {
                                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
                                             text = stringResource(R.string.plugin_optional_mods_section),
@@ -2605,12 +2873,25 @@ private fun PluginCardManagementContent(
                                     }
                                 }
 
-                                // Inline Notice-First Experimental / Advanced Mods (only uninstalled or updatable)
+                                // Inline Notice-First Experimental / Optional Mods (channel-aware: FW 2.03 hides NativeT)
                                 val preferEnglish = !com.cardpick.app.data.AppStrings.isZh()
-                                val pendingExperimentalItems = A7cPluginUpdateParser.KNOWN_EXPERIMENTAL_MODS.mapNotNull { spec ->
-                                    val cachedNotice = experimentalModNotices[spec.id]?.takeIf { it.preferEnglish == preferEnglish }
-                                    val effectiveNotice = cachedNotice
-                                        ?: A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+                                val activeChannel = remoteRelease.firmwareChannel
+                                val pendingExperimentalItems = A7cPluginUpdateParser.knownExperimentalModsFor(activeChannel).mapNotNull { spec ->
+                                    val cachedNotice = experimentalModNotices[spec.id]?.takeIf {
+                                        it.preferEnglish == preferEnglish && it.firmwareChannel == activeChannel
+                                    }
+                                    val effectiveNotice = cachedNotice ?: if (activeChannel == A7cFirmwareChannel.FW_203) {
+                                        val optEntry = remoteRelease.optionalModEntries.firstOrNull {
+                                            it.fileName.equals(spec.fileName, ignoreCase = true)
+                                        }
+                                        A7cPluginUpdateParser.buildFw203OptionalNotice(
+                                            spec = spec,
+                                            preferEnglish = preferEnglish,
+                                            optionalEntry = optEntry
+                                        )
+                                    } else {
+                                        A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+                                    }
                                     val cardMatch = snapshot.modFiles.firstOrNull {
                                         it.name.equals(spec.fileName, ignoreCase = true)
                                     }
@@ -2786,6 +3067,311 @@ private fun PluginCardManagementContent(
                             }
                         }
                     }
+                }
+            }
+
+            // Dual-repo non-commercial attribution & PC base-loader install boundary footer
+            item(key = "mods_attribution_footer") {
+                val ctx = LocalContext.current
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.plugin_attribution_footer),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (confirmedChannel == A7cFirmwareChannel.FW_203 ||
+                        firmwareDetection?.status == A7cFirmwareDetectionStatus.LEGACY_V0X_NEEDS_PC
+                    ) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    ctx.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(A7cFirmwareDetector.FW203_INSTALL_GUIDE_URL))
+                                    )
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_fw_pc_guide_btn),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FirmwareDetectionBanner(
+    detection: A7cFirmwareDetectionResult,
+    confirmedChannel: A7cFirmwareChannel?,
+    isBusy: Boolean,
+    onRequestManualChannel: (A7cFirmwareChannel) -> Unit
+) {
+    val ctx = LocalContext.current
+    val cardPickColors = LocalCardPickColors.current
+    when {
+        detection.status == A7cFirmwareDetectionStatus.MIXED_CONFLICT ||
+            detection.status == A7cFirmwareDetectionStatus.LEGACY_V0X_NEEDS_PC -> {
+            val isMixed = detection.status == A7cFirmwareDetectionStatus.MIXED_CONFLICT
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (isMixed) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    cardPickColors.amber.container
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val fg = if (isMixed) MaterialTheme.colorScheme.onErrorContainer else cardPickColors.amber.onContainer
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isMixed) R.string.plugin_fw_banner_mixed_title
+                                else R.string.plugin_fw_banner_legacy_title
+                            ),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = fg
+                        )
+                    }
+                    Text(
+                        text = stringResource(
+                            if (isMixed) R.string.plugin_fw_banner_mixed_desc
+                            else R.string.plugin_fw_banner_legacy_desc
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = fg
+                    )
+                    if (detection.fileMatches.isNotEmpty()) {
+                        val fw200Count = detection.fileMatches.count { it.classification == A7cModFingerprintClass.FW_200 }
+                        val fw203Count = detection.fileMatches.count {
+                            it.classification == A7cModFingerprintClass.FW_203_V1X ||
+                                it.classification == A7cModFingerprintClass.FW_203_LEGACY_V0X
+                        }
+                        val hasCrossFwMix = fw200Count > 0 && fw203Count > 0
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            detection.fileMatches.forEach { m ->
+                                val classLabel = stringResource(
+                                    when (m.classification) {
+                                        A7cModFingerprintClass.FW_200 -> R.string.plugin_fw_class_200
+                                        A7cModFingerprintClass.FW_203_V1X -> R.string.plugin_fw_class_203
+                                        A7cModFingerprintClass.FW_203_LEGACY_V0X -> R.string.plugin_fw_class_legacy
+                                        A7cModFingerprintClass.FORBIDDEN_OPENGATE_CHECK -> R.string.plugin_fw_class_forbidden
+                                        A7cModFingerprintClass.UNKNOWN -> R.string.plugin_fw_class_unknown
+                                    }
+                                )
+                                val isConflictHighlight = isMixed && when (m.classification) {
+                                    A7cModFingerprintClass.FORBIDDEN_OPENGATE_CHECK -> true
+                                    A7cModFingerprintClass.FW_200 -> hasCrossFwMix && fw200Count <= fw203Count
+                                    A7cModFingerprintClass.FW_203_V1X,
+                                    A7cModFingerprintClass.FW_203_LEGACY_V0X -> hasCrossFwMix && fw203Count <= fw200Count
+                                    A7cModFingerprintClass.UNKNOWN -> false
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = m.fileName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isConflictHighlight) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isConflictHighlight) fg else fg.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    if (isConflictHighlight) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ) {
+                                            Text(
+                                                text = classLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Text(
+                                            text = classLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = fg.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                ctx.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(A7cFirmwareDetector.FW203_INSTALL_GUIDE_URL))
+                                )
+                            }
+                        },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.plugin_fw_pc_guide_btn),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        }
+
+        detection.status == A7cFirmwareDetectionStatus.UNKNOWN_OR_EMPTY && confirmedChannel == null -> {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.plugin_fw_banner_unknown_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = stringResource(R.string.plugin_fw_banner_unknown_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val selectColors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        FilledTonalButton(
+                            onClick = { onRequestManualChannel(A7cFirmwareChannel.FW_200) },
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            colors = selectColors,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_fw_select_200_btn),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = { onRequestManualChannel(A7cFirmwareChannel.FW_203) },
+                            enabled = !isBusy,
+                            shape = CircleShape,
+                            colors = selectColors,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.plugin_fw_select_203_btn),
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        confirmedChannel != null -> {
+            Surface(
+                shape = CircleShape,
+                color = cardPickColors.emerald.container,
+                contentColor = cardPickColors.emerald.onContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VerifiedUser,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        val hint = detection.detectedReleaseHint?.let { " · $it" }.orEmpty()
+                        Text(
+                            text = stringResource(R.string.plugin_fw_badge_confirmed, "${confirmedChannel.shortLabel}$hint"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
+        detection.recommendedChannel != null -> {
+            val rec = detection.recommendedChannel
+            Surface(
+                shape = CircleShape,
+                color = cardPickColors.amber.container,
+                contentColor = cardPickColors.amber.onContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(CircleShape)
+                    .clickable(enabled = !isBusy) { onRequestManualChannel(rec) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.plugin_fw_badge_unconfirmed, rec.shortLabel),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -3078,9 +3664,12 @@ private fun PluginStatusSummaryCard(
 @Composable
 private fun OnlineZvcPacksSection(
     remoteRelease: A7cRemoteRelease?,
+    universalZvcPacks: List<A7cOnlineZvcPack> = emptyList(),
     installedZvcFiles: List<PluginFileEntry>,
     isChecksumMirrorConfirmed: Boolean,
     isCheckingUpdate: Boolean,
+    updateError: String? = null,
+    isHardBlocked: Boolean = false,
     isBusy: Boolean,
     onCheckUpdate: () -> Unit,
     onConfirmMirrorChecksum: () -> Unit,
@@ -3088,6 +3677,8 @@ private fun OnlineZvcPacksSection(
     onUninstallPack: (List<String>) -> Unit
 ) {
     val cardPickColors = LocalCardPickColors.current
+    val isFw203UniversalMode = remoteRelease?.firmwareChannel == A7cFirmwareChannel.FW_203 &&
+        universalZvcPacks.isNotEmpty()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
@@ -3096,22 +3687,64 @@ private fun OnlineZvcPacksSection(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = stringResource(R.string.plugin_online_packs_title),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            TextButton(
-                onClick = onCheckUpdate,
-                enabled = !isBusy && !isCheckingUpdate,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
-                    text = stringResource(
-                        if (remoteRelease == null) R.string.plugin_online_fetch_btn else R.string.common_refresh
-                    ),
-                    style = MaterialTheme.typography.labelMedium
+                    text = stringResource(R.string.plugin_online_packs_title),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (isFw203UniversalMode) {
+                    Surface(
+                        shape = CircleShape,
+                        color = cardPickColors.emerald.container,
+                        contentColor = cardPickColors.emerald.onContainer
+                    ) {
+                        Text(
+                            text = stringResource(R.string.plugin_zvc_universal_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            TextButton(
+                onClick = onCheckUpdate,
+                enabled = !isBusy && !isCheckingUpdate && !isHardBlocked,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                if (isCheckingUpdate) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier.size(14.dp)
+                    )
+                } else {
+                    Text(
+                        text = stringResource(
+                            if (remoteRelease == null) R.string.plugin_online_fetch_btn else R.string.common_refresh
+                        ),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+
+        if (updateError != null && remoteRelease == null) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = updateError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                 )
             }
         }
@@ -3153,7 +3786,13 @@ private fun OnlineZvcPacksSection(
                     }
                 }
             } else {
-                val packs = remember(release) { release.buildOnlineZvcPacks() }
+                val packs = remember(release, universalZvcPacks) {
+                    if (release.firmwareChannel == A7cFirmwareChannel.FW_203 && universalZvcPacks.isNotEmpty()) {
+                        universalZvcPacks
+                    } else {
+                        release.buildOnlineZvcPacks()
+                    }
+                }
                 if (packs.isEmpty()) {
                     Text(
                         text = stringResource(R.string.plugin_online_none, release.tagName),

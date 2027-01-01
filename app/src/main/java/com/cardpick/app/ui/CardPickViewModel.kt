@@ -10,6 +10,10 @@ import com.cardpick.app.data.A7cAssetLibraryStore
 import com.cardpick.app.data.A7cAssetLibraryWriter
 import com.cardpick.app.data.AssetLibraryWriteResult
 import com.cardpick.app.data.AppStrings
+import com.cardpick.app.data.A7cFirmwareChannel
+import com.cardpick.app.data.A7cFirmwareDetectionResult
+import com.cardpick.app.data.A7cFirmwareDetectionStatus
+import com.cardpick.app.data.A7cFirmwareDetector
 import com.cardpick.app.data.A7cLookLogParser
 import com.cardpick.app.data.A7cLookLogSnapshot
 import com.cardpick.app.data.A7cLookLogStore
@@ -25,6 +29,7 @@ import com.cardpick.app.data.A7cPluginUpdateParser
 import com.cardpick.app.data.A7cExperimentalModNotice
 import com.cardpick.app.data.A7cExperimentalModSpec
 import com.cardpick.app.data.A7cPluginUpdater
+import com.cardpick.app.data.A7cReleaseWriteGate
 import com.cardpick.app.data.A7cRemoteRelease
 import com.cardpick.app.data.ApkVerifyStatus
 import com.cardpick.app.data.AppApkDownloadResult
@@ -140,7 +145,30 @@ data class PendingPluginUpdatePlan(
     val modulesToUpdate: List<String>,
     val obsoleteExtraMods: List<String>,
     val optionalSoftSkinOnCard: Boolean,
-    val willBackupCurrentCount: Int
+    val willBackupCurrentCount: Int,
+    val firmwareChannel: A7cFirmwareChannel = A7cFirmwareChannel.FW_200,
+    val baseUpgradeReminderText: String = ""
+)
+
+data class A7cFirmwareConfirmationRequest(
+    val candidateChannel: A7cFirmwareChannel,
+    val detectedReleaseHint: String? = null,
+    val isManualSelection: Boolean = false,
+    val isDetectionChanged: Boolean = false
+)
+
+enum class OptionalSafetyActionKind {
+    DELETE_MOD,
+    ROLLBACK_MODS
+}
+
+data class PendingOptionalModSafetyAction(
+    val kind: OptionalSafetyActionKind,
+    val channel: A7cFirmwareChannel,
+    val affectedModNames: List<String>,
+    val targetDeleteModName: String? = null,
+    val title: String,
+    val body: String
 )
 
 sealed interface OtgHealthUiState {
@@ -286,6 +314,11 @@ data class CardPickUiState(
     val otgHealthState: OtgHealthUiState = OtgHealthUiState.Idle,
     val lastOtgHealthRecord: OtgHealthRecord? = null,
     val pluginSnapshot: A7cPluginCardSnapshot = A7cPluginCardSnapshot.NoCard,
+    val pluginFirmwareDetection: A7cFirmwareDetectionResult? = null,
+    val pluginConfirmedChannel: A7cFirmwareChannel? = null,
+    val pluginPendingFirmwareConfirm: A7cFirmwareConfirmationRequest? = null,
+    val pluginPendingOptionalSafetyAction: PendingOptionalModSafetyAction? = null,
+    val pluginUniversalZvcPacks: List<A7cOnlineZvcPack> = emptyList(),
     val isLoadingPluginCard: Boolean = false,
     val isPluginBusy: Boolean = false,
     val pluginBusyLabel: String = "",
@@ -3420,19 +3453,84 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     folderName = state.folderName
                 )
                 if (pluginRefreshGeneration != myGen) return@launch
+                val detection = A7cFirmwareDetector.detect(snapshot.modFiles)
                 val volLabel = snapshot.volumeLabel
                 val volId = snapshot.volumeId
-                val localTag = if (volLabel.isNotBlank()) {
-                    withContext(Dispatchers.IO) { pluginBackupStore.getLastInstalledTag(volLabel, volumeId = volId) }
+                val savedConfirm = if (volLabel.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.getCardChannelConfirmation(volLabel, volumeId = volId)
+                    }
                 } else null
-                val backupMeta = if (volLabel.isNotBlank()) {
-                    withContext(Dispatchers.IO) { pluginBackupStore.loadBackupMeta(volLabel, volumeId = volId) }
+
+                val confirmedChannel: A7cFirmwareChannel?
+                val pendingConfirm: A7cFirmwareConfirmationRequest?
+                when (detection.status) {
+                    A7cFirmwareDetectionStatus.MATCHED_FW_200,
+                    A7cFirmwareDetectionStatus.MATCHED_FW_203 -> {
+                        val rec = detection.recommendedChannel!!
+                        if (savedConfirm != null &&
+                            savedConfirm.channel == rec &&
+                            savedConfirm.signatureHash == detection.signatureHash
+                        ) {
+                            confirmedChannel = rec
+                            pendingConfirm = null
+                        } else {
+                            confirmedChannel = null
+                            pendingConfirm = A7cFirmwareConfirmationRequest(
+                                candidateChannel = rec,
+                                detectedReleaseHint = detection.detectedReleaseHint,
+                                isManualSelection = false,
+                                isDetectionChanged = savedConfirm != null && savedConfirm.channel != rec
+                            )
+                        }
+                    }
+                    A7cFirmwareDetectionStatus.MIXED_CONFLICT,
+                    A7cFirmwareDetectionStatus.LEGACY_V0X_NEEDS_PC -> {
+                        confirmedChannel = null
+                        pendingConfirm = null
+                    }
+                    A7cFirmwareDetectionStatus.UNKNOWN_OR_EMPTY -> {
+                        if (savedConfirm != null && savedConfirm.signatureHash == detection.signatureHash) {
+                            confirmedChannel = savedConfirm.channel
+                            pendingConfirm = null
+                        } else {
+                            confirmedChannel = null
+                            pendingConfirm = null
+                        }
+                    }
+                }
+
+                val activeChannel = confirmedChannel
+                val localTag = if (volLabel.isNotBlank() && activeChannel != null) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.getLastInstalledTag(
+                            volLabel,
+                            volumeId = volId,
+                            firmwareChannel = activeChannel
+                        )
+                    }
+                } else null
+                val backupMeta = if (volLabel.isNotBlank() && activeChannel != null && !detection.isHardBlocked) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.loadBackupMeta(
+                            volLabel,
+                            volumeId = volId,
+                            firmwareChannel = activeChannel
+                        )
+                    }
                 } else null
                 if (pluginRefreshGeneration != myGen) return@launch
                 _uiState.update { current ->
-                    val comp = recomputePluginComparison(snapshot, current.remotePluginRelease)
+                    val matchingRelease = current.remotePluginRelease?.takeIf {
+                        activeChannel != null && it.firmwareChannel == activeChannel
+                    }
+                    val comp = recomputePluginComparison(snapshot, matchingRelease)
                     current.copy(
                         pluginSnapshot = snapshot,
+                        pluginFirmwareDetection = detection,
+                        pluginConfirmedChannel = confirmedChannel,
+                        pluginPendingFirmwareConfirm = pendingConfirm,
+                        remotePluginRelease = matchingRelease,
                         pluginLocalRecordedTag = localTag,
                         pluginBackupMeta = backupMeta,
                         pluginModComparison = comp,
@@ -3514,7 +3612,108 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun requestManualFirmwareChannelSelection(channel: A7cFirmwareChannel) {
+        val state = _uiState.value
+        val detection = state.pluginFirmwareDetection ?: return
+        if (detection.isHardBlocked) return
+        _uiState.update {
+            it.copy(
+                pluginPendingFirmwareConfirm = A7cFirmwareConfirmationRequest(
+                    candidateChannel = channel,
+                    detectedReleaseHint = detection.detectedReleaseHint,
+                    isManualSelection = true,
+                    isDetectionChanged = state.pluginConfirmedChannel != null && state.pluginConfirmedChannel != channel
+                )
+            )
+        }
+    }
+
+    fun dismissFirmwareChannelConfirm() {
+        _uiState.update { it.copy(pluginPendingFirmwareConfirm = null) }
+    }
+
+    fun confirmFirmwareChannel(channel: A7cFirmwareChannel) {
+        val state = _uiState.value
+        val snap = state.pluginSnapshot
+        val detection = state.pluginFirmwareDetection
+        if (detection?.isHardBlocked == true) {
+            _uiState.update { it.copy(pluginPendingFirmwareConfirm = null) }
+            return
+        }
+        viewModelScope.launch {
+            val volLabel = snap.volumeLabel
+            val volId = snap.volumeId
+            val sig = detection?.signatureHash.orEmpty()
+            if (volLabel.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    pluginBackupStore.saveCardChannelConfirmation(
+                        volumeLabel = volLabel,
+                        volumeId = volId,
+                        channel = channel,
+                        signatureHash = sig
+                    )
+                }
+            }
+            val localTag = if (volLabel.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    pluginBackupStore.getLastInstalledTag(volLabel, volumeId = volId, firmwareChannel = channel)
+                }
+            } else null
+            val backupMeta = if (volLabel.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    pluginBackupStore.loadBackupMeta(volLabel, volumeId = volId, firmwareChannel = channel)
+                }
+            } else null
+            _uiState.update { current ->
+                val matchingRelease = current.remotePluginRelease?.takeIf { it.firmwareChannel == channel }
+                current.copy(
+                    pluginConfirmedChannel = channel,
+                    pluginPendingFirmwareConfirm = null,
+                    remotePluginRelease = matchingRelease,
+                    pluginLocalRecordedTag = localTag,
+                    pluginBackupMeta = backupMeta,
+                    pluginModComparison = recomputePluginComparison(current.pluginSnapshot, matchingRelease),
+                    pluginUpdateError = null,
+                    message = AppStrings.get(
+                        R.string.plugin_fw_confirmed_msg,
+                        "已确认当前存储卡固件通道：%1\$s",
+                        channel.shortLabel
+                    )
+                )
+            }
+        }
+    }
+
     fun deletePluginMod(fileName: String) {
+        val state = _uiState.value
+        if (state.isBusy) return
+        if (A7cPluginProtocol.isExperimentalMod(fileName)) {
+            val channel = state.pluginConfirmedChannel
+                ?: state.pluginFirmwareDetection?.recommendedChannel
+                ?: A7cFirmwareChannel.FW_200
+            val (title, body) = A7cPluginUpdateParser.buildOptionalModRemovalWarning(
+                affectedModNames = listOf(fileName),
+                channel = channel,
+                isRollback = false
+            )
+            _uiState.update {
+                it.copy(
+                    pluginPendingOptionalSafetyAction = PendingOptionalModSafetyAction(
+                        kind = OptionalSafetyActionKind.DELETE_MOD,
+                        channel = channel,
+                        affectedModNames = listOf(fileName),
+                        targetDeleteModName = fileName,
+                        title = title,
+                        body = body
+                    )
+                )
+            }
+            return
+        }
+        executeDeletePluginMod(fileName)
+    }
+
+    private fun executeDeletePluginMod(fileName: String) {
         val state = _uiState.value
         if (state.isBusy) return
         runPluginWriteOperation(AppStrings.get(R.string.plugin_busy_delete_file, "正在删除 $fileName…", fileName)) {
@@ -3526,6 +3725,23 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 folderName = state.folderName,
                 writeMode = UsbDirectWriteMode.ALL_VERIFIED
             )
+        }
+    }
+
+    fun dismissPendingOptionalSafetyAction() {
+        _uiState.update { it.copy(pluginPendingOptionalSafetyAction = null) }
+    }
+
+    fun confirmPendingOptionalSafetyAction() {
+        val action = _uiState.value.pluginPendingOptionalSafetyAction ?: return
+        _uiState.update { it.copy(pluginPendingOptionalSafetyAction = null) }
+        when (action.kind) {
+            OptionalSafetyActionKind.DELETE_MOD -> {
+                action.targetDeleteModName?.let { executeDeletePluginMod(it) }
+            }
+            OptionalSafetyActionKind.ROLLBACK_MODS -> {
+                executeRollbackA7cModsFromBackup(action.channel)
+            }
         }
     }
 
@@ -3713,6 +3929,39 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun checkA7cPluginUpdate() {
         val state = _uiState.value
         if (state.isCheckingPluginUpdate || state.isPluginBusy) return
+        val detection = state.pluginFirmwareDetection
+        if (detection?.isHardBlocked == true) {
+            showMessage(
+                AppStrings.get(
+                    R.string.plugin_fw_blocked_toast,
+                    "检测到卡内插件存在版本冲突或旧版底座，已暂停在线更新"
+                )
+            )
+            return
+        }
+        val channel = state.pluginConfirmedChannel
+        if (channel == null) {
+            val rec = detection?.recommendedChannel
+            if (rec != null) {
+                _uiState.update {
+                    it.copy(
+                        pluginPendingFirmwareConfirm = A7cFirmwareConfirmationRequest(
+                            candidateChannel = rec,
+                            detectedReleaseHint = detection.detectedReleaseHint,
+                            isManualSelection = false
+                        )
+                    )
+                }
+            } else {
+                showMessage(
+                    AppStrings.get(
+                        R.string.plugin_fw_select_first_toast,
+                        "请先核对机身固件并确认当前存储卡固件通道（FW 2.00 / FW 2.03）"
+                    )
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -3723,7 +3972,8 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             }
             val res = A7cPluginUpdater.fetchLatestRelease(
                 customMirrorPrefix = state.settings.githubMirrorPrefix,
-                preferEnglish = !AppStrings.isZh()
+                preferEnglish = !AppStrings.isZh(),
+                channel = channel
             )
             val baseRelease = res.getOrElse { err ->
                 _uiState.update {
@@ -3754,24 +4004,49 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 return@launch
             }
 
-            // Official GitHub checksum verified -> automatically preload & cache ~263KB sd-boot.zip for instant SHA-256 diff
-            val preloaded = A7cPluginUpdater.preloadAndVerifySdBootPackage(
-                release = baseRelease,
-                customMirrorPrefix = state.settings.githubMirrorPrefix
-            ).getOrElse { baseRelease }
+            // Official GitHub checksum verified -> automatically preload & cache core package for instant SHA-256 diff
+            val preloaded = if (baseRelease.writeGate == A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED) {
+                baseRelease
+            } else {
+                A7cPluginUpdater.preloadAndVerifySdBootPackage(
+                    release = baseRelease,
+                    customMirrorPrefix = state.settings.githubMirrorPrefix
+                ).getOrElse { baseRelease }
+            }
 
-            // Best-effort refresh notice-first experimental mod metadata from upstream main/experimental/
+            // Best-effort refresh notice-first optional/experimental mod metadata for this channel
             val expNotices = runCatching {
                 A7cPluginUpdater.fetchAllExperimentalModNotices(
                     customMirrorPrefix = state.settings.githubMirrorPrefix,
                     preferEnglish = !AppStrings.isZh(),
-                    forceRefresh = false
+                    forceRefresh = false,
+                    channel = channel,
+                    remoteRelease = preloaded
                 )
             }.getOrDefault(emptyMap())
+
+            // On FW 2.03, also best-effort load universal ZVC look packs from upstream waisiwei17 repo
+            val universalZvcPacks = if (channel == A7cFirmwareChannel.FW_203) {
+                runCatching {
+                    A7cPluginUpdater.fetchUpstreamZvcPacks(
+                        customMirrorPrefix = state.settings.githubMirrorPrefix
+                    ).getOrNull()?.second.orEmpty()
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
 
             _uiState.update { current ->
                 val comp = recomputePluginComparison(current.pluginSnapshot, preloaded)
                 val statusMsg = when {
+                    preloaded.writeGate == A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED ->
+                        preloaded.writeGateReason.ifBlank {
+                            AppStrings.get(
+                                R.string.plugin_fw203_gate_blocked_short,
+                                "发现 ${preloaded.tagName}，但可能要求电脑升级底座，已暂停写卡",
+                                preloaded.tagName
+                            )
+                        }
                     comp?.isUpToDate == true -> AppStrings.get(R.string.plugin_msg_uptodate, "当前 SD 卡已是最新 ${preloaded.tagName}", preloaded.tagName)
                     comp != null -> AppStrings.get(
                         R.string.plugin_msg_updates_found,
@@ -3787,6 +4062,13 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     pluginChecksumMirrorConfirmed = true,
                     pluginModComparison = comp,
                     experimentalModNotices = if (expNotices.isNotEmpty()) expNotices else current.experimentalModNotices,
+                    pluginUniversalZvcPacks = if (channel == A7cFirmwareChannel.FW_203 && universalZvcPacks.isNotEmpty()) {
+                        universalZvcPacks
+                    } else if (channel == A7cFirmwareChannel.FW_200) {
+                        emptyList()
+                    } else {
+                        current.pluginUniversalZvcPacks
+                    },
                     pluginUpdateError = null,
                     message = statusMsg
                 )
@@ -3811,6 +4093,27 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 customMirrorPrefix = state.settings.githubMirrorPrefix
             )
             preloadedRes.onSuccess { preloaded ->
+                val expNotices = runCatching {
+                    A7cPluginUpdater.fetchAllExperimentalModNotices(
+                        customMirrorPrefix = state.settings.githubMirrorPrefix,
+                        preferEnglish = !AppStrings.isZh(),
+                        forceRefresh = false,
+                        channel = preloaded.firmwareChannel,
+                        remoteRelease = preloaded
+                    )
+                }.getOrDefault(emptyMap())
+
+                val universalZvcPacks = if (preloaded.firmwareChannel == A7cFirmwareChannel.FW_203) {
+                    runCatching {
+                        A7cPluginUpdater.fetchUpstreamZvcPacks(
+                            customMirrorPrefix = state.settings.githubMirrorPrefix,
+                            allowMirrorPreload = true
+                        ).getOrNull()?.second.orEmpty()
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+
                 _uiState.update { current ->
                     val comp = recomputePluginComparison(current.pluginSnapshot, preloaded)
                     val msg = when {
@@ -3831,6 +4134,12 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         remotePluginRelease = preloaded,
                         pluginChecksumMirrorConfirmed = true,
                         pluginModComparison = comp,
+                        experimentalModNotices = if (expNotices.isNotEmpty()) expNotices else current.experimentalModNotices,
+                        pluginUniversalZvcPacks = if (preloaded.firmwareChannel == A7cFirmwareChannel.FW_203 && universalZvcPacks.isNotEmpty()) {
+                            universalZvcPacks
+                        } else {
+                            current.pluginUniversalZvcPacks
+                        },
                         message = msg
                     )
                 }
@@ -3849,6 +4158,16 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val release = state.remotePluginRelease ?: return
         if (state.isBusy) return
+        if (state.pluginFirmwareDetection?.isHardBlocked == true ||
+            state.pluginConfirmedChannel != release.firmwareChannel
+        ) {
+            showMessage(AppStrings.get(R.string.plugin_fw_blocked_toast, "检测到卡内插件存在版本冲突或未确认固件通道，已暂停写入"))
+            return
+        }
+        if (release.writeGate == A7cReleaseWriteGate.BLOCKED_BASE_UPGRADE_REQUIRED) {
+            showMessage(release.writeGateReason.ifBlank { "该版本可能要求电脑升级机身底座，已暂停写卡" })
+            return
+        }
         if (!release.isChecksumFromOfficialGitHub && !state.pluginChecksumMirrorConfirmed) {
             showMessage(AppStrings.get(R.string.plugin_msg_trust_mirror_first, "校验清单来自第三方镜像，请先确认信任该镜像后再更新"))
             return
@@ -3866,17 +4185,22 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             null
         }
 
-        // If obsolete extra .mod files or un-selected SoftSkinMenu.mod exist on card, show summary dialog first
-        if (comp != null && (comp.obsoleteExtraMods.isNotEmpty() || comp.optionalSoftSkinOnCard)) {
+        val needsBaseReminder = release.writeGate == A7cReleaseWriteGate.ALLOWED_WITH_BASE_REMINDER
+        // FW 2.03 core updates ALWAYS preserve existing official optional mods (SoftSkin/OpenGate) without prompting to delete
+        val promptSoftSkinRemoval = release.firmwareChannel != A7cFirmwareChannel.FW_203 &&
+            (comp?.optionalSoftSkinOnCard == true)
+        if (needsBaseReminder || (comp != null && (comp.obsoleteExtraMods.isNotEmpty() || promptSoftSkinRemoval))) {
             _uiState.update {
                 it.copy(
                     pluginPendingUpdatePlan = PendingPluginUpdatePlan(
                         tagName = release.tagName,
                         selectedOptionalModNames = selectedOptionalModNames,
-                        modulesToUpdate = comp.modulesToUpdate.ifEmpty { comp.targetModNames },
-                        obsoleteExtraMods = comp.obsoleteExtraMods,
-                        optionalSoftSkinOnCard = comp.optionalSoftSkinOnCard,
-                        willBackupCurrentCount = state.pluginSnapshot.modFiles.size
+                        modulesToUpdate = comp?.modulesToUpdate?.ifEmpty { comp.targetModNames }.orEmpty(),
+                        obsoleteExtraMods = comp?.obsoleteExtraMods.orEmpty(),
+                        optionalSoftSkinOnCard = promptSoftSkinRemoval,
+                        willBackupCurrentCount = state.pluginSnapshot.modFiles.size,
+                        firmwareChannel = release.firmwareChannel,
+                        baseUpgradeReminderText = if (needsBaseReminder) release.writeGateReason else ""
                     )
                 )
             }
@@ -3895,9 +4219,26 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
 
     fun openExperimentalModNotice(spec: A7cExperimentalModSpec) {
         val state = _uiState.value
+        val channel = state.pluginConfirmedChannel
+            ?: state.pluginFirmwareDetection?.recommendedChannel
+            ?: A7cFirmwareChannel.FW_200
         val preferEnglish = !AppStrings.isZh()
-        val cached = state.experimentalModNotices[spec.id]?.takeIf { it.preferEnglish == preferEnglish }
-        val immediate = cached ?: A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+        val cached = state.experimentalModNotices[spec.id]?.takeIf {
+            it.preferEnglish == preferEnglish && it.firmwareChannel == channel
+        }
+        val immediate = cached ?: if (channel == A7cFirmwareChannel.FW_203) {
+            val optEntry = state.remotePluginRelease
+                ?.takeIf { it.firmwareChannel == A7cFirmwareChannel.FW_203 }
+                ?.optionalModEntries
+                ?.firstOrNull { it.fileName.equals(spec.fileName, ignoreCase = true) }
+            A7cPluginUpdateParser.buildFw203OptionalNotice(
+                spec = spec,
+                preferEnglish = preferEnglish,
+                optionalEntry = optEntry
+            )
+        } else {
+            A7cPluginUpdateParser.buildFallbackExperimentalNotice(spec, preferEnglish)
+        }
         _uiState.update {
             it.copy(
                 activeExperimentalModNotice = immediate,
@@ -3911,7 +4252,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 spec = spec,
                 customMirrorPrefix = state.settings.githubMirrorPrefix,
                 preferEnglish = preferEnglish,
-                forceRefresh = false
+                forceRefresh = false,
+                channel = channel,
+                remoteRelease = state.remotePluginRelease
             )
             _uiState.update { current ->
                 val updatedMap = current.experimentalModNotices + (spec.id to fetched)
@@ -3941,6 +4284,13 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
     fun installExperimentalMod(notice: A7cExperimentalModNotice) {
         val state = _uiState.value
         if (state.isBusy) return
+        if (state.pluginFirmwareDetection?.isHardBlocked == true ||
+            state.pluginConfirmedChannel != notice.firmwareChannel
+        ) {
+            showMessage(AppStrings.get(R.string.plugin_fw_blocked_toast, "请先确认当前存储卡固件通道且无冲突后再安装"))
+            return
+        }
+        val activeChannel = notice.firmwareChannel
         val cardAnchor = captureCardWriteAnchor(state)
         _uiState.update {
             it.copy(
@@ -3956,6 +4306,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                 val downloadRes = A7cPluginUpdater.downloadAndVerifyExperimentalMod(
                     notice = notice,
                     customMirrorPrefix = state.settings.githubMirrorPrefix,
+                    remoteRelease = state.remotePluginRelease,
                     onProgress = { progressMsg ->
                         _uiState.update { it.copy(pluginBusyLabel = progressMsg) }
                     }
@@ -4010,12 +4361,28 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     backupStore = pluginBackupStore,
                     backupVolumeLabel = volLabel,
                     previousInstalledTag = latestState.pluginLocalRecordedTag,
+                    backupFirmwareChannel = activeChannel,
                     writeMode = UsbDirectWriteMode.ALL_VERIFIED
                 )
                 val updatedSnap = writeRes.snapshot ?: latestState.pluginSnapshot
+                val updatedDetection = A7cFirmwareDetector.detect(updatedSnap.modFiles)
+                if (writeRes.success && updatedSnap.volumeLabel.isNotBlank() && !updatedDetection.isHardBlocked) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.saveCardChannelConfirmation(
+                            volumeLabel = updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            channel = activeChannel,
+                            signatureHash = updatedDetection.signatureHash
+                        )
+                    }
+                }
                 val updatedBackup = if (updatedSnap.volumeLabel.isNotBlank()) {
                     withContext(Dispatchers.IO) {
-                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                        pluginBackupStore.loadBackupMeta(
+                            updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            firmwareChannel = activeChannel
+                        )
                     }
                 } else {
                     latestState.pluginBackupMeta
@@ -4042,6 +4409,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         isPluginWritingCard = false,
                         pluginBusyLabel = "",
                         pluginSnapshot = nextSnap,
+                        pluginFirmwareDetection = updatedDetection,
                         pluginBackupMeta = updatedBackup,
                         pluginModComparison = recomputePluginComparison(nextSnap, current.remotePluginRelease),
                         message = msg
@@ -4134,6 +4502,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
                 val volLabel = latestState.pluginSnapshot.volumeLabel
+                val activeChannel = release.firmwareChannel
                 val writeRes = pluginRepo.importModBytesBatch(
                     modFiles = bundle.modFiles,
                     tagLabel = bundle.tagName,
@@ -4145,22 +4514,47 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                     backupStore = pluginBackupStore,
                     backupVolumeLabel = volLabel,
                     previousInstalledTag = latestState.pluginLocalRecordedTag,
+                    backupFirmwareChannel = activeChannel,
                     writeMode = UsbDirectWriteMode.ALL_VERIFIED
                 )
-                if (writeRes.success && volLabel.isNotBlank()) {
-                    pluginBackupStore.recordInstalledTag(volLabel, bundle.tagName, volumeId = latestState.pluginSnapshot.volumeId)
-                }
                 val updatedSnap = writeRes.snapshot ?: latestState.pluginSnapshot
+                val updatedDetection = A7cFirmwareDetector.detect(updatedSnap.modFiles)
+                if (writeRes.success && volLabel.isNotBlank()) {
+                    pluginBackupStore.recordInstalledTag(
+                        volLabel,
+                        bundle.tagName,
+                        volumeId = latestState.pluginSnapshot.volumeId,
+                        firmwareChannel = activeChannel
+                    )
+                    if (!updatedDetection.isHardBlocked) {
+                        withContext(Dispatchers.IO) {
+                            pluginBackupStore.saveCardChannelConfirmation(
+                                volumeLabel = updatedSnap.volumeLabel.ifBlank { volLabel },
+                                volumeId = updatedSnap.volumeId,
+                                channel = activeChannel,
+                                signatureHash = updatedDetection.signatureHash
+                            )
+                        }
+                    }
+                }
                 val refreshedBackup = if (updatedSnap.volumeLabel.isNotBlank()) {
                     withContext(Dispatchers.IO) {
-                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                        pluginBackupStore.loadBackupMeta(
+                            updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            firmwareChannel = activeChannel
+                        )
                     }
                 } else {
                     latestState.pluginBackupMeta
                 }
                 val recordedTag = if (updatedSnap.volumeLabel.isNotBlank()) {
                     withContext(Dispatchers.IO) {
-                        pluginBackupStore.getLastInstalledTag(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                        pluginBackupStore.getLastInstalledTag(
+                            updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            firmwareChannel = activeChannel
+                        )
                     }
                 } else {
                     latestState.pluginLocalRecordedTag
@@ -4172,6 +4566,7 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         isPluginWritingCard = false,
                         pluginBusyLabel = "",
                         pluginSnapshot = updatedSnap,
+                        pluginFirmwareDetection = updatedDetection,
                         pluginBackupMeta = refreshedBackup,
                         pluginLocalRecordedTag = recordedTag,
                         pluginModComparison = recomputePluginComparison(updatedSnap, current.remotePluginRelease),
@@ -4194,9 +4589,54 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
         val state = _uiState.value
         val volLabel = state.pluginSnapshot.volumeLabel
         if (state.isBusy || volLabel.isBlank()) return
+        if (state.pluginFirmwareDetection?.isHardBlocked == true) {
+            showMessage(AppStrings.get(R.string.plugin_fw_blocked_toast, "检测到卡内插件存在版本冲突或旧版底座，已暂停回滚"))
+            return
+        }
+        val activeChannel = state.pluginConfirmedChannel ?: return
+        val backupMeta = state.pluginBackupMeta
+        if (backupMeta == null || backupMeta.firmwareChannel != activeChannel) {
+            showMessage(AppStrings.get(R.string.plugin_err_no_backup, "未找到与当前固件通道匹配的手机端备份"))
+            return
+        }
+        // Check if rollback will drop any currently installed optional/experimental mod (SoftSkin, OpenGate, NativeT)
+        val backupNamesLower = backupMeta.fileNames.map { it.lowercase() }.toSet()
+        val droppedOptionalMods = state.pluginSnapshot.modFiles
+            .map { it.name }
+            .filter { A7cPluginProtocol.isExperimentalMod(it) && it.lowercase() !in backupNamesLower }
+        if (droppedOptionalMods.isNotEmpty()) {
+            val (title, body) = A7cPluginUpdateParser.buildOptionalModRemovalWarning(
+                affectedModNames = droppedOptionalMods,
+                channel = activeChannel,
+                isRollback = true
+            )
+            _uiState.update {
+                it.copy(
+                    pluginPendingOptionalSafetyAction = PendingOptionalModSafetyAction(
+                        kind = OptionalSafetyActionKind.ROLLBACK_MODS,
+                        channel = activeChannel,
+                        affectedModNames = droppedOptionalMods,
+                        title = title,
+                        body = body
+                    )
+                )
+            }
+            return
+        }
+        executeRollbackA7cModsFromBackup(activeChannel)
+    }
+
+    private fun executeRollbackA7cModsFromBackup(activeChannel: A7cFirmwareChannel) {
+        val state = _uiState.value
+        val volLabel = state.pluginSnapshot.volumeLabel
+        if (state.isBusy || volLabel.isBlank()) return
         viewModelScope.launch {
             val backupFiles = withContext(Dispatchers.IO) {
-                pluginBackupStore.loadBackupFiles(volLabel, volumeId = state.pluginSnapshot.volumeId)
+                pluginBackupStore.loadBackupFiles(
+                    volLabel,
+                    volumeId = state.pluginSnapshot.volumeId,
+                    firmwareChannel = activeChannel
+                )
             }
             if (backupFiles.isEmpty()) {
                 showMessage(AppStrings.get(R.string.plugin_err_no_backup, "未找到可回滚的手机端备份"))
@@ -4326,9 +4766,25 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
             try {
                 val result = action()
                 val updatedSnap = result.snapshot ?: _uiState.value.pluginSnapshot
-                val refreshedBackupMeta = if (updatedSnap.volumeLabel.isNotBlank()) {
+                val updatedDetection = A7cFirmwareDetector.detect(updatedSnap.modFiles)
+                val activeChannel = _uiState.value.pluginConfirmedChannel
+                if (result.success && activeChannel != null && !updatedDetection.isHardBlocked && updatedSnap.volumeLabel.isNotBlank()) {
                     withContext(Dispatchers.IO) {
-                        pluginBackupStore.loadBackupMeta(updatedSnap.volumeLabel, volumeId = updatedSnap.volumeId)
+                        pluginBackupStore.saveCardChannelConfirmation(
+                            volumeLabel = updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            channel = activeChannel,
+                            signatureHash = updatedDetection.signatureHash
+                        )
+                    }
+                }
+                val refreshedBackupMeta = if (updatedSnap.volumeLabel.isNotBlank() && activeChannel != null && !updatedDetection.isHardBlocked) {
+                    withContext(Dispatchers.IO) {
+                        pluginBackupStore.loadBackupMeta(
+                            updatedSnap.volumeLabel,
+                            volumeId = updatedSnap.volumeId,
+                            firmwareChannel = activeChannel
+                        )
                     }
                 } else {
                     null
@@ -4340,7 +4796,9 @@ class CardPickViewModel(application: Application) : AndroidViewModel(application
                         isPluginWritingCard = false,
                         pluginBusyLabel = "",
                         pluginSnapshot = snap,
-                        pluginBackupMeta = refreshedBackupMeta ?: current.pluginBackupMeta,
+                        pluginFirmwareDetection = updatedDetection,
+                        pluginConfirmedChannel = if (updatedDetection.isHardBlocked) null else current.pluginConfirmedChannel,
+                        pluginBackupMeta = if (updatedDetection.isHardBlocked) null else (refreshedBackupMeta ?: current.pluginBackupMeta),
                         pluginModComparison = recomputePluginComparison(snap, current.remotePluginRelease),
                         message = result.message
                     )
